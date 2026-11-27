@@ -1,0 +1,12 @@
+.DS_Store
+/.direnv/
+/result
+/result-*
+/.tart/
+*.asif
+*.img
+*.iso
+*.qcow2
+*.raw
+*.tvm
+*.log
