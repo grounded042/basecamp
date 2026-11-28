@@ -12,6 +12,6 @@ tart --version
 softnet --help
 ```
 
-See the [architecture](docs/architecture.md) for the current milestone and worker image proposal.
+See [building the smoke image](docs/worker-image.md) for the opt-in Linux builder and build commands. The [architecture](docs/architecture.md) describes the isolation milestone.
 
 Basecamp is [MIT-licensed](LICENSE).

@@ -90,24 +90,15 @@ Subsequent slices, each reviewed separately:
 
 Exit criterion: one demonstrably disposable, restricted worker with a documented, repeatable lifecycle and verified boundaries before autonomous orchestration or real project access.
 
-### Proposed ARM64 worker image
+### ARM64 smoke image
 
-Use the locked Nixpkgs input for both the host tools and a future `nixosConfigurations.worker`. Its `raw-efi` image variant creates a GPT disk with a systemd-boot EFI partition and an ext4 root. Set `nixpkgs.hostPlatform` to `aarch64-linux` and set `image.baseName = "basecamp-worker"` and `virtualisation.diskSize = 40960` in `image.modules.raw-efi`. Include `virtio_pci` and `virtio_blk` in the initrd. Set `boot.loader.efi.canTouchEfiVariables = false` and verify the image has `EFI/BOOT/BOOTAA64.EFI` so Tart can boot with fresh EFI variables. [Pinned NixOS image module](https://github.com/NixOS/nixpkgs/blob/d5cc6833999746cffdfe0598f7bc801a57b887a9/nixos/modules/virtualisation/disk-image.nix)
-
-Build on an approved, trusted ARM64 Linux machine whose Nix builder has KVM access. The pinned image builder uses a Linux VM to install the bootloader. For the first smoke test, lock guest passwords, keep SSH and DHCP disabled, and emit a boot marker and device inventory on the VirtIO serial console (`hvc0`). Keep the image free of agents, keys, and site-specific configuration. [Pinned disk builder](https://github.com/NixOS/nixpkgs/blob/d5cc6833999746cffdfe0598f7bc801a57b887a9/nixos/lib/make-disk-image.nix), [Tart serial implementation](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
-
-After adding the reviewed worker configuration, build and record the image digest on the builder. Keep the Basecamp revision, `flake.lock`, Nix output path, and digest together. Verify the digest again after transfer to the Mac. Byte-for-byte reproducibility across independent builds remains unverified. Budget for copies to expand to the full 40 GiB until sparse transfer and storage have been verified.
-
-```sh
-nix build --no-update-lock-file .#nixosConfigurations.worker.config.system.build.images.raw-efi --out-link result-worker
-shasum -a 256 result-worker/basecamp-worker.img
-```
+The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64 Linux builder. The image build does not require KVM. The smoke image boots with locked passwords, SSH and DHCP disabled, and reports devices and mounts on the VirtIO serial console (`hvc0`). An eventual Nix-enabled worker will need its own configuration and store registration.
 
 For a future approved boot, set `TART_HOME` to a dedicated scratch directory, create a uniquely named VM, and load the verified image as its writable root disk. `tart set --disk` copies the image into the VM. Check that the per-VM copy is writable before boot. [Tart disk replacement](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Set.swift)
 
 ```sh
 vm=basecamp-worker-smoke
-disk=/path/to/verified/basecamp-worker.img
+disk=/path/to/verified/basecamp-worker-smoke.raw
 tart create --linux --disk-format raw --disk-size 40 "$vm"
 tart set --cpu 4 --memory 8192 --disk "$disk" "$vm"
 ```
@@ -120,4 +111,4 @@ Use only the root disk and serial console for the smoke boot. Check the guest de
 
 ## Open decisions
 
-Guest image build process; Softnet privileges and exact egress enforcement; credential broker and subscription OAuth compatibility; GitHub App permissions and branch-protection configuration; trusted artifact transfer; job state schema; existing Go reference layout; macOS worker strategy. No decision here authorizes privileged changes or new paid services.
+Builder bootstrap and smoke image boot verification; Softnet privileges and exact egress enforcement; credential broker and subscription OAuth compatibility; GitHub App permissions and branch-protection configuration; trusted artifact transfer; job state schema; existing Go reference layout; macOS worker strategy. No decision here authorizes privileged changes or new paid services.
