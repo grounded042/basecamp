@@ -92,23 +92,12 @@ Exit criterion: one demonstrably disposable, restricted worker with a documented
 
 ### ARM64 smoke image
 
-The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64 Linux builder. The image build does not require KVM. The smoke image boots with locked passwords, SSH and DHCP disabled, and reports devices and mounts on the VirtIO serial console (`hvc0`). An eventual Nix-enabled worker will need its own configuration and store registration.
+The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64 Linux builder. The image build does not require KVM. The smoke image uses locked passwords and disables SSH, DHCP, and the built-in VirtIO network driver. It reports devices, driver bindings, and mounts on the VirtIO serial console (`hvc0`). An eventual Nix-enabled worker will need its own configuration and store registration.
 
-For a future approved boot, set `TART_HOME` to a dedicated scratch directory, create a uniquely named VM, and load the verified image as its writable root disk. `tart set --disk` copies the image into the VM. Check that the per-VM copy is writable before boot. [Tart disk replacement](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Set.swift)
-
-```sh
-vm=basecamp-worker-smoke
-disk=/path/to/verified/basecamp-worker-smoke.raw
-tart create --linux --disk-format raw --disk-size 40 "$vm"
-tart set --cpu 4 --memory 8192 --disk "$disk" "$vm"
-```
-
-Resolve the host-side network mode before boot. Tart 2.37.0 defaults to shared NAT and exposes bridged, host-only, and Softnet modes. Its CLI has no NIC-less mode, and host-only mode uses Softnet. Disabling DHCP in the guest is a smoke-test setting. A disconnected boot requires a reviewed host-side way to omit the NIC. [Tart network selection](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
+The [smoke boot procedure](worker-image.md#boot-and-destroy-a-disposable-smoke-vm) verifies the input image, imports a writable copy into a private Tart directory, captures serial output, and deletes the VM. Tart 2.37.0 attaches a NAT-backed NIC by default. The smoke checks verify the guest driver and interfaces. Host-side egress enforcement needs a separate test. [Tart network selection](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
 
 If a later review approves Softnet, the candidate headless boot command is `tart run --no-graphics --no-audio --no-clipboard --serial --net-softnet-block=0.0.0.0/0 "$vm"` with no allow or expose rules. Softnet needs root during initialization for `vmnet` and DHCP setup, then drops privileges. Tart looks up `softnet` on `PATH`, and interactive startup can attempt to change its owner and set the setuid bit via `sudo`. Review the privilege mechanism and current Softnet fixes before enabling it. The IPv4 deny rule still requires tests of bridge and DHCP behavior, DNS, IPv6, and host, LAN, tailnet, peer, and public reachability. [Tart helper startup](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Network/Softnet.swift), [Softnet release notes](https://github.com/openai/softnet/releases)
 
-Use only the root disk and serial console for the smoke boot. Check the guest device inventory for host shares, capture the boot marker, then stop and delete the disposable instance with `tart stop "$vm"` and `tart delete "$vm"`. Keep the verified input image outside the VM directory and check that the instance is gone with `tart list`.
-
 ## Open decisions
 
-Builder bootstrap and smoke image boot verification; Softnet privileges and exact egress enforcement; credential broker and subscription OAuth compatibility; GitHub App permissions and branch-protection configuration; trusted artifact transfer; job state schema; existing Go reference layout; macOS worker strategy. No decision here authorizes privileged changes or new paid services.
+Softnet privileges and exact egress enforcement, credential broker and subscription OAuth compatibility, GitHub App permissions and branch-protection configuration, trusted artifact transfer, job state schema, existing Go reference layout, and macOS worker strategy. No decision here authorizes privileged changes or new paid services.

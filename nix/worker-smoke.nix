@@ -15,7 +15,8 @@
   boot.loader.grub.enable = false;
   boot.initrd.availableKernelModules = ["virtio_pci" "virtio_blk"];
   boot.initrd.kernelModules = ["virtio_console"];
-  boot.kernelParams = ["console=hvc0"];
+  # The pinned ARM64 kernel builds virtio_net in, so modprobe cannot block it.
+  boot.kernelParams = ["console=hvc0" "initcall_blacklist=virtio_net_driver_init"];
   boot.blacklistedKernelModules = ["virtio_net"];
 
   networking.enableIPv6 = false;
@@ -68,11 +69,22 @@
     script = ''
       lsblk -o NAME,TYPE,SIZE,MOUNTPOINTS
       findmnt -o TARGET,SOURCE,FSTYPE
-      for device in /sys/bus/virtio/devices/*/device; do
-        [ -r "$device" ] || continue
-        printf '%s: ' "$device"
-        cat "$device"
+      for device in /sys/bus/virtio/devices/*; do
+        [ -r "$device/device" ] || continue
+        driver=unbound
+        if [ -L "$device/driver" ]; then
+          driver=$(readlink "$device/driver")
+          driver="''${driver##*/}"
+        fi
+        printf '%s: %s %s\n' "''${device##*/}" "$(cat "$device/device")" "$driver"
       done
+      printf 'Network interfaces:'
+      printf ' %s' /sys/class/net/*
+      printf '\n'
+      if [ -d /sys/bus/virtio/drivers/virtio_net ] || [ "$(printf '%s\n' /sys/class/net/*)" != /sys/class/net/lo ]; then
+        echo BASECAMP_SMOKE_NETWORK_UNEXPECTED >&2
+        exit 1
+      fi
       echo BASECAMP_SMOKE_READY
     '';
   };

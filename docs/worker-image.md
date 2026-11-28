@@ -231,6 +231,25 @@ lsof -nP -iTCP:31022 -sTCP:LISTEN
 
 Verify the store path matches the recorded path, port `31022` has no listener, and the Basecamp SSH alias and launchd plist are gone. The rollback retains the root-only SSH state in `/var/db/basecamp-linux-builder`. Remove the module enablement from the host configuration before rebuilding again if the builder should stay disabled.
 
+For a scoped activation that installed the two generated files directly, use the following rollback from a root shell. Compare the installed files with the reviewed store output before removing them. The SSH identity and any build outputs remain in the state directory.
+
+```sh
+set -eu
+state=/var/db/basecamp-linux-builder
+artifacts=$(readlink "$state/service-files")
+plist=/Library/LaunchDaemons/org.nixos.basecamp-linux-builder.plist
+ssh_config=/etc/ssh/ssh_config.d/100-basecamp-linux-builder.conf
+cmp "$artifacts$plist" "$plist"
+cmp "$artifacts$ssh_config" "$ssh_config"
+launchctl bootout system/org.nixos.basecamp-linux-builder
+rm "$plist" "$ssh_config" "$state/service-files"
+readlink /run/current-system
+if lsof -nP -iTCP:31022 -sTCP:LISTEN; then
+  echo 'Port 31022 still has a listener.' >&2
+  exit 1
+fi
+```
+
 ## Provision the local SSH identity after approval
 
 Run this once from a root shell for a fresh builder. The first `mkdir` fails if state already exists, so a second run cannot replace the pinned identity. The keys are specific to this builder.
@@ -258,10 +277,13 @@ After approved activation, verify `nix store info --store ssh-ng://builder@basec
 On the Mac after approved activation, use a one-build override from an administrator shell. It advertises one ARM64 slot and no special features. For review before the Nix files are tracked, use `path:.` in a checkout containing only project files.
 
 ```sh
-nix --store daemon build --no-update-lock-file \
+NIX_REMOTE=daemon nix build --no-update-lock-file --max-jobs 0 \
   --builders 'ssh-ng://builder@basecamp-linux-builder aarch64-linux /var/db/basecamp-linux-builder/client_ed25519 1 1 - -' \
   .#packages.aarch64-linux.worker-smoke-image --out-link result-worker-smoke
+shasum -a 256 result-worker-smoke/basecamp-worker-smoke.raw
 ```
+
+With Determinate Nix 3.21.0, the explicit `--store daemon` build flag stalled the import of a successful remote build. Using `NIX_REMOTE=daemon` allowed the result to be imported. [Upstream Nix issue](https://github.com/NixOS/nix/issues/16615)
 
 On trusted ARM64 Linux, build the same target directly.
 
@@ -270,4 +292,90 @@ nix build --no-update-lock-file .#packages.aarch64-linux.worker-smoke-image --ou
 shasum -a 256 result-worker-smoke/basecamp-worker-smoke.raw
 ```
 
-NixOS `image.repart` writes a 40 GiB raw GPT image with the ARM64 EFI fallback loader, a unified kernel image, and an ext4 root. The Linux builder needs unprivileged user namespaces for `systemd-repart` and runs without KVM. Record the Basecamp revision, lockfile, Nix output path, and image digest. Budget for copies to expand to the full disk size. Matching digests across independent builds and boot on Tart need separate verification. The serial console prints `BASECAMP_SMOKE_READY` after listing block devices, mounts, and VirtIO devices. [Pinned image builder](https://github.com/NixOS/nixpkgs/blob/d5cc6833999746cffdfe0598f7bc801a57b887a9/nixos/modules/image/repart-image.nix)
+NixOS `image.repart` writes a 40 GiB raw GPT image with the ARM64 EFI fallback loader, a unified kernel image, and an ext4 root. The Linux builder needs unprivileged user namespaces for `systemd-repart` and runs without KVM. Record the Basecamp revision, lockfile, Nix output path, and image digest. Budget for copies to expand to the full disk size. Matching digests across independent builds need separate verification. [Pinned image builder](https://github.com/NixOS/nixpkgs/blob/d5cc6833999746cffdfe0598f7bc801a57b887a9/nixos/modules/image/repart-image.nix)
+
+## Boot and destroy a disposable smoke VM
+
+Use the image built with `initcall_blacklist=virtio_net_driver_init`. The pinned ARM64 kernel builds in `virtio_net`, so the kernel parameter skips driver registration during boot. Tart still presents its default NAT-backed VirtIO NIC. The smoke service lists device bindings and prints `BASECAMP_SMOKE_READY` only when the network driver is unregistered and loopback is the sole interface. These are guest-side checks. [Linux kernel parameter](https://www.kernel.org/doc/html/v6.18/admin-guide/kernel-parameters.html) · [Tart network configuration](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
+
+From the Basecamp checkout, enter `nix develop --command bash`. Set the image path and its recorded SHA-256 before running this block. Tart copies the disk into a private VM directory. The inode check confirms the copy can be made writable independently of the original. [Tart disk replacement](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Set.swift)
+
+```bash
+set -euo pipefail
+umask 077
+disk=/absolute/path/to/basecamp-worker-smoke.raw
+expected=replace-with-the-recorded-sha256
+verify_image() { printf '%s  %s\n' "$expected" "$disk" | shasum -a 256 -c -; }
+verify_image
+
+scratch=$(mktemp -d /private/tmp/basecamp-smoke.XXXXXX)
+export TART_HOME="$scratch/tart"
+vm=basecamp-worker-smoke
+printf 'Smoke scratch directory: %s\n' "$scratch"
+tart create --linux --disk-format raw --disk-size 40 "$vm"
+tart set --cpu 4 --memory 8192 --disk "$disk" "$vm"
+copy="$TART_HOME/vms/$vm/disk.img"
+test -f "$copy"
+test ! -L "$copy"
+test "$(stat -f '%d:%i' "$disk")" != "$(stat -f '%d:%i' "$copy")"
+chmod u+w "$copy"
+```
+
+Use the host's Python 3 standard library to open a serial PTY before boot. The following captures serial output without sending guest input and stops the VM after the marker or after two minutes. Tart gets only its root disk and the serial connection, with clipboard and host audio disabled.
+
+```bash
+python3 - "$(command -v tart)" "$vm" "$scratch/serial.log" "$scratch/tart.log" <<'PY'
+import os
+import pty
+import select
+import subprocess
+import sys
+import time
+import tty
+
+tart, vm, serial_log, tart_log = sys.argv[1:]
+reader, serial = pty.openpty()
+tty.setraw(serial)
+with open(serial_log, "wb") as output, open(tart_log, "wb") as diagnostics:
+    process = subprocess.Popen(
+        [tart, "run", "--no-graphics", "--no-audio", "--no-clipboard",
+         "--no-pointer", "--no-keyboard", "--serial-path", os.ttyname(serial), vm],
+        stdout=diagnostics, stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        tail = b""
+        while time.monotonic() < deadline and process.poll() is None:
+            if not select.select([reader], [], [], 1)[0]:
+                continue
+            chunk = os.read(reader, 65536)
+            output.write(chunk)
+            output.flush()
+            tail += chunk
+            if b"BASECAMP_SMOKE_NETWORK_UNEXPECTED" in tail:
+                sys.exit("The guest reported an unexpected network device.")
+            if b"BASECAMP_SMOKE_READY" in tail:
+                break
+            tail = tail[-128:]
+        else:
+            sys.exit("No boot marker. Inspect the serial and Tart logs.")
+    finally:
+        if process.poll() is None:
+            subprocess.run([tart, "stop", "--timeout", "10", vm], check=True, timeout=25)
+            process.wait(timeout=15)
+PY
+```
+
+Review the serial log for the marker, the unbound `0x0001` NIC, the loopback-only interface list, and the block and mount inventory. Verify that the VirtIO inventory has no `0x001a` filesystem device and the mount inventory has no host shares. Tart also supplies a default vsock device. This test configures no service on that transport. [VirtIO device IDs](https://github.com/torvalds/linux/blob/v6.18/include/uapi/linux/virtio_ids.h) · [Tart device defaults](https://github.com/openai/tart/blob/2.37.0/Sources/tart/VM.swift)
+
+Run the following cleanup even if boot fails. If the shell exited, restore `scratch`, `TART_HOME`, `vm`, `disk`, `expected`, and `verify_image` using the recorded path and the setup above. If the VM is still running, stop it first with `tart stop --timeout 10 "$vm"`. The evidence stays in the scratch directory.
+
+```bash
+tart delete "$vm"
+test -z "$(tart list --quiet)"
+test ! -e "$TART_HOME/vms/$vm"
+verify_image
+printf 'Smoke logs are in %s\n' "$scratch"
+```
+
+The smoke test on Tart 2.37.0 reached the marker after 6.28 seconds. The guest mounted ext4 from `vda2` and the EFI system partition from `vda1`, saw only `lo`, and reported the NIC as unbound. The inventory also included two consoles, graphics, entropy, a vsock device, and a sound device. Tart provides an unused sound output stream when host audio is disabled. The guest reported no VirtIOFS or 9p devices or mounts. [Tart device defaults](https://github.com/openai/tart/blob/2.37.0/Sources/tart/VM.swift)
