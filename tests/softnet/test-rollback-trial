@@ -1,0 +1,52 @@
+#!/bin/bash
+set -eu
+
+wrapper="$(cd -- "$(dirname -- "$0")" && pwd)/rollback-trial"
+scratch=$(mktemp -d)
+trap 'rm -r -- "$scratch"' EXIT
+export CALLS="$scratch/calls"
+
+printf 'reviewed rollback\n' > "$scratch/reviewed.sh"
+cat > "$scratch/sleep" <<'SH'
+#!/bin/bash
+test "$1" = 5
+SH
+cat > "$scratch/fake-sudo" <<'SH'
+#!/bin/bash
+set -eu
+test "$#" = 1 && test "$1" = /bin/bash
+IFS= read -r script
+test "$script" = 'reviewed rollback'
+printf 'ran\n' >> "$CALLS"
+case "$RESULT" in
+    success) printf 'Restored and verified.\n' ;;
+    busy-once)
+        if [ "$(wc -l < "$CALLS")" -eq 1 ]; then
+            echo 'Stop the test VM and its helper before restoring preferences.' >&2
+            exit 1
+        fi
+        printf 'Restored and verified.\n' ;;
+    busy)
+        echo 'Stop the test VM and its helper before restoring preferences.' >&2
+        exit 1 ;;
+    denied) echo 'sudo: a password is required' >&2; exit 17 ;;
+esac
+SH
+chmod 700 "$scratch/fake-sudo" "$scratch/sleep"
+
+run_case() {
+    local result=$1 expected_exit=$2 expected_calls=$3 output=$4 status=0
+    : > "$CALLS"
+    RESULT=$result PATH="$scratch:$PATH" "$wrapper" "$scratch/reviewed.sh" "$scratch/log" \
+        "$scratch/fake-sudo" /bin/bash > "$scratch/output" 2>&1 || status=$?
+    test "$status" = "$expected_exit"
+    test "$(wc -l < "$CALLS")" -eq "$expected_calls"
+    grep -Fxq "$output" "$scratch/log"
+    grep -Fxq "$output" "$scratch/output"
+}
+
+run_case success 0 1 'Restored and verified.'
+run_case busy-once 0 2 'Restored and verified.'
+run_case busy 1 6 'Stop the test VM and its helper before restoring preferences.'
+run_case denied 17 1 'sudo: a password is required'
+printf 'Rollback tests passed (success, retry, retry limit, permission failure).\n'

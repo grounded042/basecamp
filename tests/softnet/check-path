@@ -1,0 +1,29 @@
+#!/bin/bash
+# Match the outbound or inbound stimulus on each side of the filter.
+set -eu
+
+if [ "$#" != 7 ]; then
+  echo 'usage: check-path SOURCE.pcap DESTINATION.pcap OUTSIDE_CAPTURE.log SOURCE_PROBE DESTINATION_PROBE SOURCE_CONTROL DESTINATION_CONTROL' >&2
+  exit 2
+fi
+
+destination_probe=$(/usr/sbin/tcpdump -nn -r "$2" -- "$5") || exit 2
+if [ -n "$destination_probe" ]; then
+  echo 'FAIL: probe reached the destination side of the filter.'
+  exit 1
+fi
+if ! source_probe=$(/usr/sbin/tcpdump -nn -r "$1" -- "$4") ||
+   ! source_control=$(/usr/sbin/tcpdump -nn -r "$1" -- "$6") ||
+   ! destination_control=$(/usr/sbin/tcpdump -nn -r "$2" -- "$7"); then
+  echo 'INCONCLUSIVE: packet capture or filter could not be read.'
+  exit 2
+fi
+if ! grep -Eq '^0 packets? dropped by kernel$' "$3"; then
+  echo 'INCONCLUSIVE: outside capture did not report zero kernel drops.'
+  exit 2
+fi
+if [ -z "$source_probe" ] || [ -z "$source_control" ] || [ -z "$destination_control" ]; then
+  echo 'INCONCLUSIVE: source stimulus or a capture control is missing.'
+  exit 2
+fi
+echo 'BLOCKED: probe observed at source only, with controls on both sides.'

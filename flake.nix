@@ -15,6 +15,16 @@
     workerSmoke = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-smoke.nix];
     };
+    workerNetworkTest = nixpkgs.lib.nixosSystem {
+      modules = [./nix/worker-network-test.nix];
+    };
+    softnetIsolation = pkgs.softnet.overrideAttrs (final: _: {
+      version = "0.26.0";
+      src = pkgs.fetchurl {
+        url = "https://github.com/openai/softnet/releases/download/${final.version}/softnet.tar.gz";
+        hash = "sha256-hGl1n5zfqrpSoVC2KYd5hRKTCEYXArwHTDrXcng324I=";
+      };
+    });
   in {
     devShells.${system}.default = pkgs.mkShellNoCC {
       packages = [pkgs.tart pkgs.softnet];
@@ -23,11 +33,28 @@
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;
     };
+    darwinModules.softnet-isolation = import ./nix/darwin-softnet-isolation.nix {
+      inherit (pkgs) tart;
+      softnet = softnetIsolation;
+    };
+
+    packages.${system} = {
+      softnet-isolation = softnetIsolation;
+      softnet-bootpd =
+        pkgs.runCommandCC "basecamp-softnet-bootpd" {
+          nativeBuildInputs = [pkgs.swift];
+        } ''
+          mkdir -p "$out/bin"
+          swiftc -O ${./nix/softnet-bootpd.swift} -o "$out/bin/basecamp-softnet-bootpd"
+        '';
+    };
 
     packages.aarch64-linux = {
       linux-builder-guest = linuxBuilder.nixosConfig.system.build.toplevel;
       worker-smoke-image = workerSmoke.config.system.build.image;
+      worker-network-test-image = workerNetworkTest.config.system.build.image;
     };
     nixosConfigurations.worker-smoke = workerSmoke;
+    nixosConfigurations.worker-network-test = workerNetworkTest;
   };
 }

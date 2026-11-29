@@ -96,7 +96,7 @@ The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64
 
 The [smoke boot procedure](worker-image.md#boot-and-destroy-a-disposable-smoke-vm) verifies the input image, imports a writable copy into a private Tart directory, captures serial output, and deletes the VM. Tart 2.37.0 attaches a NAT-backed NIC by default. The smoke checks verify the guest driver and interfaces. Host-side egress enforcement needs a separate test. [Tart network selection](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
 
-If a later review approves Softnet, the candidate headless boot command is `tart run --no-graphics --no-audio --no-clipboard --serial --net-softnet-block=0.0.0.0/0 "$vm"` with no allow or expose rules. Softnet needs root during initialization for `vmnet` and DHCP setup, then drops privileges. Tart looks up `softnet` on `PATH`, and interactive startup can attempt to change its owner and set the setuid bit via `sudo`. Review the privilege mechanism and current Softnet fixes before enabling it. The IPv4 deny rule still requires tests of bridge and DHCP behavior, DNS, IPv6, and host, LAN, tailnet, peer, and public reachability. [Tart helper startup](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Network/Softnet.swift), [Softnet release notes](https://github.com/openai/softnet/releases)
+The [Softnet isolation proposal](softnet-isolation.md) uses a separate network-enabled test image and describes the host policy, opt-in privileges, and runtime checks required for approval.
 
 ## Open decisions
 

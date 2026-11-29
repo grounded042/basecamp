@@ -1,0 +1,78 @@
+#!/usr/bin/python3
+"""Serve or verify one synthetic DNS query over UDP and TCP."""
+
+import argparse
+import ipaddress
+import select
+import socket
+import socketserver
+import struct
+
+
+QUERY = bytes.fromhex("123401000001000000000000076578616d706c6507696e76616c69640000010001")
+REPLY = QUERY[:2] + b"\x81\x83" + QUERY[4:]
+
+
+def framed(message):
+    return struct.pack("!H", len(message)) + message
+
+
+class TCP(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(1)
+        with self.request.makefile("rb") as request:
+            if request.read(2 + len(QUERY)) == framed(QUERY):
+                self.request.sendall(framed(REPLY))
+                print("TCP canary answered", flush=True)
+
+
+class UDP(socketserver.BaseRequestHandler):
+    def handle(self):
+        message, server = self.request
+        if message == QUERY:
+            server.sendto(REPLY, self.client_address)
+            print("UDP canary answered", flush=True)
+
+
+def serve(address):
+    class TCPServer(socketserver.TCPServer):
+        address_family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+
+    class UDPServer(socketserver.UDPServer):
+        address_family = TCPServer.address_family
+
+    with TCPServer(address, TCP) as tcp, UDPServer(address, UDP) as udp:
+        print("DNS canary listening on both transports", flush=True)
+        while True:
+            ready, _, _ = select.select([tcp, udp], [], [])
+            for listener in ready:
+                listener.handle_request()
+
+
+def verify(address):
+    family = socket.AF_INET6 if ":" in address[0] else socket.AF_INET
+    with socket.socket(family, socket.SOCK_DGRAM) as udp:
+        udp.settimeout(2)
+        udp.connect(address)
+        udp.sendall(QUERY)
+        if udp.recv(512) != REPLY:
+            raise SystemExit("UDP returned a different reply.")
+    with socket.create_connection(address, timeout=2) as tcp, tcp.makefile("rb") as reply:
+        tcp.sendall(framed(QUERY))
+        if reply.read(2 + len(REPLY)) != framed(REPLY):
+            raise SystemExit("TCP returned a different reply.")
+    print("Verified the fixed reply over UDP and TCP.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("serve", "verify"))
+    parser.add_argument("address", type=ipaddress.ip_address)
+    parser.add_argument("port", type=int)
+    args = parser.parse_args()
+    if args.address.is_unspecified or args.address.is_multicast or not 1 <= args.port <= 65535:
+        parser.error("Use one explicit unicast address and a valid port.")
+    try:
+        (serve if args.mode == "serve" else verify)((str(args.address), args.port))
+    except (OSError, KeyboardInterrupt) as error:
+        raise SystemExit(str(error))
