@@ -47,6 +47,7 @@ The orchestrator is deterministic, not an AI agent. AI is an interchangeable wor
 
 - Keep long-lived credentials in trusted infrastructure, not worker files, environment, auth caches or images. A credential-injecting proxy or narrowly scoped broker may grant specific authenticated operations without disclosing upstream secrets.
 - Evaluate existing Codex network proxy/credential broker and alternatives before writing security-sensitive proxy code. Cross-VM operation, subscription OAuth support, policy enforcement, usage controls and provider terms remain unverified. Do not assume API-key support implies subscription support.
+- The [Codex credential boundary review](codex-credential-broker.md) records the synthetic tests and the candidate trusted app-server and disposable executor split.
 - A network allowlist alone does not prevent misuse of allowed services. Constrain repository, request method/operation, destination, identity, expiry and usage where applicable; audit without logging secrets. Fail closed when policy or authentication is unavailable.
 - Prefer trusted GitHub operations for reading inputs and publishing reviewed artifacts; do not grant arbitrary agent writes or merges. A restricted GitHub App is a later candidate. GitHub is the source of truth for issues, PRs, reviews and approvals. Configure branch protections and CI with the appropriate plan and independent identities; verify effective enforcement before enabling automation.
 
