@@ -1,6 +1,6 @@
 # Basecamp — engineering instructions
 
-Basecamp is Jon Carl's self-hosted, security-first software development orchestrator. It is MIT-licensed. See [architecture](docs/architecture.md) for the design and current milestone.
+Basecamp is Jon Carl's self-hosted, security-first software development orchestrator. It is MIT-licensed. See [architecture](docs/architecture.md) for the design and [roadmap](docs/roadmap.md) for project continuity.
 
 ## Working agreements
 
@@ -34,6 +34,8 @@ Basecamp is Jon Carl's self-hosted, security-first software development orchestr
 - Provide a concise summary of changes, actual test results, remaining risks and unresolved decisions. Keep reviewable commits and PRs.
 - Initial total AI/services budget: USD 100/month. No unapproved paid calls, subscriptions or automatic overages. Use bounded jobs, retries, concurrency and time; stop when usage cannot be safely accounted for.
 
-## Current milestone
+## Project continuity
 
-Bootstrap the factory's Nix flake and prove disposable ARM64 NixOS VM isolation on the Mac mini, without real credentials or agents. Follow the scope in `docs/architecture.md`. Do not build the Go orchestrator yet.
+- Read [the roadmap](docs/roadmap.md) at the start of work and update it after every implementation slice. Record completed work, actual evidence, remaining gates, priorities, and deferred decisions.
+- Preserve deferred work when priorities change. Close an entry when evidence satisfies it or the owner retires it, and record the reason.
+- Follow the roadmap's current scope. Host privilege changes, a real-credential trial, and implementation of the Go orchestrator require owner approval.

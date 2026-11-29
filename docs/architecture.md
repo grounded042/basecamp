@@ -1,6 +1,6 @@
 # Basecamp architecture
 
-Status: initial design / milestone 1. Decisions below describe intent, not verified implementation.
+This document describes the intended design. See the [roadmap](roadmap.md) for current status, runtime evidence, and pending decisions.
 
 ## Goal
 
@@ -26,7 +26,7 @@ Untrusted patch + test evidence
 Independent review / isolated verification -> GitHub PR -> human approval
 ```
 
-The orchestrator is deterministic, not an AI agent. AI is an interchangeable worker invoked through narrow CLI adapters. Start with Codex (`codex exec` is a candidate); consider Claude Code and OpenCode later. Provider authentication, usage accounting, and subscription compatibility are not yet established. Avoid provider-specific assumptions in the job model.
+The orchestrator applies deterministic policy and uses narrow adapters to invoke coding agents. Codex is the first evaluated provider. The synthetic trial used a trusted app-server and a disposable executor. Keep the experimental Codex protocol behind the adapter, and keep the job model provider-independent so Claude Code, OpenCode, or other providers can be assessed later. [Codex adapter contract](codex-executor-contract.md)
 
 ### Trusted host
 
@@ -37,16 +37,16 @@ The orchestrator is deterministic, not an AI agent. AI is an interchangeable wor
 
 ### Workers and networking
 
-- Tart is the selected initial virtualization backend; Softnet is the selected candidate for network enforcement. Tart 2.37.0 ran successfully via Nix on the host. Exact pinned package and Softnet integration must still be verified. Tart is source-available under its own license; permit only the needed unfree package(s), not all unfree packages.
+- Tart is the initial virtualization backend and Softnet is the candidate for network enforcement. The [scoped isolation trial](softnet-isolation.md) records the tested policy and package versions. Tart is source-available under its own license. Limit the flake's unfree allowance to the packages it uses.
 - Start with one disposable ARM64 NixOS guest: target 4 vCPU, 8 GiB RAM and a 40 GiB virtual disk (adjust if necessary). Later cap concurrency initially at two. macOS workers are a future milestone, with separate validation of build and signing workflows.
 - Build or obtain a reproducible, pinned guest image through a reviewed process; document image provenance and lifecycle. Never include credentials in the image. Destroy per-job state when done; retain only explicitly selected artifacts outside the VM.
 - Default-deny guest egress is the target. Deny host, LAN, tailnet, other workers and direct public egress, except narrowly authorized paths to a trusted broker or test endpoint. Verify IPv4/IPv6, DNS and relevant bypass routes. Do not treat NAT alone as isolation. Privileged Softnet setup is an explicit owner decision.
 - Avoid shared host folders, SSH-agent forwarding, host sockets, personal accounts and host credential files. Any control or artifact channel must be explicit and scoped; management access must not imply arbitrary guest access to the host.
 
-### Credential boundary (not yet implemented)
+### Credential boundary
 
 - Keep long-lived credentials in trusted infrastructure, not worker files, environment, auth caches or images. A credential-injecting proxy or narrowly scoped broker may grant specific authenticated operations without disclosing upstream secrets.
-- Evaluate existing Codex network proxy/credential broker and alternatives before writing security-sensitive proxy code. Cross-VM operation, subscription OAuth support, policy enforcement, usage controls and provider terms remain unverified. Do not assume API-key support implies subscription support.
+- Prefer existing implementations for proxying and credential brokerage. Validate each authentication mode and the destination and usage policies on the chosen production transport before introducing credentials.
 - The [Codex credential boundary review](codex-credential-broker.md) records the synthetic tests and the candidate trusted app-server and disposable executor split.
 - A network allowlist alone does not prevent misuse of allowed services. Constrain repository, request method/operation, destination, identity, expiry and usage where applicable; audit without logging secrets. Fail closed when policy or authentication is unavailable.
 - Prefer trusted GitHub operations for reading inputs and publishing reviewed artifacts; do not grant arbitrary agent writes or merges. A restricted GitHub App is a later candidate. GitHub is the source of truth for issues, PRs, reviews and approvals. Configure branch protections and CI with the appropriate plan and independent identities; verify effective enforcement before enabling automation.
@@ -65,6 +65,7 @@ The orchestrator is deterministic, not an AI agent. AI is an interchangeable wor
 basecamp/
   AGENTS.md
   docs/architecture.md
+  docs/roadmap.md
   flake.nix
   flake.lock
   nix/                 # host tooling and worker definitions as needed
@@ -74,31 +75,10 @@ basecamp/
 
 Keep the initial tree minimal. Add files only when used. Expected eventual flake outputs: host dev shell and packages, Darwin module, and worker NixOS configuration/build outputs. The worker image must be appropriate for Tart, not merely an arbitrary NixOS configuration.
 
-## Milestone 1: prove VM isolation
-
-First implementation slice:
-
-1. Inspect existing repository and available Nix tooling. Create a minimal flake for `aarch64-darwin` with a pinned Nixpkgs input, narrow Tart unfree allowance, and a development shell exposing Tart and Softnet. Check the actual package interface for Softnet integration; if unavailable or unsafe, report the blocker instead of silently changing approach. Commit the lockfile only if requested; otherwise leave changes for review.
-2. Document the proposed ARM64 NixOS guest image build/boot path and commands, including any host privileges, network options and known limitations. Prefer declarative, reproducible tooling. Do not install privileged helpers or modify the owner's nix-darwin configuration.
-3. Run nonprivileged checks where practical: flake evaluation/checks and tool version checks. Report failures and limitations. Do not download large images, boot VMs, enable networking or run privileged setup until the owner approves the proposed next slice.
-
-Subsequent slices, each reviewed separately:
-
-- Boot and destroy a disposable guest, without agents or secrets. Verify absence of host shares and credential exposure.
-- Establish and test default-deny networking with synthetic endpoints and data; verify blocked host/LAN/tailnet/peer/public paths and intended exceptions. Document actual evidence, not just configuration.
-- Evaluate a trusted credential broker with dummy credentials, including bypass and misuse tests. Verify subscription/API compatibility and usage controls before real credentials.
-- Run a single bounded Codex job against a disposable, noncritical test repository; retrieve a patch for isolated verification. Add GitHub PR publishing only after scoped authorization is established.
-
-Exit criterion: one demonstrably disposable, restricted worker with a documented, repeatable lifecycle and verified boundaries before autonomous orchestration or real project access.
-
-### ARM64 smoke image
+## ARM64 worker images
 
 The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64 Linux builder. The image build does not require KVM. The smoke image uses locked passwords and disables SSH, DHCP, and the built-in VirtIO network driver. It reports devices, driver bindings, and mounts on the VirtIO serial console (`hvc0`). An eventual Nix-enabled worker will need its own configuration and store registration.
 
 The [smoke boot procedure](worker-image.md#boot-and-destroy-a-disposable-smoke-vm) verifies the input image, imports a writable copy into a private Tart directory, captures serial output, and deletes the VM. Tart 2.37.0 attaches a NAT-backed NIC by default. The smoke checks verify the guest driver and interfaces. Host-side egress enforcement needs a separate test. [Tart network selection](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
 
-The [Softnet isolation proposal](softnet-isolation.md) uses a separate network-enabled test image and describes the host policy, opt-in privileges, and runtime checks required for approval.
-
-## Open decisions
-
-Softnet privileges and exact egress enforcement, credential broker and subscription OAuth compatibility, GitHub App permissions and branch-protection configuration, trusted artifact transfer, job state schema, existing Go reference layout, and macOS worker strategy. No decision here authorizes privileged changes or new paid services.
+The [Softnet trial](softnet-isolation.md) uses a separate network-enabled test image and documents the host policy, opt-in privileges, and runtime tests. Milestone 1 exits when a disposable, restricted worker has a repeatable lifecycle and verified boundaries. The [roadmap](roadmap.md) tracks the remaining gates before autonomous orchestration or access to real projects.
