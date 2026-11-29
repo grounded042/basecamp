@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. The first Go CLI slice has completed an offline mock job end to end in a disposable Tart VM. Milestone 1 remains open. Several isolation paths still need evidence, and there is no persistent orchestrator or real provider authentication.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. Milestone 1 remains open. Several isolation paths still need evidence, and there is no persistent orchestrator or real provider authentication.
 
 ## Completed milestones and slices
 
@@ -20,9 +20,13 @@ The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor tri
 
 The existing ARM64 VZ builder produced the dedicated job image. The offline job completed in Tart 2.37.0 and returned an unapplied patch that passed Git's applicability check. The committed-file collision, short provisioning deadline, and live cancellation each returned an error, removed the private VM and temporary disks, and produced no patch. A separate live smoke-image test verified cleanup after a deadline during Tart run, including exit of the private packet sink. Go race tests and vet passed. [Mock job runbook and runtime evidence](mock-job.md#runtime-verification)
 
+## Codex adapter slice
+
+The synthetic Codex adapter passed five live cases in Tart 2.37.0 using Codex 0.169.0 and the corrected ARM64 image. Guest shell and native file operations produced a valid unapplied patch. A controlled guest failure, transport disconnect, turn timeout, and cancellation each suppressed the patch. Every case preserved host canaries and removed the VM and private Codex state. The image checksum matched before and after testing. The separate host profile test blocked a redirect to a second reachable origin and rejected a raw host file read with the local executor disabled. Go race tests and vet passed. [Codex runbook and results](codex-job.md#runtime-results)
+
 ## Current implementation priorities
 
-1. Review the completed offline CLI slice and its patch and isolation evidence before expanding the workflow.
+1. Review the completed synthetic Codex adapter slice and its patch, disconnect, and cleanup evidence before expanding the workflow.
 2. Close the isolation gaps with approved synthetic fixtures, positive controls, and captures on both sides of the boundary. Preserve scoped activation, checksum checks, and rollback. Request approval before any privileged host change.
 3. Review converging Softnet on a single pin. The development shell takes the locked nixpkgs package and the isolation module overrides it to `0.26.0`. Review the package and policy differences, then rerun the isolation and rollback checks against the exact proposed pin. Record the decision before changing versions.
 4. Evaluate one production candidate for the private worker transport and a dedicated trusted Codex profile. Keep the pinned Codex `0.169.0` baseline explicit. Test with synthetic credentials and a synthetic model until the gates below are met. Keep Codex's experimental executor protocol behind the [provider-independent adapter boundary](codex-executor-contract.md).

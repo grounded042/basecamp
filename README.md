@@ -7,6 +7,7 @@ The ARM64 builder and smoke image work. Scoped network trials and a synthetic Co
 ## Start here
 
 - [Offline mock job](docs/mock-job.md) for building the CLI and running a job against a synthetic local repository.
+- [Synthetic Codex job](docs/codex-job.md) for the isolated host and worker adapter.
 - [Roadmap](docs/roadmap.md) for project status, next priorities, and the gates before real credentials.
 - [Architecture](docs/architecture.md) for how the trusted host and disposable workers fit together.
 - [Worker image runbook](docs/worker-image.md) for building and booting the smoke image.

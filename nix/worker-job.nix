@@ -13,6 +13,7 @@
         ../cmd/basecamp-guest/main.go
         ../internal/diskio/disk.go
         ../internal/gitinput/source.go
+        ../internal/guestrepo/repo.go
         ../internal/job/job.go
         ../internal/mock/guest.go
       ];
@@ -25,7 +26,7 @@
 in {
   imports = [./worker-smoke.nix];
 
-  image.repart.name = lib.mkForce "basecamp-worker-job";
+  image.repart.name = lib.mkOverride 90 "basecamp-worker-job";
   boot.kernelParams = ["systemd.ssh_auto=no"];
   systemd.services.basecamp-smoke.enable = false;
 

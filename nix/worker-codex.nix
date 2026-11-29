@@ -1,0 +1,54 @@
+{
+  lib,
+  pkgs,
+  ...
+}: let
+  version = "0.169.0";
+  target = "aarch64-unknown-linux-musl";
+  asset = name: hash:
+    pkgs.fetchurl {
+      url = "https://github.com/openai/codex/releases/download/rust-v${version}/${name}-${target}.tar.gz";
+      inherit hash;
+    };
+  executor = pkgs.runCommand "basecamp-codex-executor-${version}" {} ''
+    mkdir -p "$out/bin/codex-resources"
+    tar -xzOf ${asset "codex-exec-server" "sha256-XlFlXFCvgx5d4RAuMT+XljzbmgoD1sGAByq1b9Nkez8="} \
+      codex-exec-server-${target} > "$out/bin/codex-exec-server"
+    tar -xzOf ${asset "bwrap" "sha256-vqf2TXXrk5MVNVQsYbGNqexww12wRNTUPsbTQCf1P7A="} \
+      bwrap-${target} > "$out/bin/codex-resources/bwrap"
+    chmod 0555 "$out/bin/codex-exec-server" "$out/bin/codex-resources/bwrap"
+  '';
+  guest = pkgs.buildGoModule {
+    pname = "basecamp-executor";
+    version = "0.1.0";
+    src = lib.fileset.toSource {
+      root = ../.;
+      fileset = lib.fileset.unions [
+        ../go.mod
+        ../cmd/basecamp-executor/main_linux.go
+        ../cmd/basecamp-executor/vsock_linux.go
+        ../internal/diskio/disk.go
+        ../internal/gitinput/source.go
+        ../internal/guestrepo/repo.go
+        ../internal/job/job.go
+        ../internal/remotewire/remote.go
+      ];
+    };
+    vendorHash = null;
+    subPackages = ["cmd/basecamp-executor"];
+    env.CGO_ENABLED = "0";
+    doCheck = false;
+  };
+in {
+  imports = [./worker-job.nix];
+
+  image.repart.name = lib.mkForce "basecamp-worker-codex";
+  systemd.services.basecamp-job.serviceConfig = {
+    ExecStart = lib.mkForce "${guest}/bin/basecamp-executor ${pkgs.gitMinimal}/bin/git ${executor}/bin/codex-exec-server ${pkgs.bashInteractive}/bin/bash";
+    # Bubblewrap configures loopback inside its new network namespace via rtnetlink.
+    RestrictAddressFamilies = lib.mkForce ["AF_UNIX" "AF_INET" "AF_VSOCK" "AF_NETLINK"];
+    IPAddressDeny = "any";
+    IPAddressAllow = "localhost";
+    TimeoutStartSec = lib.mkForce "225s";
+  };
+}

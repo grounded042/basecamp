@@ -30,7 +30,11 @@ func (MockAgent) Run(ctx context.Context, instance job.Worker, req job.Request) 
 	if err := w.bootOffline(ctx, input, result); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(result)
+	return readPatch(result)
+}
+
+func readPatch(path string) ([]byte, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}

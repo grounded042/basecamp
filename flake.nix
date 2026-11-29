@@ -21,6 +21,9 @@
     workerJob = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-job.nix];
     };
+    workerCodex = nixpkgs.lib.nixosSystem {
+      modules = [./nix/worker-codex.nix];
+    };
     softnetIsolation = pkgs.softnet.overrideAttrs (final: _: {
       version = "0.26.0";
       src = pkgs.fetchurl {
@@ -57,9 +60,11 @@
       worker-smoke-image = workerSmoke.config.system.build.image;
       worker-network-test-image = workerNetworkTest.config.system.build.image;
       worker-job-image = workerJob.config.system.build.image;
+      worker-codex-image = workerCodex.config.system.build.image;
     };
     nixosConfigurations.worker-smoke = workerSmoke;
     nixosConfigurations.worker-network-test = workerNetworkTest;
     nixosConfigurations.worker-job = workerJob;
+    nixosConfigurations.worker-codex = workerCodex;
   };
 }

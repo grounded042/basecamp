@@ -206,6 +206,10 @@ func verify(ctx context.Context, path, digest string) error {
 
 // bootOffline runs the copy until the guest powers off or the context ends.
 func (w *worker) bootOffline(ctx context.Context, input, result string) error {
+	return run(ctx, w.bootCommand(ctx, input, result))
+}
+
+func (w *worker) bootCommand(ctx context.Context, input, result string) *exec.Cmd {
 	cmd := w.command(ctx, "run", "--no-graphics", "--no-audio", "--no-clipboard",
 		"--no-pointer", "--no-keyboard", "--net-softnet",
 		"--disk="+input+":ro", "--disk="+result, "--", vmName)
@@ -219,5 +223,5 @@ func (w *worker) bootOffline(ctx context.Context, input, result string) error {
 		}
 		return err
 	}
-	return run(ctx, cmd)
+	return cmd
 }

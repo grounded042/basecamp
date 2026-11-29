@@ -2,46 +2,21 @@
 package mock
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/guestrepo"
 	"github.com/grounded042/basecamp/internal/job"
 )
 
 const TaskFile = "BASECAMP_TASK.md"
 
 func Run(ctx context.Context, git, workspace string, req job.Request) ([]byte, error) {
-	if err := os.Mkdir(workspace, 0o700); err != nil {
-		return nil, err
-	}
-	run := func(input []byte, args ...string) ([]byte, error) {
-		cmd := gitinput.Command(ctx, git, workspace, append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
-		if input != nil {
-			cmd.Stdin = bytes.NewReader(input)
-		}
-		out, err := cmd.Output()
-		if err != nil {
-			return nil, fmt.Errorf("guest Git %s: %w", args[0], err)
-		}
-		return out, nil
-	}
-	format := gitinput.ObjectFormat(req.Source.Tree)
-	if format == "" {
-		return nil, errors.New("invalid guest Git tree")
-	}
-	if _, err := run(nil, "init", "--quiet", "--template=", "--object-format="+format); err != nil {
-		return nil, err
-	}
-	if _, err := run(req.Source.Pack, "index-pack", "--stdin", "--strict"); err != nil {
-		return nil, err
-	}
-	if _, err := run(nil, "read-tree", "--reset", "-u", req.Source.Tree); err != nil {
+	repo, err := guestrepo.Restore(ctx, git, workspace, req.Source)
+	if err != nil {
 		return nil, err
 	}
 
@@ -55,13 +30,12 @@ func Run(ctx context.Context, git, workspace string, req job.Request) ([]byte, e
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return nil, err
 	}
-	blob, err := run(nil, "hash-object", "-w", "--no-filters", "--", TaskFile)
+	blob, err := repo.Git(ctx, 4096, nil, "hash-object", "-w", "--no-filters", "--", TaskFile)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := run(nil, "update-index", "--add", "--cacheinfo", "100644,"+strings.TrimSpace(string(blob))+","+TaskFile); err != nil {
+	if _, err := repo.Git(ctx, 4096, nil, "update-index", "--add", "--cacheinfo", "100644,"+strings.TrimSpace(string(blob))+","+TaskFile); err != nil {
 		return nil, err
 	}
-	return run(nil, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
-		"--src-prefix=a/", "--dst-prefix=b/", req.Source.Tree, "--", TaskFile)
+	return repo.Diff(ctx, 1<<20, TaskFile)
 }

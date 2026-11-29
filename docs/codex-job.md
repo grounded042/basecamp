@@ -1,0 +1,69 @@
+# Run a synthetic Codex job
+
+The Codex adapter uses the same disposable-worker lifecycle and patch export as the offline mock. The Mac runs Codex app-server and a scripted loopback model fixture. The ARM64 NixOS worker runs the matching executor. The fixture requests a shell command, a native patch, and a readback. Keep this workflow on synthetic repositories and tasks.
+
+## Build and run
+
+Use the existing trusted ARM64 builder to build `packages.aarch64-linux.worker-codex-image`. The image contains the official Codex 0.169.0 ARM64 executor and matching bubblewrap from the checksum-pinned release. The host `codex` executable must also be the reviewed version 0.169.0. [Builder procedure](worker-image.md#build-and-record-the-smoke-image) · [Pinned release assets](https://github.com/openai/codex/releases/expanded_assets/rust-v0.169.0)
+
+On trusted ARM64 Linux, use the tracked project files or a reviewed staging snapshot to build and checksum the image.
+
+```sh
+nix build --no-update-lock-file .#packages.aarch64-linux.worker-codex-image \
+  --out-link result-worker-codex
+shasum -a 256 result-worker-codex/basecamp-worker-codex.raw
+```
+
+On Apple Silicon macOS with the pinned development tools and the reviewed Codex executable on `PATH`:
+
+```sh
+go build -o /tmp/basecamp ./cmd/basecamp
+/tmp/basecamp run -agent codex-synthetic \
+  -repo /path/to/synthetic-repository \
+  -task 'Run the synthetic Codex fixture' \
+  -image result-worker-codex/basecamp-worker-codex.raw \
+  -image-sha256 "$reviewed_codex_image_sha256" \
+  -out /path/to/new-proposed.patch
+```
+
+The fixture creates `basecamp-command.txt` and `basecamp-patch.txt` in the worker. Use a fixture repository with those paths available. Review the resulting patch independently. Use the default mock mode and its own worker image for inexpensive tests. [Mock workflow](mock-job.md)
+
+## Isolation and failure handling
+
+- The host starts one private stdio app-server with fresh configuration, home, and temporary directory. It disables the local executor, hooks, plugins, apps, and web search. The macOS profile limits outbound connections to the job's two loopback ports and writes to the private state directory. The provider fixture issues a synthetic bearer for the host app-server environment. The worker boots with a clean environment and a distinct, empty executor home.
+- The worker inherits the offline image's disabled VirtIO network driver and Tart's discard-only packet attachment. The host opens Tart's private Unix control socket, which connects to guest vsock port 8080. The worker checks the host CID. Bubblewrap uses Netlink to configure loopback inside its private network namespace. The guest service's IP filter permits loopback and the Tart packet sink enforces the outer boundary. A fixed control record requests readiness, opens the executor stream, or requests export. The stream reaches only the in-guest loopback executor. Its native WebSocket handshake checks a fresh per-job capability. The request disk carries the SHA-256 verifier. The app-server receives the bearer in private configuration. [Reviewed vsock controls](softnet-isolation.md#second-scoped-trial-on-generation-17) · [Pinned Tart control socket](https://github.com/openai/tart/blob/2.37.0/Sources/tart/ControlSocket.swift) · [Pinned executor authentication](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/exec-server/README.md#authentication)
+- The adapter checks the remote working directory and thread selection before submitting a turn. It binds completion to the job's thread and turn IDs. An independent watcher detects loss of the relay or VM. A disconnect, deadline, or cancellation aborts the job, attempts a bounded interrupt for a known active turn, and tears down the host process and worker. The app-server relay accepts a single connection, so a transport interruption cannot reconnect through it. The CLI exports a bounded patch only after successful completion and disposal of the VM. [Host and executor contract](codex-executor-contract.md)
+- This synthetic workflow keeps the production transport, capability rotation, provider redirects, subscription and API authentication, and credential gates open. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
+
+## Verification
+
+Run the unit tests and the unprivileged macOS host profile check.
+
+```sh
+go test -race ./...
+go vet ./...
+BASECAMP_CODEX_HOST_CHECK=1 go test -count=1 -v ./internal/codex -run '^TestLiveHostProfile$'
+```
+
+The live suite checks a successful patch, a controlled guest file collision, a transport disconnect, a turn deadline, and cancellation. Disconnect, timeout, and cancellation start during the first authenticated model request. For every case, the suite checks the tracked and untracked host canaries, VM cleanup, and removal of the private Codex state.
+
+```sh
+BASECAMP_CODEX_IMAGE="$image" BASECAMP_CODEX_SHA256="$reviewed_codex_image_sha256" \
+  go test -count=1 -v -timeout 17m ./internal/codex -run '^TestLiveTart$'
+```
+
+## Runtime results
+
+The corrected ARM64 image passed all five cases on Tart 2.37.0 with Codex 0.169.0. The job reached the synthetic model only through the host app-server. The native guest executor rejected missing and incorrect capabilities. The guest shell verified Linux, an unprivileged user, loopback-only interfaces, and the absence of the tested provider environment value, auth file, and host canary.
+
+| Case | Observed result |
+| --- | --- |
+| Success | The guest shell and native `apply_patch` created the two expected files. Guest readback verified both markers. The returned patch passed `git apply --cached --check`. |
+| Guest failure | A committed file at the fixture's output path triggered the expected collision error. The job returned no patch. |
+| Disconnect | Closing the executor relay during the first authenticated model request returned a transport error and no patch. |
+| Timeout | Holding that request past the four-second test deadline returned a deadline error and no patch. |
+| Cancellation | Canceling during that request returned a cancellation error and no patch. |
+
+The suite verified the host canary and both host working-copy canaries, as well as removal of the Tart worker and private Codex state, in every case. The corrected source image's SHA-256 matched before and after all five runs: `231234dc135c2567deb5ca67ca62306061972b1c8243c4699d5f3b812e1206db`. A checksum-matched sparse copy of the 40 GiB raw image used about 1.2 GiB on disk and was removed after testing.
+
+The first image reached authenticated inference but failed when bubblewrap opened its Netlink routing socket. Allowing `AF_NETLINK` in the guest service enabled loopback setup inside bubblewrap's private network namespace. The passing suite kept the guest IP policy and the outer discard-only Tart attachment in place. Production isolation and credential gates remain open. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
