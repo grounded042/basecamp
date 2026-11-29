@@ -18,6 +18,9 @@
     workerNetworkTest = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-network-test.nix];
     };
+    workerJob = nixpkgs.lib.nixosSystem {
+      modules = [./nix/worker-job.nix];
+    };
     softnetIsolation = pkgs.softnet.overrideAttrs (final: _: {
       version = "0.26.0";
       src = pkgs.fetchurl {
@@ -27,7 +30,7 @@
     });
   in {
     devShells.${system}.default = pkgs.mkShellNoCC {
-      packages = [pkgs.tart pkgs.softnet];
+      packages = [pkgs.tart pkgs.softnet pkgs.go pkgs.git];
     };
 
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
@@ -53,8 +56,10 @@
       linux-builder-guest = linuxBuilder.nixosConfig.system.build.toplevel;
       worker-smoke-image = workerSmoke.config.system.build.image;
       worker-network-test-image = workerNetworkTest.config.system.build.image;
+      worker-job-image = workerJob.config.system.build.image;
     };
     nixosConfigurations.worker-smoke = workerSmoke;
     nixosConfigurations.worker-network-test = workerNetworkTest;
+    nixosConfigurations.worker-job = workerJob;
   };
 }

@@ -69,11 +69,15 @@ basecamp/
   flake.nix
   flake.lock
   nix/                 # host tooling and worker definitions as needed
-  cmd/                 # later: Go CLI
-  internal/            # later: implementation
+  cmd/                 # Go CLI and offline guest executable
+  internal/            # job lifetime, source, artifact and worker code
 ```
 
 Keep the initial tree minimal. Add files only when used. Expected eventual flake outputs: host dev shell and packages, Darwin module, and worker NixOS configuration/build outputs. The worker image must be appropriate for Tart, not merely an arbitrary NixOS configuration.
+
+## Offline mock workflow
+
+The first CLI slice runs one local Git tree and task in a disposable Tart VM and returns an unapplied patch. The job package keeps provisioning and destruction separate from agent execution. A dedicated job image reads source from a private read-only raw disk and writes a bounded result to a second disk. Its network attachment discards all Ethernet frames outside the guest. This workflow uses a deterministic mock with no provider or model traffic. Production transports and real credentials remain subject to the roadmap gates. [CLI workflow and test](mock-job.md)
 
 ## ARM64 worker images
 

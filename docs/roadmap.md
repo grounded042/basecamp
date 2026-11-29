@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Milestone 1 remains open. The trial transport is temporary, several isolation paths still need evidence, and there is no Go orchestrator or real provider authentication.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. The first Go CLI slice has completed an offline mock job end to end in a disposable Tart VM. Milestone 1 remains open. Several isolation paths still need evidence, and there is no persistent orchestrator or real provider authentication.
 
 ## Completed milestones and slices
 
@@ -16,13 +16,17 @@ The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor tri
 | Credential routing review | Reviewed Codex masking and the standalone network proxy. The separate Responses API proxy passed its synthetic method, path, and header-substitution checks, then followed a `307` to a second origin and forwarded the body. Its API-key mode does not satisfy the fixed-destination gate in that release. [Credential boundary review](codex-credential-broker.md) |
 | Synthetic Codex host/executor trial | Codex 0.169.0 and the matching ARM64 executor and sandbox helper ran against a synthetic model fixture. Worker commands and native patch/readback ran in the guest. The trial used private host app-server state, denied unrelated session lookup and raw host file RPCs, and found no provider value or auth file in the tested guest locations. Missing and wrong capabilities were rejected. No local execution or authentication fallback was observed after a relay disconnect. Codex needed a bounded interrupt in the repeat and reported `interrupted`. [Adapter contract and runtime results](codex-executor-contract.md) |
 
+## Offline Go CLI slice
+
+The existing ARM64 VZ builder produced the dedicated job image. The offline job completed in Tart 2.37.0 and returned an unapplied patch that passed Git's applicability check. The committed-file collision, short provisioning deadline, and live cancellation each returned an error, removed the private VM and temporary disks, and produced no patch. A separate live smoke-image test verified cleanup after a deadline during Tart run, including exit of the private packet sink. Go race tests and vet passed. [Mock job runbook and runtime evidence](mock-job.md#runtime-verification)
+
 ## Current implementation priorities
 
-1. Review the documentation checkpoint. Keep new implementation limited to an owner-approved slice.
+1. Review the completed offline CLI slice and its patch and isolation evidence before expanding the workflow.
 2. Close the isolation gaps with approved synthetic fixtures, positive controls, and captures on both sides of the boundary. Preserve scoped activation, checksum checks, and rollback. Request approval before any privileged host change.
 3. Review converging Softnet on a single pin. The development shell takes the locked nixpkgs package and the isolation module overrides it to `0.26.0`. Review the package and policy differences, then rerun the isolation and rollback checks against the exact proposed pin. Record the decision before changing versions.
 4. Evaluate one production candidate for the private worker transport and a dedicated trusted Codex profile. Keep the pinned Codex `0.169.0` baseline explicit. Test with synthetic credentials and a synthetic model until the gates below are met. Keep Codex's experimental executor protocol behind the [provider-independent adapter boundary](codex-executor-contract.md).
-5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. After the worker boundary and artifact export are approved, run one bounded synthetic job against a disposable, noncritical repository, export a patch, and verify it independently. GitHub publishing needs separate scoped approval.
+5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Review the offline CLI artifact boundary and its synthetic job evidence. Approve any broader or connected workflow separately. GitHub publishing needs separate scoped approval.
 
 ## Deferred security work and credential gates
 
@@ -48,7 +52,7 @@ Use both positive and negative runtime tests and preserve the fixtures and proce
 
 ## Unresolved architecture decisions
 
-- **Execution and network policy.** Select a production worker control and artifact transport, the final narrowly scoped Softnet privileges and egress mechanism, and per-worker or shared network topology. Decide how to build and register the future Nix-enabled worker separately from the smoke and network test images.
+- **Execution and network policy.** Select a production worker control and artifact transport, the final narrowly scoped Softnet privileges and egress mechanism, and per-worker or shared network topology. Decide how to build and register the future Nix-enabled worker separately from the smoke, network test, and offline job images.
 - **Provider and repository access.** Decide how the host owns ChatGPT and API-key authentication, audit and usage controls, and any narrowly scoped third-party broker. Continue to prefer existing implementations. Decide GitHub App permissions, branch protection, CI and independent verification before publishing PRs. Keep provider and repository credentials out of workers.
 - **Artifacts.** Define bounded patch and evidence export, integrity validation, retention, and trusted isolated verification of untrusted outputs. No tool may execute arbitrary worker output on the host.
 - **Orchestration.** After the candidate evaluations, decide the Go reference layout, stable adapter interface, job state schema and persistence, and cancellation, recovery, and budget enforcement. Keep experimental provider protocols replaceable. The initial services budget remains USD 100/month with explicit approval for paid usage.

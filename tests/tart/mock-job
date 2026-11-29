@@ -1,0 +1,96 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+if [[ $# != 2 ]]; then
+  echo "usage: tests/tart/mock-job JOB_RAW REVIEWED_SHA256" >&2
+  exit 2
+fi
+
+image=$1
+digest=$2
+scratch=$(mktemp -d /tmp/basecamp-job-test.XXXXXX)
+mkdir "$scratch/tmp"
+export TMPDIR="$scratch/tmp"
+repo="$scratch/source"
+result="$scratch/proposed.patch"
+# Use only synthetic fixtures and an empty Git configuration.
+git_bin=$(command -v git)
+fixture_git() {
+  env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null "$git_bin" "$@"
+}
+fixture_git init -q --template= "$repo"
+printf '%s\n' 'committed fixture' > "$repo/README.md"
+fixture_git -C "$repo" add README.md
+fixture_git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+printf '%s\n' 'uncommitted canary' > "$repo/README.md"
+printf '%s\n' 'host-only fixture' > "$repo/BASECAMP_TASK.md"
+
+go build -o "$scratch/basecamp" ./cmd/basecamp
+job=("$scratch/basecamp" run -repo "$repo" -task 'Review the synthetic fixture'
+  -image "$image" -image-sha256 "$digest")
+run() { "${job[@]}" "$@"; }
+verify_cleanup() {
+  if [[ -n $(find "$TMPDIR" -mindepth 1 -maxdepth 1 -name 'basecamp-job-*' -print) ]]; then
+    echo "Disposable worker state remains under $TMPDIR" >&2
+    exit 1
+  fi
+}
+verify_image() {
+  printf '%s  %s\n' "$digest" "$image" | shasum -a 256 -c -
+}
+printf 'Synthetic fixtures and patch directory %s\n' "$scratch"
+verify_image
+run -out "$result"
+verify_cleanup
+grep -Fx '+Review the synthetic fixture' "$result"
+test "$(cat "$repo/README.md")" = 'uncommitted canary'
+test "$(cat "$repo/BASECAMP_TASK.md")" = 'host-only fixture'
+fixture_git -C "$repo" apply --cached --check "$result"
+printf '%s\n' 'Success returned an applicable patch and preserved the working copy.'
+
+# Force the actual guest mock to fail exclusive creation at the task path.
+fixture_git -C "$repo" add BASECAMP_TASK.md
+fixture_git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm conflict
+if run -out "$scratch/failure.patch" >"$scratch/failure.log" 2>&1; then
+  echo 'The worker accepted an existing task path' >&2
+  exit 1
+fi
+grep -F 'worker reported failure (stage 4)' "$scratch/failure.log"
+test ! -e "$scratch/failure.patch"
+verify_cleanup
+
+# Confirm a short deadline cannot leave partial worker state or export a patch.
+if run -timeout 1s -out "$scratch/timeout.patch" >"$scratch/timeout.log" 2>&1; then
+  echo 'The job outlived its deadline' >&2
+  exit 1
+fi
+grep -F 'context deadline exceeded' "$scratch/timeout.log"
+test ! -e "$scratch/timeout.patch"
+verify_cleanup
+
+# Cancel after Tart starts and before the guest can return a result.
+"${job[@]}" -out "$scratch/cancel.patch" >"$scratch/cancel.log" 2>&1 &
+pid=$!
+trap 'kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true; exit 1' INT TERM
+started=
+for ((i = 0; i < 720; i++)); do
+  if ! kill -0 "$pid" 2>/dev/null; then
+    break
+  fi
+  if [[ -n $(find "$TMPDIR" -type s -name control.sock -print -quit) ]]; then
+    started=yes
+    break
+  fi
+  sleep 0.25
+done
+kill -TERM "$pid" 2>/dev/null || true
+if wait "$pid" || [[ -z "$started" ]]; then
+  echo 'Could not cancel a live Tart launch' >&2
+  exit 1
+fi
+trap - INT TERM
+grep -F 'run agent: Tart run: context canceled' "$scratch/cancel.log"
+test ! -e "$scratch/cancel.patch"
+verify_cleanup
+verify_image
+printf 'Synthetic Tart job tests passed. Review the patch at %s.\n' "$result"
