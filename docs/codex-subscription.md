@@ -1,6 +1,6 @@
 # Run a supervised ChatGPT subscription trial
 
-The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac, with Codex 0.169.0, the `tart-offline` package, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
+The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac, with Codex 0.169.0, the `tart-offline` package, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [How the Mac, VM, and OpenAI communicate](codex-job.md#how-an-offline-codex-job-works) · [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
 
 Real trials require fresh owner approval after the offline transport regression checks. [Second supervised attempt](#second-supervised-attempt)
 
@@ -150,3 +150,9 @@ The owner approved pinning Tart 2.40.1 for offline jobs. It includes the descrip
 Three consecutive synthetic subscription runs passed. Each completed one job in three fixture requests, verified the guest patch and host canaries, and started a second worker that rejected the previous executor bearer. The simulated provider revocation stopped that second job after one request and yielded no patch. Session and worker cleanup passed on all six boots. The host filesystem and destination checks passed, and both the test copy and source image matched the reviewed SHA-256 after the runs. The live tests used local fixtures. Real inference and account usage reconciliation await a separately approved trial.
 
 A separate disposable boot verified the live packet-discard child of Tart. Its descriptor 0 was a Unix socket and it had no IP socket. After the private control socket appeared, terminating only that discard process made Tart exit with `Softnet process terminated prematurely`. The job stopped before executor readiness, returned no patch, and removed its temporary state.
+
+## Third supervised attempt
+
+The approved attempt on 2026-11-30 completed sign-in, model selection, and executor authentication on Tart 2.40.1. The host sent one HTTPS inference request and received HTTP `200`. The guard rejected the response before it streamed any data to Codex. The diagnostic grouped invalid event-stream media type, unexpected content encoding, and declared lengths above 1 MiB under one message. The exact condition remains unknown. The job exited without a patch, removed the worker and trial files, and completed the refresh-token revocation request. Account usage still requires operator reconciliation.
+
+The host now explicitly requests an uncompressed event stream and reports each of those three rejections separately using fixed strings. The event-stream check, size limits, route, and request budget still apply. Regression tests passed for one permitted stream and all three rejection cases. A Tart replay passed with three synthetic inference responses and a valid patch, followed by a revoked-token test without a patch. The Mac filesystem and redirect checks also passed. The next real attempt requires fresh approval.

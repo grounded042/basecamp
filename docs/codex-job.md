@@ -2,6 +2,38 @@
 
 The Codex adapter uses the same disposable-worker lifecycle and patch export as the offline mock. The Mac runs Codex app-server and a scripted loopback model fixture. The ARM64 NixOS worker runs the matching executor. The fixture requests a shell command, a native patch, and a readback. Keep this workflow on synthetic repositories and tasks.
 
+## How an offline Codex job works
+
+**The Mac talks to the model. The VM runs the tools.** The diagram shows a subscription job. In a synthetic job, a local fixture takes the place of OpenAI.
+
+```mermaid
+sequenceDiagram
+    box Trusted Mac
+        participant B as Basecamp
+        participant C as Codex app-server
+    end
+    participant V as Offline VM executor
+    participant O as OpenAI
+
+    B->>V: Boot with the job disk containing the executor bearer hash
+    B->>C: Start app-server with its private per-job config
+    C->>V: Open WebSocket over vsock and present the executor bearer
+    C->>O: Send task via the host inference guard with the OAuth access token
+    O-->>C: Request a command or file edit
+    C->>V: Run the requested tool over the existing connection
+    V-->>C: Return the tool result over vsock
+    C->>O: Include the tool result in the next HTTPS request
+    B->>V: Collect the proposed patch and destroy the VM
+```
+
+Vsock is the private connection between the Mac and its VM. It works with the VM's network off. The executor bearer is a temporary password that Basecamp generates for that connection. The OAuth access token comes from OpenAI after browser consent and authenticates the Mac's requests to OpenAI. Source excerpts and command output can reach the model through those requests. [Credential provisioning](#per-job-executor-credential) · [Subscription runbook](codex-subscription.md)
+
+### What the worker can influence
+
+A worker can return misleading tool output or a malicious patch. The model may act on that output, so Basecamp limits the actions it can take. Codex's local executor and host Code Mode are disabled. In subscription mode, the Mac sandbox restricts file access and process execution and allows outbound connections only to the job's two loopback ports. The inference guard limits requests to one approved HTTPS endpoint within the job budget. The CLI returns a patch for independent review.
+
+Synthetic checks exercised guest command and file placement, blocked reads of host canaries, redirect rejection, failure on disconnect, and worker cleanup. The pinned app-server still parses messages from the worker, so a bug in that parser or the transport remains a risk beyond those tests. [Runtime results](#runtime-results)
+
 ## Build and run
 
 Use the existing trusted ARM64 builder to build `packages.aarch64-linux.worker-codex-image`. The image contains the official Codex 0.169.0 ARM64 executor and matching bubblewrap from the checksum-pinned release. The host `codex` executable must also be the reviewed version 0.169.0. [Builder procedure](worker-image.md#build-and-record-the-smoke-image) · [Pinned release assets](https://github.com/openai/codex/releases/expanded_assets/rust-v0.169.0)
@@ -41,7 +73,7 @@ The fixture creates `basecamp-command.txt` and `basecamp-patch.txt` in the worke
 
 1. After provisioning the disposable root disk and before booting it, the host CLI generates 32 bytes with Go's cryptographic random generator and hex-encodes them as the executor bearer. The CLI writes the SHA-256 digest of that encoded value to the header of the private request disk. The disk also carries the task and committed Git tree and is attached read-only. [Bearer generation](../internal/codex/agent.go) · [Request disk format](../internal/remotewire/remote.go)
 2. On boot, the guest reads that header from `/dev/vdb` and starts `codex-exec-server` on guest loopback with the digest as its verifier. Every VM starts from the same image and gets a separate request disk with a fresh verifier. The CLI requires HTTP `401` for both a missing bearer and a randomly generated wrong bearer before starting app-server. [Guest bootstrap](../cmd/basecamp-executor/main_linux.go) · [Executor authentication](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/exec-server/README.md#authentication)
-3. The host CLI writes the bearer to a mode-`0600` `environments.toml` in its private per-job Codex directory. Host app-server presents it during the WebSocket upgrade. The single-client host relay carries that request through Tart and vsock to the guest, where the executor sees and checks the bearer. This bearer authorizes access to that VM's executor. The subscription access token is supplied separately to the host app-server for inference through the fixed host guard. [Host configuration](../internal/codex/profile.go) · [Subscription route](codex-subscription.md)
+3. The host CLI writes the bearer to a mode-`0600` `environments.toml` in its private per-job Codex directory. Host app-server reads it and adds it as an `Authorization: Bearer` header to the WebSocket upgrade. The host loopback relay copies those bytes into Tart's Unix control socket, Tart passes them over vsock, and the guest wrapper forwards them to the guest executor on loopback. The executor sees the raw bearer, hashes it, and compares it with the preboot verifier. Only that VM's executor accepts the locally generated bearer. OpenAI issues a separate OAuth access token, which stays on the Mac and authenticates inference through the host guard. [Host configuration](../internal/codex/profile.go) · [Subscription route](codex-subscription.md)
 4. A disconnect ends the job. Teardown closes the relay, stops the executor, destroys the VM and its request disk, and removes the host config. The bearer has no independent expiry field. Its practical lifetime is bounded by the job and the private listener. The next worker has a fresh bearer and rejects the previous one. [Job teardown](../internal/job/job.go) · [Live rotation check](../internal/codex/subscription_live_test.go)
 
 ## Verification

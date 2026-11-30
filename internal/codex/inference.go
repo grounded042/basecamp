@@ -82,6 +82,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Originator", "basecamp")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept-Encoding", "identity")
 	req.GetBody = nil
 	// RoundTrip issues a single HTTP request. A redirect is a provider error.
 	resp, err := g.transport.RoundTrip(req)
@@ -97,9 +98,17 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil || media != "text/event-stream" || resp.Header.Get("Content-Encoding") != "" ||
-		resp.ContentLength > maxInferenceOutput {
-		g.fail(errors.New("unexpected subscription response"))
+	var responseErr error
+	switch {
+	case err != nil || media != "text/event-stream":
+		responseErr = errors.New("provider response is not an event stream")
+	case resp.Header.Get("Content-Encoding") != "":
+		responseErr = errors.New("provider response uses an unsupported content encoding")
+	case resp.ContentLength > maxInferenceOutput:
+		responseErr = errors.New("provider response declared a length above the limit")
+	}
+	if responseErr != nil {
+		g.fail(responseErr)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}

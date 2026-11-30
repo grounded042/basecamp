@@ -38,6 +38,7 @@ func TestInferencePolicy(t *testing.T) {
 				}
 				if r.URL.String() != "https://fixed.test"+inferencePath || r.Method != "POST" ||
 					r.Header.Get("Authorization") != "Bearer synthetic" || r.Header.Get("Cookie") != "" ||
+					r.Header.Get("Accept-Encoding") != "identity" ||
 					r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("X-Forwarded-Host") != "" || r.GetBody != nil {
 					t.Error("upstream request escaped its envelope")
 				}
@@ -127,6 +128,42 @@ func TestInferenceFailureSticks(t *testing.T) {
 				strings.Contains(w.Body.String(), "purchase") || gate.result(nil) == nil ||
 				inferenceCall(gate).Code != http.StatusTooManyRequests || gate.started != 1 {
 				t.Fatal("provider failure allowed redirect, leakage, retry or a successful result")
+			}
+		})
+	}
+}
+
+func TestInferenceResponsePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, media, encoding, problem string
+		length                         int64
+	}{
+		{"event stream", "text/event-stream; charset=utf-8", "", "", -1},
+		{"other media", "application/json", "", "provider response is not an event stream", -1},
+		{"encoded", "text/event-stream", "synthetic private header", "provider response uses an unsupported content encoding", -1},
+		{"declared oversized", "text/event-stream", "", "provider response declared a length above the limit", maxInferenceOutput + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const stream = "data: synthetic fixture\n\n"
+			gate := testInference(func(*http.Request) (*http.Response, error) {
+				resp := inferenceResponse(http.StatusOK, stream)
+				resp.Header.Set("Content-Type", tc.media)
+				resp.Header.Set("Content-Encoding", tc.encoding)
+				resp.ContentLength = tc.length
+				return resp, nil
+			})
+			w := inferenceCall(gate)
+			err := gate.result(nil)
+			if tc.problem == "" {
+				if w.Code != http.StatusOK || w.Body.String() != stream || err != nil {
+					t.Fatalf("event stream did not pass: HTTP %d, %v", w.Code, err)
+				}
+				return
+			}
+			if w.Code != http.StatusBadGateway || w.Body.Len() != 0 || err == nil ||
+				err.Error() != tc.problem || gate.finished != 0 || inferenceCall(gate).Code != http.StatusTooManyRequests ||
+				gate.started != 1 {
+				t.Fatalf("response rejection violated policy: HTTP %d, %v", w.Code, err)
 			}
 		})
 	}

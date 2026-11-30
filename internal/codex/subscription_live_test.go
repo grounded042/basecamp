@@ -65,7 +65,8 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	fixture := &fixture{key: accessToken, model: subscriptionModel, workspace: remotewire.Workspace, canary: hostCanary}
 	var hits, revokedHits atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RequestURI() != inferencePath || r.Header.Get("Authorization") != "Bearer "+accessToken || r.Header.Get("Chatgpt-Account-Id") != "" {
+		if r.URL.RequestURI() != inferencePath || r.Header.Get("Authorization") != "Bearer "+accessToken ||
+			r.Header.Get("Chatgpt-Account-Id") != "" || r.Header.Get("Accept-Encoding") != "identity" {
 			t.Error("upstream received unexpected subscription request metadata")
 			w.WriteHeader(http.StatusBadRequest)
 			return

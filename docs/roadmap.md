@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. Two approved Sign in with ChatGPT (SIWC) attempts completed browser sign-in and stopped before inference. Offline jobs now use Tart 2.40.1, which passed repeated synthetic runs after the control-socket crash in 2.37.0. The next real attempt requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The third approved Sign in with ChatGPT (SIWC) trial passed worker authentication on Tart 2.40.1 and made one inference request. The host guard rejected the response before streaming, and the job produced no patch. Another real attempt requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -36,9 +36,11 @@ The approved retry passed the OAuth handoff and reached worker readiness. Tart 2
 
 The owner-approved `tart-offline` package pins Tart 2.40.1 independently of the network-enabled Softnet trial. The five Codex lifecycle cases, three consecutive synthetic subscription runs, and the host filesystem and destination checks passed. The existing image checksum matched after testing. Each subscription run verified that the next worker rejected the prior executor bearer and that synthetic provider revocation stopped inference without a patch. Terminating the live discard process also stopped the VM and withheld the patch. The separate mock image was absent from the store, so this upgrade was exercised with the Codex image. [Upgrade evidence](codex-subscription.md#tart-2401-regression-results) · [Credential provisioning](codex-job.md#per-job-executor-credential)
 
+The third trial received HTTP `200` for one request. The host guard rejected the response format or declared size before forwarding bytes. The guard now explicitly requests an uncompressed stream and distinguishes a media-type, encoding, or declared-size rejection without recording raw headers or bodies. The operator still needs to reconcile usage for the single provider request. [Third attempt](codex-subscription.md#third-supervised-attempt)
+
 ## Current implementation priorities
 
-1. Request fresh owner approval for one bounded SIWC inference job. Verify account allowance, the per-app plan and credit settings, and the account-specific model catalog before inference. Verify the patch, usage, and dedicated registration teardown afterward.
+1. Reconcile usage for the third SIWC trial. Obtain fresh owner approval before a bounded retry with the response diagnostics. Verify account allowance, per-app plan and credit settings, and the account-specific model catalog before inference. Verify any patch, reconcile usage, and confirm registration teardown afterward.
 2. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 3. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows and GitHub publishing separately.
