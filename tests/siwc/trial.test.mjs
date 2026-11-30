@@ -3,6 +3,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import https from "node:https";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -47,18 +49,59 @@ test("the Go CLI reads buffered Unix stdin after the Node sender closes", { skip
   assert.match(stderr, /a fresh app-issued Sign in with ChatGPT access token is required/);
 });
 
+const eventFrame = 'event: response.created\ndata: {"private":"fixture"}\n\n';
+const probeCases = {
+  "probe event stream": {
+    status: 200, type: "text/event-stream; charset=utf-8", category: "text/event-stream",
+    body: eventFrame, shape: "event-stream framing", id: "req_synthetic_fixture",
+  },
+  "probe event stream without a media type": { status: 200, category: "missing", body: eventFrame, shape: "event-stream framing" },
+  "probe empty response": { status: 200, category: "missing", body: "", shape: "empty" },
+  "probe JSON error": {
+    status: 200, type: "application/json", category: "application/json",
+    body: '{"error":{"message":"private fixture"}}', shape: "JSON error",
+  },
+  "probe JSON response": { status: 200, category: "missing", body: '{"object":"response"}', shape: "JSON response" },
+  "probe HTML": { status: 200, type: "text/html", category: "text/html", body: "<!DOCTYPE html>", shape: "HTML" },
+  "probe redirect": { status: 307, category: "missing", shape: "other" },
+  "probe unknown media": {
+    status: 200, type: "application/x-private-fixture", category: "other", shape: "other", id: "private fixture id",
+  },
+  "probe invalid media": { status: 200, type: "private fixture", category: "invalid", shape: "other" },
+  "probe incomplete body at the cap": {
+    status: 200, category: "missing", body: "p".repeat(16 << 10), shape: "prefix limit", keepOpen: true,
+  },
+  "probe unexpected compression": {
+    status: 200, type: "text/event-stream", category: "text/event-stream", encoding: "gzip", shape: "encoded", keepOpen: true,
+  },
+  "probe canceled": {},
+  "probe model absent": {},
+  "probe without a saved registration": {},
+};
+
 for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed",
-  "wrong returning account", "pending registration", "different host", "already running"]) {
-  test(mode, { skip: !dist }, async (t) => {
+  "wrong returning account", "pending registration", "different host", "already running", ...Object.keys(probeCases)]) {
+  test(mode, { skip: !dist, timeout: 5000 }, async (t) => {
     let authorization;
     let launches = 0;
     let catalogs = 0;
     let revocations = 0;
     let signIns = 0;
+    let providerPosts = 0;
+    let clientRequestId;
+    const probe = probeCases[mode];
     const messages = [];
     const now = Math.floor(Date.now() / 1000);
     const callbackCode = "synthetic-code";
     const httpGet = globalThis.fetch;
+    if (probe) {
+      t.mock.method(https, "request", (url, options, reply) => {
+        assert.equal(url, resource + "/responses");
+        assert.equal(options.agent, false);
+        assert.ok(options.signal instanceof AbortSignal);
+        return request(fixtureURL, options, reply);
+      });
+    }
     t.mock.method(globalThis, "fetch", async (input, options) => {
       const url = String(input);
       assert.equal(options.redirect, "error");
@@ -94,7 +137,7 @@ for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonc
       case resource + "/models": {
         catalogs++;
         assert.equal(new Headers(options.headers).get("authorization"), "Bearer " + access);
-        const models = mode === "model absent" ? [] :
+        const models = ["model absent", "probe model absent"].includes(mode) ? [] :
           [{ slug: "gpt-6.1-sol", display_name: "Sol", visibility: "list" }];
         return Response.json({ models });
       }
@@ -112,11 +155,49 @@ for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonc
     const registration = join(scratch, "registration.json");
     const saved = { hostId: hostID, clientId: client, subject: "synthetic-identity" };
     const pending = { hostId: hostID, clientId: client };
-    const returning = mode === "wrong returning account" || mode === "pending registration";
-    if (mode === "wrong returning account") await writeFile(registration, JSON.stringify(saved), { mode: 0o600 });
+    const returning = mode === "wrong returning account" || mode === "pending registration" || Boolean(probe);
+    if (mode === "wrong returning account" || (probe && mode !== "probe without a saved registration")) {
+      await writeFile(registration, JSON.stringify(saved), { mode: 0o600 });
+    }
     if (mode === "pending registration") await writeFile(registration, JSON.stringify(pending), { mode: 0o600 });
     if (mode === "different host") await writeFile(registration, JSON.stringify({ ...saved, hostId: "other" }), { mode: 0o600 });
     if (mode === "already running") await mkdir(registration + ".lock", { mode: 0o700 });
+    let fixtureURL;
+    if (probe) {
+      const server = createServer(async (req, res) => {
+        providerPosts++;
+        assert.ok(probe.status, "provider request skipped the operator or registration gate");
+        assert.equal(req.method, "POST");
+        assert.equal(req.url, "/responses");
+        assert.equal(req.headers.authorization, "Bearer " + access);
+        assert.equal(req.headers.originator, "basecamp");
+        assert.equal(req.headers.accept, "text/event-stream");
+        assert.equal(req.headers["accept-encoding"], "identity");
+        clientRequestId = req.headers["x-client-request-id"];
+        assert.match(clientRequestId, /^[0-9a-f-]{36}$/);
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        assert.deepEqual(JSON.parse(Buffer.concat(chunks).toString("utf8")), {
+          model: "gpt-6.1-sol", input: [{ role: "user", content: "Say exactly: Hello, world!" }],
+          reasoning: { effort: "low" }, store: false, stream: true,
+        });
+        if (probe.type) res.setHeader("Content-Type", probe.type);
+        if (probe.id) res.setHeader("X-Request-Id", probe.id);
+        if (probe.encoding) res.setHeader("Content-Encoding", probe.encoding);
+        if (probe.status === 307) res.setHeader("Location", fixtureURL + "/private-fixture");
+        res.writeHead(probe.status);
+        if (probe.keepOpen) {
+          if (probe.body) res.write(probe.body);
+          else res.flushHeaders();
+        } else {
+          res.end(probe.body ?? "private response body");
+        }
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      fixtureURL = `http://127.0.0.1:${server.address().port}/responses`;
+      t.after(() => new Promise((resolve) => server.close(resolve)));
+    }
     const child = join(scratch, "basecamp");
     const handoff = join(scratch, "received");
     await writeFile(child, `#!${process.execPath}
@@ -130,11 +211,15 @@ assert.ok(!Object.values(process.env).includes(${JSON.stringify(access)}));
 assert.equal(readFileSync(0, "utf8"), ${JSON.stringify(access)});
 writeFileSync(${JSON.stringify(handoff)}, "received");
 `, { mode: 0o700 });
-    const args = [resolve(dist), hostID, mode === "accepted" ? child : "/usr/bin/true", "/usr/bin/true",
+    const args = probe ? ["--probe-response", resolve(dist), hostID, registration] :
+      [resolve(dist), hostID, mode === "accepted" ? child : "/usr/bin/true", "/usr/bin/true",
       "/private/tmp", "/dev/null", "a".repeat(64), "/private/tmp/fixture.patch", registration];
     const options = {
       report: (message) => messages.push(message),
-      confirm: async () => mode !== "operator canceled",
+      confirm: async (_signal, word) => {
+        if (probe) assert.equal(word, "probe");
+        return !["operator canceled", "probe canceled"].includes(mode);
+      },
       launch: mode === "accepted" ? undefined : async (_args, token) => {
         launches++;
         assert.equal(token, access);
@@ -162,9 +247,10 @@ writeFileSync(${JSON.stringify(handoff)}, "received");
       },
     };
     const result = await runTrial(args, options);
-    if (mode === "different host" || mode === "already running") {
+    if (["different host", "already running", "probe without a saved registration"].includes(mode)) {
       assert.equal(result, false);
       assert.equal(signIns, 0);
+      assert.equal(providerPosts, 0);
       assert.match(messages.join(" "), /registration/);
       return;
     }
@@ -173,15 +259,27 @@ writeFileSync(${JSON.stringify(handoff)}, "received");
       launches++;
       assert.equal(await runTrial(args, { ...options, confirm: async () => false }), false);
     }
-    assert.equal(result, ["accepted", "pending registration"].includes(mode));
+    assert.equal(result, ["accepted", "pending registration", "probe event stream"].includes(mode));
     assert.equal(signIns, mode === "accepted" ? 2 : 1);
     assert.equal(launches, ["accepted", "revocation failed", "pending registration"].includes(mode) ? 1 : 0);
-    assert.equal(catalogs, ["accepted", "model absent", "revocation failed", "pending registration"].includes(mode) ? 1 : 0);
+    const expectsCatalog = probe?.status ||
+      ["accepted", "model absent", "revocation failed", "pending registration", "probe model absent"].includes(mode);
+    assert.equal(catalogs, expectsCatalog ? 1 : 0);
     assert.equal(revocations, mode === "accepted" ? 2 : ["wrong nonce", "wrong returning account"].includes(mode) ? 0 : 1);
     assert.deepEqual(JSON.parse(await readFile(registration, "utf8")), mode === "wrong nonce" ? pending : saved);
     assert.equal((await stat(registration)).mode & 0o777, 0o600);
     await assert.rejects(stat(registration + ".lock"), { code: "ENOENT" });
     assert.ok(!messages.join(" ").includes(access) && !messages.join(" ").includes(refresh));
+    if (probe) {
+      assert.equal(providerPosts, probe.status ? 1 : 0);
+      if (probe.status) {
+        const id = probe.id === "req_synthetic_fixture" ? probe.id : "unavailable";
+        assert.deepEqual(messages, [
+          `SIWC response probe client request ID ${clientRequestId}.`,
+          `SIWC response probe: HTTP ${probe.status}, media type ${probe.category}, body ${probe.shape}, provider request ID ${id}.`,
+        ]);
+      }
+    }
     if (mode === "revocation failed") assert.match(messages.join(" "), /Disconnect basecamp/);
   });
 }

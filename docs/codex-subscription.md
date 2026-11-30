@@ -27,9 +27,9 @@ Codex 0.172.0 was the latest stable release at review. Its GPT-6.2 Sol catalog s
 - The helper pauses after OAuth. Typing `run` confirms the account-side controls and authorizes one attempt. The local guard admits at most three sequential inference requests with zero request or stream retries, 256 KiB of JSON and 1 MiB of response data per request, a 45-second turn, and a two-minute job deadline for the supervised command. It rejects alternate bearers, fast tiers, background work, hosted tools, redirects, and all routes other than the fixed POST. The helper performs one model-list read. Account changes, purchases, reset redemption, refresh during inference, and API-key fallback are outside the executable operations. The SIWC preview excludes `max_output_tokens`, so the provider-side token and credit ceilings come from the account controls. [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
 - The DevKit uses a browser and loopback callback, verifies state, PKCE and signed identity with the registered client and nonce, and checks the granted scope. OpenAI discovery confirms the authorize, exchange, JWKS and revocation routes are all on `auth.openai.com`. The helper retains the grant in memory for the trial, hands only the access token to Basecamp through the child input channel, and requests refresh-token revocation at teardown. The Go preflight rejects a wrong issuer, audience, credential type, scope, or near-expiry token. That preflight classifies the input. OpenAI verifies the bearer for model listing and inference. The app-server starts with a fresh host directory, its filesystem read allowlist, and only the job's two loopback destinations. The worker receives no provider token, auth files or host mounts. [SIWC sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) · [OpenAI discovery](https://auth.openai.com/.well-known/openid-configuration)
 
-## Exact commands for the owner's review
+## Prepare the pinned DevKit
 
-Run these commands from the reviewed Basecamp checkout on the Mac with the pinned tools. The preparation block obtains the offline Tart package, downloads the pinned DevKit and its integrity-locked dependencies with lifecycle hooks disabled, builds the CLI, and creates a disposable Git repository and sparse copy of the reviewed image. It performs no sign-in. The Codex and image store paths refer to the artifacts tested on the current host.
+Run from the reviewed Basecamp checkout on the Mac. These commands only fetch and build the pinned operator tooling. They use integrity-locked dependencies with lifecycle hooks disabled.
 
 ```sh
 set -eu
@@ -37,26 +37,13 @@ umask 077
 checkout="$(pwd -P)"
 trial="$(mktemp -d /private/tmp/basecamp-siwc.XXXXXX)"
 node_bin="$(command -v node)"
-native_codex=/nix/store/j8wdpzxj1v8y5cml8a8j75dkc6x965wk-codex-0.169.0/bin/codex
-tart_bin_dir="$(nix build --no-link --print-out-paths --no-update-lock-file .#tart-offline)/bin"
-source_image=/nix/store/010iwgk12bljzr24zibzl5vy41ld9ilw-basecamp-worker-codex/basecamp-worker-codex.raw
-image_sha256=231234dc135c2567deb5ca67ca62306061972b1c8243c4699d5f3b812e1206db
 devkit_rev=0a36fefeb913055c8c7a1a29b63d82b96b2e841a
 
-mkdir "$trial/version-home" "$trial/npm-home"
-test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
-  CODEX_HOME="$trial/version-home" TMPDIR="$trial/version-home" \
-  "$native_codex" --version)" = 'codex-cli 0.169.0'
-test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
-  TART_HOME="$trial/version-home" "$tart_bin_dir/tart" --version)" = '2.40.1'
 test "$("$node_bin" --version)" = 'v24.16.0'
-source_sum="$(/usr/bin/openssl dgst -sha256 -r "$source_image")"
-test "${source_sum%% *}" = "$image_sha256"
-/bin/dd if="$source_image" of="$trial/worker.raw" bs=1m conv=sparse
-go build -o "$trial/basecamp" ./cmd/basecamp
-
+mkdir "$trial/npm-home"
 fixture_git() {
-  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@"
+  env -i HOME="$trial/npm-home" PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@"
 }
 fixture_git clone --quiet --no-checkout --template= \
   https://github.com/openai/sign-in-with-chatgpt-devkit.git "$trial/devkit"
@@ -71,6 +58,68 @@ test "$(fixture_git -C "$trial/devkit" rev-parse HEAD)" = "$devkit_rev"
     --cache "$trial/npm-cache" --workspace @siwc/local --include-workspace-root
   env -i PATH="$PATH" HOME="$trial/npm-home" ./node_modules/.bin/tsc -p packages/local/tsconfig.json
 )
+```
+
+## Host-only response diagnostic
+
+**Get explicit owner approval before signing in or sending this request.** Use [ChatGPT Usage](https://chatgpt.com/settings/usage) to reconcile previous attempts and verify included allowance with app credits, automatic reload, and paid overage off.
+
+The probe uses the already verified registration. After a fresh browser sign-in, type `probe` to confirm the usage controls for one request. The helper checks the account model catalog for the same `gpt-6.1-sol` used in the failed job. It sends the documented greeting as a streaming request with low reasoning effort and `store: false`. It uses the same endpoint and response negotiation headers as the worker job. It sends no repo, tools, or job prompt and starts no worker or app-server. The request has a 20-second deadline, with zero retries or redirects. [Official inference example](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#2-call-the-responses-api)
+
+From the DevKit preparation shell, run the following after approval.
+
+```sh
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/basecamp"
+host_id="$(cat "$state_dir/siwc-host-id")"
+probe_status=0
+env -i HOME="$HOME" PATH=/usr/bin:/bin \
+  "$node_bin" "$checkout/scripts/siwc-trial.mjs" --probe-response \
+  "$trial/devkit/packages/local/dist" "$host_id" "$state_dir/siwc-registration.json" \
+  || probe_status=$?
+printf 'Response probe exit status %s\n' "$probe_status"
+case "$trial" in
+  /private/tmp/basecamp-siwc.*) /bin/rm -rf -- "$trial" ;;
+esac
+```
+
+The probe examines at most 16 KiB of the response body in memory, then closes the connection. It reports the HTTP status, a fixed media-type category, and a body classification such as empty, event-stream framing, JSON error, or HTML. It records no response content and decompresses nothing. It reports a sanitized `x-request-id` when present and sends a random `X-Client-Request-Id` so support can correlate a response missing a provider ID. Keep the request IDs in the private diagnostic record, outside version control. [OpenAI request IDs](https://developers.openai.com/api/reference/overview#debugging-requests)
+
+An HTTP `200` with SSE media type and framing shows that the response opened as expected. Stream completion remains untested. An HTTP `200` without the SSE media type shows the mismatch also occurs without Codex or Tart. Keep the worker's strict event-stream check while investigating. The helper revokes the renewable session on exit. Review the request in ChatGPT Usage after any outcome.
+
+All 26 synthetic operator cases passed. The fixture confirmed one POST, discarded the body after the cap, rejected redirects, and distinguished an empty response, SSE framing without a media type, and errors without logging raw values. Cancellation, a missing model, and a missing verified registration made zero inference requests. The existing offline Tart subscription test produced a valid patch with its synthetic provider, and its revoked-token, host filesystem, and redirect checks passed.
+
+### Header-only probe result
+
+The approved probe reauthorized the existing registration, confirmed the model was listed, and sent one inference request. It returned HTTP `200` with no usable `Content-Type` header and closed before consuming the body. The worker job's media-type failure is reproducible without the VM, Codex app-server, or worker request. The probe recorded no response body or request ID, so the cause of the missing header and inference completion remain unknown.
+
+The session revocation request completed, the registration lock was released, and the temporary DevKit was removed. Account usage still needs reconciliation. [OpenAI error diagnostics](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery#errors-and-connection-recovery)
+
+### Bounded response diagnostic result
+
+On 2026-11-30, the approved diagnostic reused the saved registration and sent one host-only request. HTTP `200` again arrived without a `Content-Type`. The body showed event-stream framing within the 16 KiB cap. No usable provider request ID was available. The operator has the client correlation ID for support. The probe retained no body and did not validate a terminal `response.completed` event. Revocation and temporary-state cleanup completed.
+
+The evidence supports investigating a missing response header with OpenAI. Pinned Codex parses the response bytes as SSE and fails if the stream closes before completion. It is possible to review a narrowly scoped compatibility change for the fixed SIWC endpoint if the provider confirms the missing-header behavior. Any such change should require a valid Responses event before forwarding, reject explicit media-type mismatches, and preserve existing size, timeout, destination, and tool boundaries. The current worker guard still requires the SSE header. [Pinned Codex stream parser](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/codex-api/src/sse/responses.rs#L555) · [OpenAI request correlation](https://developers.openai.com/api/reference/overview#supplying-your-own-request-id-with-x-client-request-id)
+
+## Exact worker job commands for the owner's review
+
+From a fresh DevKit preparation shell, obtain the reviewed offline Tart package, build the CLI, and create the disposable Git repository and sparse copy of the worker image. The Codex and image store paths refer to artifacts tested on the current host.
+
+```sh
+native_codex=/nix/store/j8wdpzxj1v8y5cml8a8j75dkc6x965wk-codex-0.169.0/bin/codex
+tart_bin_dir="$(nix build --no-link --print-out-paths --no-update-lock-file .#tart-offline)/bin"
+source_image=/nix/store/010iwgk12bljzr24zibzl5vy41ld9ilw-basecamp-worker-codex/basecamp-worker-codex.raw
+image_sha256=231234dc135c2567deb5ca67ca62306061972b1c8243c4699d5f3b812e1206db
+
+mkdir "$trial/version-home"
+test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
+  CODEX_HOME="$trial/version-home" TMPDIR="$trial/version-home" \
+  "$native_codex" --version)" = 'codex-cli 0.169.0'
+test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
+  TART_HOME="$trial/version-home" "$tart_bin_dir/tart" --version)" = '2.40.1'
+source_sum="$(/usr/bin/openssl dgst -sha256 -r "$source_image")"
+test "${source_sum%% *}" = "$image_sha256"
+/bin/dd if="$source_image" of="$trial/worker.raw" bs=1m conv=sparse
+go build -o "$trial/basecamp" ./cmd/basecamp
 
 mkdir "$trial/repo"
 fixture_git -C "$trial/repo" init --quiet --template=
@@ -118,7 +167,7 @@ Keep the saved registration after successful revocation. Disconnect it in ChatGP
 
 ## Synthetic verification
 
-The preparation block completed against the pinned artifacts without sign-in. From that environment, use the pinned programs and the reviewed digest. The Node tests replace the browser and every external OAuth/model-list request. The Go tests use local TLS fixtures for inference.
+From the worker preparation shell, use the pinned programs and the reviewed digest. The Node tests replace the browser and external OAuth and model-list requests. A loopback fixture receives the media probe and verifies its request and response handling. The Go tests use local TLS fixtures for inference.
 
 ```sh
 PATH="$tart_bin_dir:$PATH" BASECAMP_SIWC_TEST_CLI="$trial/basecamp" \
@@ -172,4 +221,4 @@ The revised helper saved one verified registration on the Mac. The private recor
 
 The disposable worker authenticated, and the Mac made one inference request. The response had HTTP `200`, but its media type was missing, invalid, or something other than `text/event-stream`. The guard forwarded zero responses, and the job produced no patch. The helper completed the refresh-token revocation request and removed the disposable trial state. Token revocation preserves the app registration.
 
-The exact media type was not recorded. Keep the event-stream requirement. For a separately approved diagnostic, compare against one minimal host-only request using OpenAI's documented Responses example. Capture only the status and sanitized media-type category. This would help distinguish a provider response issue from a request-shape difference in the Codex integration. [Official inference example](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#2-call-the-responses-api)
+The exact media type was not recorded. The [host-only response diagnostic](#host-only-response-diagnostic) compares this result with a minimal request based on OpenAI's documented Responses example after separate approval. It keeps the event-stream requirement in place and helps distinguish a provider response issue from a request-shape difference in the Codex integration.

@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The fourth approved Sign in with ChatGPT (SIWC) trial made one inference request after worker authentication. The host guard rejected its media type before streaming, and the job produced no patch. Another real request requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The fourth approved Sign in with ChatGPT (SIWC) job stopped at the response media-type check. The host-only diagnostic also received HTTP `200` without a media type and found event-stream framing in the body. Successful real inference and a real patch remain open. Another real request requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -42,12 +42,27 @@ Repeated first-time sign-ins created several ChatGPT app entries. The helper now
 
 The fourth trial saved and checked the registration metadata locally. One real inference request received HTTP `200` and failed the event-stream media-type check. No patch or provider session was retained. The specific returned media type and account usage remain unverified. [Fourth attempt](codex-subscription.md#fourth-supervised-attempt)
 
+The approved host-only header probe reused the saved registration and received HTTP `200` with a missing media type. It closed before reading the body and completed revocation. The missing header reproduces the worker job's media-type failure without Codex or Tart. Provider response shape, usage, and stream completion remain unverified. [Header-only probe result](codex-subscription.md#header-only-probe-result)
+
+The expanded response diagnostic adds request correlation and classifies at most 16 KiB in memory. All 26 synthetic operator cases passed. The existing offline Tart subscription, host filesystem, and redirect checks also passed. [Diagnostic commands and checks](codex-subscription.md#host-only-response-diagnostic)
+
+One approved live diagnostic returned HTTP `200` without `Content-Type` and showed event-stream framing. It yielded no usable provider request ID, so use the privately recorded client correlation ID for support. The terminal completion event and account usage remain unverified. The helper revoked the session and removed its temporary state. [Diagnostic result](codex-subscription.md#bounded-response-diagnostic-result)
+
 ## Current implementation priorities
 
-1. Reconcile usage for the live SIWC trials. Prepare a minimal host-only comparison request using the official Responses example to diagnose the response media type. Obtain fresh owner approval before sending it, reuse the saved registration, and verify account allowance and spending settings. Preserve event-stream validation and revoke the renewable session afterward.
+1. Reconcile usage for the live SIWC trials. Investigate the missing response header with the provider using the private client correlation ID. Review any compatibility change before changing the response guard. Obtain fresh owner approval before further inference and verify a supervised job that returns an unapplied patch. Preserve event-stream validation, the offline worker boundary, and session revocation.
 2. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 3. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
-4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows and GitHub publishing separately.
+4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
+
+## Next implementation milestone
+
+Trusted GitHub publishing follows a successful supervised SIWC job. The milestone requires separate approval before implementation.
+
+- Use a dedicated GitHub App identity with short-lived, repository-scoped credentials. Keep GitHub credentials entirely outside worker VMs. Give the App no repository administration or workflow modification permissions.
+- Treat agent-produced patches as untrusted artifacts and validate them independently. Apply a patch only to a disposable checkout of the expected base commit. Keep the owner's personal working checkout outside the publishing workflow. Never execute agent-generated code on the trusted host.
+- Push only to a unique `basecamp/<job-id>` branch. Disallow force pushes and automatic merging.
+- Require GitHub-side protection of `main` with human approval and passing required CI checks. The Basecamp App must have no branch protection bypass. Fail closed when any required protection is absent or its status cannot be verified.
 
 ## Deferred security work and credential gates
 
@@ -61,9 +76,11 @@ Each gate requires evidence and owner review before introducing real provider or
 | Executor credentials and fail-closed jobs | Use a new disposable capability per job. Preserve the tested missing/wrong credential rejection, single relay connection, independent disconnect detection, bounded interrupt and cleanup. Recheck that a previously admitted credential fails after teardown and rotation on each transport or executor upgrade. Keep provider authentication fallback and local execution disabled. |
 | Provider request boundary | Keep the subscription inference route fixed to the approved HTTPS method, path, and origin. Use a separate reachable synthetic origin for redirect tests and rerun endpoint loss and bypass checks on upgrades. The operator flow uses the published SIWC issuer endpoints for sign-in and revocation and the public model list for eligibility. Verify live consent and revocation in the approved trial. Review API-key mode separately, including its method, destination, and redirect behavior. |
 | Authentication and usage approval | Verify SIWC plan and workspace eligibility. Approve the operator-only browser sign-in and confirm revocation in the scoped trial. Confirm included allowance, per-app caps, app credits, automatic reload, and workspace paid overage before inference. The adapter enforces three sequential attempts, size caps, and turn and job deadlines. Provider token ceilings and real account usage reconciliation remain open. Require explicit real-credential approval and keep the API-key path separate, with least-privilege project permissions, rotation, revocation and billable limits. |
-| Repository access | Keep GitHub credentials on the trusted side. Before approving a real GitHub integration, verify minimum App permissions, scoped repository access, branch protection, required checks, and independent approval of worker output. |
+| Repository access | Verify the dedicated App's repository scope, effective GitHub-side protections, and the artifact checks in the [trusted publishing milestone](#next-implementation-milestone) before approving repository access. |
 
 Use both positive and negative runtime tests and preserve the fixtures and procedures where practical. An uncalibrated capture or unavailable fixture is inconclusive. Image checksum checks verify preservation of the source image. Independent rebuilds are still needed to establish byte-for-byte reproducibility.
+
+The supervised trial signs in and revokes each session. For unattended jobs, evaluate owner-approved protected storage for the renewable session on the Mac and serialize refresh-token rotation. Authorize jobs within an explicit owner-approved scope and usage budget. Stop when the grant is revoked or unusable, or when usage controls cannot be enforced. Keep browser reauthorization for cases that need fresh consent. This requires a separate credential storage and usage review after successful supervised inference. [OpenAI refresh and storage guidance](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#refreshing-tokens)
 
 ## Pending evaluations
 

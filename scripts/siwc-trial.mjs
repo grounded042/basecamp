@@ -1,12 +1,15 @@
 // Optional host-only operator for the supervised SIWC trial.
 // OAuth and signed identity validation are owned by the pinned OpenAI DevKit.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import https from "node:https";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
+import { MIMEType } from "node:util";
 
 const model = "gpt-6.1-sol";
 const usageURL = "https://chatgpt.com/settings/usage";
@@ -30,13 +33,13 @@ async function readRegistration(path, hostID) {
   return { clientId: record.clientId, subject: record.subject };
 }
 
-async function confirmIncludedUsage(signal) {
+async function confirmIncludedUsage(signal, word) {
   const prompt = createInterface({ input: process.stdin, output: process.stderr });
   try {
     return (await prompt.question(
-      `Review the basecamp app limit at ${usageURL}. Confirm included allowance, app credits disabled or zero, and automatic reload and paid usage off. Type run to start once: `,
+      `Review the basecamp app limit at ${usageURL}. Confirm included allowance, app credits disabled or zero, and automatic reload and paid usage off. Type ${word} to start once: `,
       { signal },
-    )) === "run";
+    )) === word;
   } finally {
     prompt.close();
   }
@@ -67,16 +70,108 @@ async function launchBasecamp(args, token, signal) {
   }
 }
 
+function mediaCategory(header) {
+  if (!header) return "missing";
+  try {
+    const { essence } = new MIMEType(header);
+    return ["text/event-stream", "application/json", "application/problem+json", "text/html", "text/plain"]
+      .includes(essence) ? essence : "other";
+  } catch {
+    return "invalid";
+  }
+}
+
+async function probeBodyShape(response) {
+  if (response.headers["content-encoding"]) {
+    response.destroy();
+    return "encoded";
+  }
+  const prefix = Buffer.alloc(16 << 10);
+  let length = 0;
+  let boundary;
+  try {
+    for await (const chunk of response) {
+      length += chunk.copy(prefix, length);
+      if (length === prefix.length) {
+        boundary = "prefix limit";
+        break;
+      }
+    }
+  } catch {
+    boundary = "interrupted";
+  } finally {
+    response.destroy();
+  }
+  const text = prefix.toString("utf8", 0, length).trimStart();
+  if (/^(?::[^\r\n]*(?:\r\n|\n|\r))*(?:event|data):[^\r\n]*[\r\n]/.test(text)) {
+    return boundary ? `event-stream framing (${boundary})` : "event-stream framing";
+  }
+  if (boundary) return boundary;
+  if (length === 0) return "empty";
+  if (/^<(?:!doctype\s+html\b|html\b)/i.test(text)) return "HTML";
+  try {
+    const value = JSON.parse(text);
+    if (value && typeof value === "object" && ("error" in value || "detail" in value)) return "JSON error";
+    return value?.object === "response" ? "JSON response" : "JSON";
+  } catch {
+    return "other";
+  }
+}
+
+async function probeResponse(token, signal, report) {
+  const clientId = randomUUID();
+  const body = JSON.stringify({
+    model, input: [{ role: "user", content: "Say exactly: Hello, world!" }],
+    reasoning: { effort: "low" }, store: false, stream: true,
+  });
+  signal.throwIfAborted();
+  report(`SIWC response probe client request ID ${clientId}.`);
+  const response = await new Promise((resolve, reject) => {
+    // One fresh HTTPS request. The core client does not follow redirects.
+    const request = https.request("https://api.openai.com/v1/responses", {
+      method: "POST",
+      agent: false,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      headers: {
+        Authorization: "Bearer " + token,
+        Originator: "basecamp",
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        Accept: "text/event-stream",
+        "Accept-Encoding": "identity",
+        "X-Client-Request-Id": clientId,
+      },
+    }, (incoming) => {
+      incoming.once("error", reject);
+      resolve(incoming);
+    });
+    request.once("error", reject);
+    request.end(body);
+  });
+  const status = response.statusCode;
+  const media = mediaCategory(response.headers["content-type"]);
+  const providerId = response.headers["x-request-id"];
+  const id = typeof providerId === "string" && /^req_[a-zA-Z0-9_-]{1,96}$/.test(providerId) ? providerId : "unavailable";
+  const shape = await probeBodyShape(response);
+  report(`SIWC response probe: HTTP ${status}, media type ${media}, body ${shape}, provider request ID ${id}.`);
+  return status === 200 && media === "text/event-stream" && shape === "event-stream framing";
+}
+
 export async function runTrial(args, {
   confirm = confirmIncludedUsage, launch = launchBasecamp, openBrowser,
   signal = new AbortController().signal, report = console.error,
 } = {}) {
-  const [dist, hostID, binary, codex, repo, image, digest, patch, registration] = args;
-  if (args.length !== 9 ||
+  const probeOnly = args[0] === "--probe-response";
+  const [dist, hostID] = probeOnly ? args.slice(1) : args;
+  const registration = args.at(-1);
+  const workerArgs = probeOnly ? [] : args.slice(2, -1);
+  const [binary, codex, repo, image, digest, patch] = workerArgs;
+  if (args.length !== (probeOnly ? 4 : 9) ||
       !/^urn:uuid:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(hostID) ||
-      ![dist, binary, codex, repo, image, patch, registration].every(isAbsolute) ||
-      !/^[a-f0-9]{64}$/.test(digest)) {
-    report("Expected DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, new patch path, and registration path.");
+      ![dist, registration].every(isAbsolute) ||
+      (!probeOnly && (![binary, codex, repo, image, patch].every(isAbsolute) || !/^[a-f0-9]{64}$/.test(digest)))) {
+    report(probeOnly ? "Expected --probe-response, absolute DevKit dist, host UUID, and absolute registration path." :
+      "Expected DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, new patch path, and registration path.");
     return false;
   }
   const lock = registration + ".lock";
@@ -92,8 +187,10 @@ export async function runTrial(args, {
   let succeeded = false;
   let phase = "check the reviewed operator inputs";
   try {
-    await Promise.all([access(binary, constants.X_OK), access(codex, constants.X_OK),
-      access(repo, constants.R_OK), access(image, constants.R_OK)]);
+    if (!probeOnly) {
+      await Promise.all([access(binary, constants.X_OK), access(codex, constants.X_OK),
+        access(repo, constants.R_OK), access(image, constants.R_OK)]);
+    }
     const { authorize, revokeConnection } = await import(pathToFileURL(join(dist, "oauth.js")));
     const { listModels } = await import(pathToFileURL(join(dist, "models.js")));
     revoke = revokeConnection;
@@ -102,6 +199,10 @@ export async function runTrial(args, {
     locked = true;
     phase = "read the basecamp registration for this Mac";
     const previous = await readRegistration(registration, hostID);
+    if (probeOnly && !previous?.subject) {
+      report("The response probe requires the saved, verified basecamp registration.");
+      return false;
+    }
     phase = "authorize the dedicated basecamp registration";
     connection = await authorize({
       appName: "basecamp", appId: "basecamp", redirectPort: 0, sendHostId: true, openBrowser,
@@ -114,16 +215,19 @@ export async function runTrial(args, {
     if (!connection.scopes.includes("chatgpt.tokens.use.direct") ||
         !connection.scopes.includes("resource.invoke") || !connection.credentials?.refreshToken) {
       report("The dedicated registration did not grant ChatGPT plan usage and revocation access.");
-    } else if (await confirm(AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)]))) {
+    } else if (await confirm(AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)]), probeOnly ? "probe" : "run")) {
       phase = "verify the account model catalog";
       const token = connection.credentials.accessToken;
       const models = await listModels(token, AbortSignal.any([signal, AbortSignal.timeout(15_000)]));
       if (!models.some(({ slug }) => slug === model)) {
         report(`The selected account does not list ${model}. The trial stopped before inference.`);
+      } else if (probeOnly) {
+        phase = "complete the host-only response probe";
+        succeeded = await probeResponse(token, signal, report);
       } else {
-        signal.throwIfAborted();
         phase = "complete the disposable worker job";
-        succeeded = await launch([binary, codex, repo, image, digest, patch], token, signal);
+        signal.throwIfAborted();
+        succeeded = await launch(workerArgs, token, signal);
       }
     }
   } catch {
