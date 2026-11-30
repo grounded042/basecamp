@@ -169,6 +169,88 @@ func TestInferenceResponsePolicy(t *testing.T) {
 	}
 }
 
+func TestInferenceWithoutContentType(t *testing.T) {
+	const (
+		created   = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fixture\"}}\n\n"
+		completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n"
+		valid     = created + completed
+	)
+	prefixAtLimit := ":" + strings.Repeat("p", maxSIWCPrefix-len(created)-2) + "\n" + valid
+	streamAtLimit := valid + ":" + strings.Repeat("p", maxInferenceOutput-len(valid)-3) + "\n\n"
+	for _, tc := range []struct {
+		name, target, body, encoding, forwarded string
+		media                                   []string
+		length                                  int64
+		accepted                                bool
+	}{
+		{name: "valid", body: valid, forwarded: valid, accepted: true},
+		{name: "comments and CRLF", body: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"),
+			forwarded: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"), accepted: true},
+		{name: "exact prefix limit", body: prefixAtLimit, forwarded: prefixAtLimit, accepted: true},
+		{name: "exact response limit", body: streamAtLimit, forwarded: streamAtLimit, accepted: true},
+		{name: "other origin", target: "https://fixed.test/v1/responses", body: valid},
+		{name: "other route", target: subscriptionURL + "?other=1", body: valid},
+		{name: "empty header", media: []string{""}, body: valid},
+		{name: "explicit wrong media", media: []string{"application/json"}, body: valid},
+		{name: "conflicting media", media: []string{"text/event-stream", "application/json"}, body: valid},
+		{name: "encoded body", encoding: "gzip", body: valid},
+		{name: "declared size limit", length: maxInferenceOutput + 1, body: valid},
+		{name: "empty response"},
+		{name: "JSON error", body: "{\"error\":{\"message\":\"private fixture\"}}"},
+		{name: "HTML", body: "<html>private fixture</html>\n"},
+		{name: "missing response ID", body: "data: {\"type\":\"response.created\"}\n\n" + completed},
+		{name: "wrong opener", body: completed},
+		{name: "malformed opener", body: "data: {bad JSON}\n\n" + valid},
+		{name: "event type mismatch", body: "event: response.completed\n" + valid},
+		{name: "unterminated opener", body: strings.TrimSuffix(created, "\n")},
+		{name: "opener beyond prefix limit", body: ":" + strings.Repeat("p", 16<<10) + "\n" + valid},
+		{name: "premature EOF", body: created, forwarded: created},
+		{name: "malformed later frame", body: created + "data: {bad JSON}\n\n" + completed, forwarded: created},
+		{name: "trailing garbage", body: valid + "unexpected data\n", forwarded: created},
+		{name: "wrong completion ID", body: created + strings.ReplaceAll(completed, "resp_fixture", "resp_other"), forwarded: created},
+		{name: "incomplete event", body: created + strings.ReplaceAll(completed, "response.completed", "response.incomplete"), forwarded: created},
+		{name: "failed event", body: created + strings.ReplaceAll(completed, "response.completed", "response.failed"), forwarded: created},
+		{name: "response exceeds limit by one", body: streamAtLimit + "\n", forwarded: created},
+		{name: "size limit after opener", body: created + "data: " + strings.Repeat(" ", maxInferenceOutput) + "\n\n" + completed, forwarded: created},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := testInference(func(*http.Request) (*http.Response, error) {
+				response := inferenceResponse(http.StatusOK, tc.body)
+				response.Header.Del("Content-Type")
+				for _, media := range tc.media {
+					response.Header.Add("Content-Type", media)
+				}
+				response.Header.Set("Content-Encoding", tc.encoding)
+				if tc.length != 0 {
+					response.ContentLength = tc.length
+				}
+				return response, nil
+			})
+			gate.target = subscriptionURL
+			if tc.target != "" {
+				gate.target = tc.target
+			}
+			w := inferenceCall(gate)
+			err := gate.result(nil)
+			if w.Body.String() != tc.forwarded {
+				t.Fatalf("unexpected forwarded bytes: got %d, want %d", w.Body.Len(), len(tc.forwarded))
+			}
+			if tc.accepted {
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" || err != nil {
+					t.Fatalf("valid stream returned HTTP %d, %v", w.Code, err)
+				}
+				return
+			}
+			if err == nil || gate.finished != 0 || inferenceCall(gate).Code != http.StatusTooManyRequests || gate.started != 1 {
+				t.Fatalf("denied stream did not fail closed: HTTP %d, %v", w.Code, err)
+			}
+			if tc.forwarded == "" && (w.Code != http.StatusBadGateway || w.Header().Get("Content-Type") != "") {
+				t.Fatal("inference advertised a stream before the prefix passed")
+			}
+		})
+	}
+}
+
 func testInference(transport inferenceTransport) *inference {
 	return &inference{
 		host: "127.0.0.1:1234", path: "/private", target: "https://fixed.test" + inferencePath,

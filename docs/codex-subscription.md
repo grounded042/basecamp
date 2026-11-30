@@ -84,7 +84,7 @@ esac
 
 The probe examines at most 16 KiB of the response body in memory, then closes the connection. It reports the HTTP status, a fixed media-type category, and a body classification such as empty, event-stream framing, JSON error, or HTML. It records no response content and decompresses nothing. It reports a sanitized `x-request-id` when present and sends a random `X-Client-Request-Id` so support can correlate a response missing a provider ID. Keep the request IDs in the private diagnostic record, outside version control. [OpenAI request IDs](https://developers.openai.com/api/reference/overview#debugging-requests)
 
-An HTTP `200` with SSE media type and framing shows that the response opened as expected. Stream completion remains untested. An HTTP `200` without the SSE media type shows the mismatch also occurs without Codex or Tart. Keep the worker's strict event-stream check while investigating. The helper revokes the renewable session on exit. Review the request in ChatGPT Usage after any outcome.
+An HTTP `200` with SSE media type and framing shows that the response opened as expected. Stream completion remains untested by the probe. An HTTP `200` without the SSE media type shows the mismatch also occurs without Codex or Tart. The helper revokes the renewable session on exit. Review the request in ChatGPT Usage after any outcome.
 
 All 26 synthetic operator cases passed. The fixture confirmed one POST, discarded the body after the cap, rejected redirects, and distinguished an empty response, SSE framing without a media type, and errors without logging raw values. Cancellation, a missing model, and a missing verified registration made zero inference requests. The existing offline Tart subscription test produced a valid patch with its synthetic provider, and its revoked-token, host filesystem, and redirect checks passed.
 
@@ -98,7 +98,15 @@ The session revocation request completed, the registration lock was released, an
 
 On 2026-11-30, the approved diagnostic reused the saved registration and sent one host-only request. HTTP `200` again arrived without a `Content-Type`. The body showed event-stream framing within the 16 KiB cap. No usable provider request ID was available. The operator has the client correlation ID for support. The probe retained no body and did not validate a terminal `response.completed` event. Revocation and temporary-state cleanup completed.
 
-The evidence supports investigating a missing response header with OpenAI. Pinned Codex parses the response bytes as SSE and fails if the stream closes before completion. It is possible to review a narrowly scoped compatibility change for the fixed SIWC endpoint if the provider confirms the missing-header behavior. Any such change should require a valid Responses event before forwarding, reject explicit media-type mismatches, and preserve existing size, timeout, destination, and tool boundaries. The current worker guard still requires the SSE header. [Pinned Codex stream parser](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/codex-api/src/sse/responses.rs#L555) · [OpenAI request correlation](https://developers.openai.com/api/reference/overview#supplying-your-own-request-id-with-x-client-request-id)
+The evidence supports investigating the missing response header with OpenAI. The operator can use the private client correlation ID for that investigation. [OpenAI request correlation](https://developers.openai.com/api/reference/overview#supplying-your-own-request-id-with-x-client-request-id)
+
+### Missing-header compatibility
+
+For HTTP `200` from the exact authenticated SIWC destination `https://api.openai.com/v1/responses`, the guard can accept an absent `Content-Type`. Before sending its own SSE header or forwarding bytes, it requires a complete, blank-line-delimited `response.created` frame with JSON and a nonempty response ID within the first 16 KiB. It accepts LF and CRLF framing and preserves the validated bytes. Empty, incorrect, and conflicting header values are rejected.
+
+The exception validates subsequent SSE frames, rejects provider failure and incomplete events, and withholds `response.completed` until clean EOF. Completion must refer to the opening response ID. Invalid or interrupted responses fail the job and withhold the patch. The existing 1 MiB response limit and request deadlines apply throughout. The workaround is scoped to response validation for the fixed destination. [Responses streaming](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#3-wait-for-completed-inference) · [Removal criteria](roadmap.md#siwc-missing-header-workaround)
+
+The synthetic Tart run omitted the media header on all three inference responses and returned an unapplied patch that passed Git's applicability check. It preserved the host canaries, removed the temporary workers, and denied a revoked bearer. The host filesystem and redirect checks passed, and the original image checksum matched after the run.
 
 ## Exact worker job commands for the owner's review
 
@@ -222,3 +230,9 @@ The revised helper saved one verified registration on the Mac. The private recor
 The disposable worker authenticated, and the Mac made one inference request. The response had HTTP `200`, but its media type was missing, invalid, or something other than `text/event-stream`. The guard forwarded zero responses, and the job produced no patch. The helper completed the refresh-token revocation request and removed the disposable trial state. Token revocation preserves the app registration.
 
 The exact media type was not recorded. The [host-only response diagnostic](#host-only-response-diagnostic) compares this result with a minimal request based on OpenAI's documented Responses example after separate approval. It keeps the event-stream requirement in place and helps distinguish a provider response issue from a request-shape difference in the Codex integration.
+
+## First successful supervised worker job
+
+On 2026-11-30, the approved job reused the saved registration and confirmed GPT-6.1 Sol in the account catalog. Codex 0.169.0 and Tart 2.40.1 completed one job with the bounded missing-header workaround enabled. The host guard recorded two inference attempts and two completed streams within the three-request limit. The trial did not record the responses' individual media headers.
+
+The offline VM returned exactly one new line in `proof.txt`, `BASECAMP_SIWC_OK`. The patch passed `git apply --cached --check`. The tracked fixture, host-only canary, and host Git index remained unchanged. The patch stayed unapplied. Basecamp destroyed the VM, removed temporary state, and completed the refresh-token revocation request. The source image checksum matched after the run. The saved app registration remains available for future approved sign-ins. Review the two requests in ChatGPT Usage to reconcile provider-side usage.

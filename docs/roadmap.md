@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The fourth approved Sign in with ChatGPT (SIWC) job stopped at the response media-type check. The host-only diagnostic also received HTTP `200` without a media type and found event-stream framing in the body. Successful real inference and a real patch remain open. Another real request requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The first supervised Sign in with ChatGPT (SIWC) worker job succeeded with two inference requests and returned a verified, unapplied patch. Trusted GitHub publishing is the next implementation milestone and awaits separate approval. Another real request requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -48,12 +48,23 @@ The expanded response diagnostic adds request correlation and classifies at most
 
 One approved live diagnostic returned HTTP `200` without `Content-Type` and showed event-stream framing. It yielded no usable provider request ID, so use the privately recorded client correlation ID for support. The terminal completion event and account usage remain unverified. The helper revoked the session and removed its temporary state. [Diagnostic result](codex-subscription.md#bounded-response-diagnostic-result)
 
+### SIWC missing-header workaround
+
+The response guard accepts an absent `Content-Type` only on the exact SIWC inference URL and only after validating a complete `response.created` event within a 16 KiB prefix. It validates subsequent frames and requires matching `response.completed` and clean EOF. Incorrect or conflicting media types, invalid frames, and incomplete streams still fail. Existing authentication, tools, destination, isolation, and request limits apply. [Compatibility details](codex-subscription.md#missing-header-compatibility)
+
+The synthetic Tart run returned a valid patch after three responses with no media header. Revocation, host canaries, the host sandbox and redirect checks, cleanup, and source image verification passed. Synthetic response tests cover the prefix and response limits, alternate destinations, invalid media types, malformed frames, and missing or incorrect completion.
+
+The approved live worker job completed on 2026-11-30 with the workaround enabled. The guard streamed two of two responses, below its three-request cap. The expected `proof.txt` patch passed Git's applicability check and remained unapplied. The host fixture and canary were unchanged, and session revocation and temporary-state cleanup completed. The trial did not record individual response headers. Account usage reconciliation remains open. [Successful worker job](codex-subscription.md#first-successful-supervised-worker-job)
+
+Remove the exception once OpenAI confirms the header is restored and a separately approved supervised job with the strict header check receives `text/event-stream` for every model response and returns the expected patch. Cover strict rejection of missing media types after removal. Reassess the workaround when the provider or Codex changes its SIWC streaming contract.
+
 ## Current implementation priorities
 
-1. Reconcile usage for the live SIWC trials. Investigate the missing response header with the provider using the private client correlation ID. Review any compatibility change before changing the response guard. Obtain fresh owner approval before further inference and verify a supervised job that returns an unapplied patch. Preserve event-stream validation, the offline worker boundary, and session revocation.
-2. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
-3. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
-4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
+1. Reconcile usage for the live SIWC trials. Keep the bounded worker configuration and require separate approval for further inference. Follow up with OpenAI on the missing header using the private client correlation ID.
+2. Review and obtain approval for the [trusted GitHub publishing milestone](#next-implementation-milestone).
+3. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
+4. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
+5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
 
 ## Next implementation milestone
 
@@ -70,9 +81,9 @@ Each gate requires evidence and owner review before introducing real provider or
 
 | Open gate | Evidence required |
 | --- | --- |
-| Offline worker transport | Keep the reviewed image, disabled VirtIO network driver, discard attachment, private Tart control socket, fixed vsock operations, and cleanup on success and failure. Repeat the bypass, unrelated-session, and credential-separation checks with exact pins on upgrades. The first real job remains subject to owner review. |
+| Offline worker transport | Keep the reviewed image, disabled VirtIO network driver, discard attachment, private Tart control socket, fixed vsock operations, and cleanup on success and failure. Repeat the bypass, unrelated-session, and credential-separation checks with exact pins on upgrades. Keep real jobs subject to owner approval. |
 | Network-enabled worker isolation | The owner approved deferral for offline workers on 2026-11-29. Before approving guest IP networking, verify independent LAN and Tailscale peers, routed public egress, IPv6 unicast, external DNS including DoT and DoH, and peer-originated inbound. Repeat the deny arm with a matched inbound IPv4 control. Recheck peer isolation on a shared network and audit vsock registrations on upgrades. Test all broker and transport exceptions for direct bypass, unrelated host access, and listener failure. [Isolation gaps](softnet-isolation.md#remaining-isolation-gaps) |
-| Dedicated host runtime and compatible model | Review the dedicated host profile, filesystem read allowlist, and private stdio RPCs. Confirm managed config on the target host. Keep the local executor, optional tools, and host Code Mode off. The pinned GPT-6.1 Sol profile passed with a synthetic SIWC endpoint and direct worker tools. Verify entitlement from the real account model catalog, then verify the patch on the approved real trial. Keep host Code Mode disabled. |
+| Dedicated host runtime and compatible model | Review the dedicated host profile, filesystem read allowlist, and private stdio RPCs. Confirm managed config on the target host. Keep the local executor, optional tools, and host Code Mode off. The pinned GPT-6.1 Sol profile passed with synthetic responses and produced the expected patch in one approved real job. Verify the selected account model catalog on future trials. |
 | Executor credentials and fail-closed jobs | Use a new disposable capability per job. Preserve the tested missing/wrong credential rejection, single relay connection, independent disconnect detection, bounded interrupt and cleanup. Recheck that a previously admitted credential fails after teardown and rotation on each transport or executor upgrade. Keep provider authentication fallback and local execution disabled. |
 | Provider request boundary | Keep the subscription inference route fixed to the approved HTTPS method, path, and origin. Use a separate reachable synthetic origin for redirect tests and rerun endpoint loss and bypass checks on upgrades. The operator flow uses the published SIWC issuer endpoints for sign-in and revocation and the public model list for eligibility. Verify live consent and revocation in the approved trial. Review API-key mode separately, including its method, destination, and redirect behavior. |
 | Authentication and usage approval | Verify SIWC plan and workspace eligibility. Approve the operator-only browser sign-in and confirm revocation in the scoped trial. Confirm included allowance, per-app caps, app credits, automatic reload, and workspace paid overage before inference. The adapter enforces three sequential attempts, size caps, and turn and job deadlines. Provider token ceilings and real account usage reconciliation remain open. Require explicit real-credential approval and keep the API-key path separate, with least-privilege project permissions, rotation, revocation and billable limits. |

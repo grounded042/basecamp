@@ -98,14 +98,18 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	mediaHeaders := resp.Header.Values("Content-Type")
+	var headerless *headerlessSIWCStream
 	var responseErr error
 	switch {
-	case err != nil || media != "text/event-stream":
-		responseErr = errors.New("provider response is not an event stream")
 	case resp.Header.Get("Content-Encoding") != "":
 		responseErr = errors.New("provider response uses an unsupported content encoding")
 	case resp.ContentLength > maxInferenceOutput:
 		responseErr = errors.New("provider response declared a length above the limit")
+	case len(mediaHeaders) == 0 && req.URL.String() == subscriptionURL:
+		headerless, responseErr = readSIWCPrefix(resp.Body)
+	case len(mediaHeaders) != 1 || err != nil || media != "text/event-stream":
+		responseErr = errors.New("provider response is not an event stream")
 	}
 	if responseErr != nil {
 		g.fail(responseErr)
@@ -113,22 +117,33 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	limited := &io.LimitedReader{R: resp.Body, N: maxInferenceOutput}
-	if _, err := io.Copy(flushingWriter{w}, limited); err != nil {
-		g.fail(errors.New("subscription response interrupted"))
-		return
+	if headerless != nil {
+		responseErr = headerless.stream(flushingWriter{w})
+	} else {
+		responseErr = streamInferenceResponse(flushingWriter{w}, resp.Body)
 	}
-	// Distinguish an exact-size response from one truncated at our limit.
-	if limited.N == 0 {
-		var extra [1]byte
-		if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
-			g.fail(errors.New("subscription response exceeded limit"))
-			return
-		}
+	if responseErr != nil {
+		g.fail(responseErr)
+		return
 	}
 	g.mu.Lock()
 	g.finished++
 	g.mu.Unlock()
+}
+
+func streamInferenceResponse(w io.Writer, body io.Reader) error {
+	limited := &io.LimitedReader{R: body, N: maxInferenceOutput}
+	if _, err := io.Copy(w, limited); err != nil {
+		return errors.New("subscription response interrupted")
+	}
+	// Distinguish an exact-size response from one truncated at our limit.
+	if limited.N == 0 {
+		var extra [1]byte
+		if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
+			return errors.New("subscription response exceeded limit")
+		}
+	}
+	return nil
 }
 
 func (g *inference) prepareRequest(body []byte) ([]byte, error) {

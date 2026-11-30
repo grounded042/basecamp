@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,7 +85,12 @@ func TestLiveSubscriptionTart(t *testing.T) {
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
-		fixture.ServeHTTP(w, r)
+		reply := httptest.NewRecorder()
+		fixture.ServeHTTP(reply, r)
+		// Suppress net/http's automatic Content-Type sniffing for this fixture.
+		w.Header()["Content-Type"] = nil
+		w.WriteHeader(reply.Code)
+		_, _ = w.Write(reply.Body.Bytes())
 	}))
 	defer upstream.Close()
 
@@ -93,8 +99,24 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent.subscription.target = upstream.URL + inferencePath
-	agent.subscription.transport = upstream.Client().Transport
+	target, err := url.Parse(upstream.URL + inferencePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent.subscription.transport = inferenceTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.String() != subscriptionURL {
+			return nil, fmt.Errorf("the subscription guard did not select the exact SIWC endpoint")
+		}
+		// Keep the production URL in the guard. Only this test transport
+		// substitutes a local TLS endpoint, including for failed requests.
+		synthetic := r.Clone(r.Context())
+		synthetic.URL, synthetic.Host = target, target.Host
+		response, err := upstream.Client().Transport.RoundTrip(synthetic)
+		if err == nil && response.StatusCode == http.StatusOK && len(response.Header.Values("Content-Type")) != 0 {
+			t.Error("synthetic upstream sent a Content-Type")
+		}
+		return response, err
+	})
 	var oldToken string
 	var oldSession job.RemoteSession
 	agent.onExecutor = func(token string, session job.RemoteSession) {
@@ -143,5 +165,5 @@ func TestLiveSubscriptionTart(t *testing.T) {
 			t.Fatal("host repository canary changed")
 		}
 	}
-	fmt.Println("Three SIWC-format inference calls and revoked-bearer rejection verified in offline Tart.")
+	fmt.Println("Three headerless SIWC-format inference calls and revoked-bearer rejection verified in offline Tart.")
 }
