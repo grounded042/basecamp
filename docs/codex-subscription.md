@@ -1,0 +1,128 @@
+# Run a supervised ChatGPT subscription trial
+
+The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac. It retains Codex 0.169.0, Tart 2.37.0, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
+
+## Integration decision
+
+The [self-hosted VM guide](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms) assumes the registered app runs in the VM and receives the selected account's access and refresh tokens. Basecamp's registered app stays on the Mac. The VM is an offline executor with a disposable vsock capability. The host app-server uses the app-issued SIWC access token and the public `POST https://api.openai.com/v1/responses` operation. This replaces the earlier native Codex login experiment and its ChatGPT backend route. [SIWC app-server integration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+
+The proposed model is `gpt-6.1-sol`, named in OpenAI's SIWC example. The pinned client defaults to Code Mode for that model. Basecamp supplies a narrow local catalog entry that keeps Responses Lite's `additional_tools` envelope and selects the direct worker shell and patch tools. It disables host Code Mode and its in-process fallback. The synthetic model endpoint validated the resulting wire format and remote execution using the exact host profile. The supervised helper checks the selected account's own `GET /v1/models` response before inference. A completed real turn will establish provider acceptance for that account and request. [Models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference) · [Preview tool restrictions](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
+Codex 0.172.0 was the latest stable release at review. Its GPT-6.2 Sol catalog still defaults to Code Mode, and its built-in Code Mode host starts a local child process. Updating alone does not establish guest placement for that process. Keep the existing host and guest pins for this trial. Recheck protocol negotiation, credentials, and placement before upgrading either end. [0.172.0 release](https://github.com/openai/codex/releases/tag/rust-v0.172.0) · [0.172.0 catalog](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/models-manager/models.json) · [0.172.0 Code Mode host](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/code_mode_host.rs)
+
+## Approval scope and usage controls
+
+- Approve one personal, noncommercial trial using the pinned OpenAI DevKit on the Mac. Its local SDK is optional operator tooling and remains outside Basecamp's Go runtime and worker. The DevKit license requires separate rights for commercial use. [Pinned DevKit license](https://github.com/openai/sign-in-with-chatgpt-devkit/blob/0a36fefeb913055c8c7a1a29b63d82b96b2e841a/LICENSE)
+- Before signing in, use [ChatGPT Usage](https://chatgpt.com/settings/usage) to verify included allowance on the selected eligible account. Automatic credit reload and any workspace paid overage must be off. After first consent, use the same page to review the `basecamp` app's plan and credit limits. Confirm the app uses included allowance only. If the account cannot establish those controls, cancel at the terminal prompt. A provider usage or authorization rejection ends the run. [Per-app usage controls](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#tracking-usage) · [Automatic credit purchases](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt-plus-pro) · [Paid resets](https://help.openai.com/en/articles/20001507-paid-weekly-work-and-codex-rate-limit-resets)
+- The helper pauses after OAuth. Typing `run` confirms the account-side controls and authorizes one attempt. The local guard admits at most three sequential inference requests with zero request or stream retries, 256 KiB of JSON and 1 MiB of response data per request, a 45-second turn, and a two-minute job deadline for the supervised command. It rejects alternate bearers, fast tiers, background work, hosted tools, redirects, and all routes other than the fixed POST. The helper performs one model-list read. Account changes, purchases, reset redemption, refresh during inference, and API-key fallback are outside the executable operations. The SIWC preview excludes `max_output_tokens`, so the provider-side token and credit ceilings come from the account controls. [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+- The DevKit uses a browser and loopback callback, verifies state, PKCE and signed identity with the registered client and nonce, and checks the granted scope. OpenAI discovery confirms the authorize, exchange, JWKS and revocation routes are all on `auth.openai.com`. The helper retains the grant in memory for the trial, hands only the access token to Basecamp through the child input channel, and requests refresh-token revocation at teardown. The Go preflight rejects a wrong issuer, audience, credential type, scope, or near-expiry token. That preflight classifies the input. OpenAI verifies the bearer for model listing and inference. The app-server starts with a fresh host directory, its filesystem read allowlist, and only the job's two loopback destinations. The worker receives no provider token, auth files or host mounts. [SIWC sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) · [OpenAI discovery](https://auth.openai.com/.well-known/openid-configuration)
+
+## Exact commands for the owner's review
+
+Run these commands from the reviewed Basecamp checkout on the Mac with the pinned tools. The preparation block downloads the pinned DevKit and its integrity-locked dependencies with lifecycle hooks disabled, builds the CLI, and creates a disposable Git repository and sparse copy of the reviewed image. It performs no sign-in. The three Nix store paths below refer to the artifacts tested on the current host.
+
+```sh
+set -eu
+umask 077
+checkout="$(pwd -P)"
+trial="$(mktemp -d /private/tmp/basecamp-siwc.XXXXXX)"
+node_bin="$(command -v node)"
+native_codex=/nix/store/j8wdpzxj1v8y5cml8a8j75dkc6x965wk-codex-0.169.0/bin/codex
+tart_bin_dir=/nix/store/a90fph1xfggrk7pkj1pdaca609q8ih1a-tart-2.37.0/bin
+source_image=/nix/store/010iwgk12bljzr24zibzl5vy41ld9ilw-basecamp-worker-codex/basecamp-worker-codex.raw
+image_sha256=231234dc135c2567deb5ca67ca62306061972b1c8243c4699d5f3b812e1206db
+devkit_rev=0a36fefeb913055c8c7a1a29b63d82b96b2e841a
+
+mkdir "$trial/version-home" "$trial/npm-home"
+test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
+  CODEX_HOME="$trial/version-home" TMPDIR="$trial/version-home" \
+  "$native_codex" --version)" = 'codex-cli 0.169.0'
+test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
+  TART_HOME="$trial/version-home" "$tart_bin_dir/tart" --version)" = '2.37.0'
+test "$("$node_bin" --version)" = 'v24.16.0'
+source_sum="$(/usr/bin/openssl dgst -sha256 -r "$source_image")"
+test "${source_sum%% *}" = "$image_sha256"
+/bin/dd if="$source_image" of="$trial/worker.raw" bs=1m conv=sparse
+go build -o "$trial/basecamp" ./cmd/basecamp
+
+fixture_git() {
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@"
+}
+fixture_git clone --quiet --no-checkout --template= \
+  https://github.com/openai/sign-in-with-chatgpt-devkit.git "$trial/devkit"
+fixture_git -C "$trial/devkit" checkout --quiet --detach "$devkit_rev"
+test "$(fixture_git -C "$trial/devkit" rev-parse HEAD)" = "$devkit_rev"
+(
+  cd "$trial/devkit"
+  : > "$trial/npm-home/user-npmrc"
+  : > "$trial/npm-home/global-npmrc"
+  env -i PATH="$PATH" HOME="$trial/npm-home" npm ci --ignore-scripts --no-audit --no-fund \
+    --userconfig "$trial/npm-home/user-npmrc" --globalconfig "$trial/npm-home/global-npmrc" \
+    --cache "$trial/npm-cache" --workspace @siwc/local --include-workspace-root
+  env -i PATH="$PATH" HOME="$trial/npm-home" ./node_modules/.bin/tsc -p packages/local/tsconfig.json
+)
+
+mkdir "$trial/repo"
+fixture_git -C "$trial/repo" init --quiet --template=
+printf 'Disposable Basecamp subscription fixture.\n' > "$trial/repo/README.md"
+fixture_git -C "$trial/repo" add -- README.md
+fixture_git -C "$trial/repo" -c user.name='Basecamp Fixture' \
+  -c user.email='fixture@example.invalid' -c commit.gpgsign=false \
+  -c core.hooksPath=/dev/null commit --quiet -m 'test: initialize disposable fixture'
+printf 'Trial directory %s\n' "$trial"
+```
+
+**Pause for explicit owner approval before the next block.** Confirm the account settings first. Use a browser on this Mac so the loopback callback reaches the helper. The command persists one non-secret host UUID outside the repository for this installation. The helper keeps the issued credentials in memory and opens the browser for the dedicated registration. After consent, check the app's credit and usage settings and type `run` only when they match the approved scope.
+
+```sh
+state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/basecamp"
+mkdir -p "$state_dir"
+if [ ! -e "$state_dir/siwc-host-id" ]; then
+  (set -C; printf 'urn:uuid:%s\n' "$(/usr/bin/uuidgen)" > "$state_dir/siwc-host-id")
+fi
+host_id="$(cat "$state_dir/siwc-host-id")"
+trial_status=0
+env -i HOME="$HOME" PATH="$tart_bin_dir:/usr/bin:/bin" \
+  "$node_bin" "$checkout/scripts/siwc-trial.mjs" \
+  "$trial/devkit/packages/local/dist" "$host_id" "$trial/basecamp" \
+  "$native_codex" "$trial/repo" "$trial/worker.raw" "$image_sha256" "$trial/result.patch" \
+  || trial_status=$?
+printf 'Trial exit status %s\n' "$trial_status"
+```
+
+On success, check the patch and compare the account's usage view to the approved trial. Expected change is a new `proof.txt` containing `BASECAMP_SIWC_OK`. The patch is kept outside the fixture working copy.
+
+```sh
+if [ "$trial_status" -eq 0 ]; then
+  fixture_git -C "$trial/repo" apply --cached --check "$trial/result.patch"
+  fixture_git -C "$trial/repo" apply --stat "$trial/result.patch"
+  /usr/bin/sed -n 'l' "$trial/result.patch"
+fi
+case "$trial" in
+  /private/tmp/basecamp-siwc.*) /bin/rm -rf -- "$trial" ;;
+esac
+```
+
+After any outcome, disconnect the dedicated `basecamp` registration in ChatGPT if revocation failed, sign-in stopped after consent, or the host process was killed. Confirm it is disconnected after the trial. There is no automatic second attempt. Use the account's usage controls to investigate any usage rejection before proposing another trial. [SIWC session teardown](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+
+## Synthetic verification
+
+The preparation block completed against the pinned artifacts without sign-in. From that environment, use the pinned programs and the reviewed digest. The Node tests replace the browser and every external OAuth/model-list request. The Go tests use local TLS fixtures for inference.
+
+```sh
+BASECAMP_SIWC_DEVKIT_DIST="$trial/devkit/packages/local/dist" \
+  "$node_bin" --test tests/siwc/trial.test.mjs
+PATH="$tart_bin_dir:$PATH" BASECAMP_CODEX_NATIVE="$native_codex" \
+  BASECAMP_CODEX_IMAGE="$trial/worker.raw" BASECAMP_CODEX_SHA256="$image_sha256" \
+  BASECAMP_CODEX_HOST_CHECK=1 \
+  go test -count=1 -v -timeout 8m ./internal/codex -run '^TestLive(Subscription|Tart|HostProfile)'
+go test -race ./...
+go vet ./...
+```
+
+| Check | Observed result |
+| --- | --- |
+| OAuth and operator handoff | Six synthetic DevKit cases passed. The app used dynamic registration, the issued client, loopback state validation, PKCE, signed identity and nonce, and the requested scopes. The helper rejected canceled consent to run, missing scope, missing model, and a wrong nonce. A revocation failure required manual disconnection. The actual child handoff used a private Unix socket and contained the access token only. |
+| Remote model profile | Three SIWC-format HTTPS inference calls with the `gpt-6.1-sol` model name and direct-tool catalog produced a valid unapplied patch in an offline Tart worker. The fixture verified the bearer header and absence of the bearer in the body. Guest checks found loopback only and no provider variable, auth file, or host canary. |
+| External boundary | A separate reachable TLS origin received the positive control and no redirect request, credential or body. The strict sandbox blocked direct access around the guard and denied an external file canary. |
+| Failure and budgets | A revoked synthetic bearer failed after one provider attempt and returned no patch. The previous executor capability was rejected on a fresh worker. Unit tests blocked a fourth attempt, usage-limit retries, tier changes and alternate bearers. The existing five-case synthetic Tart suite passed. |

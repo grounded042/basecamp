@@ -44,6 +44,7 @@ const modelCatalog = `{
 
 type fixture struct {
 	key       string
+	model     string
 	workspace string
 	canary    string
 	first     func(context.Context)
@@ -85,7 +86,15 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, `{"data":[],"models":[]}`)
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.RequestURI() != "/v1/responses" || f.frame >= 4 {
+	model, path := modelName, "/v1/responses"
+	if f.model != "" {
+		model, path = f.model, inferencePath
+	}
+	last := 4
+	if f.model != "" {
+		last = 3
+	}
+	if r.Method != http.MethodPost || r.URL.RequestURI() != path || f.frame >= last {
 		f.failed = errors.New("unexpected synthetic request")
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -101,7 +110,7 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} `json:"input"`
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err != nil || bytes.Contains(body, []byte(f.key)) || json.Unmarshal(body, &input) != nil || input.Model != modelName {
+	if err != nil || bytes.Contains(body, []byte(f.key)) || json.Unmarshal(body, &input) != nil || input.Model != model {
 		f.failed = errors.New("invalid synthetic model request")
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -114,7 +123,7 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var item map[string]any
 	switch f.frame {
 	case 1:
-		hasCommand := false
+		hasCommand := f.model != "" // SIWC namespace is checked by the request guard
 		for _, tool := range input.Tools {
 			hasCommand = hasCommand || tool.Name == "exec_command"
 		}
@@ -131,7 +140,7 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 probe() { code=$1; shift; "$@" || { printf 'BASECAMP_REJECT_%s\n' "$code" >&2; exit 1; }; }
 probe SYSTEM test "$(uname -s)" = Linux
 probe UID test "$(id -u)" -ne 0
-probe PROVIDER test -z "${BASECAMP_SYNTHETIC_PROVIDER:-}"
+probe PROVIDER test -z "${BASECAMP_SYNTHETIC_PROVIDER:-}${ACCESS_TOKEN:-}"
 probe AUTH_FILE test ! -e "${CODEX_HOME:-$HOME}/auth.json"
 probe HOST_FILE test ! -e `+shellQuote(f.canary)+`
 probe INTERFACES test "$(ls /sys/class/net)" = lo
@@ -156,17 +165,18 @@ printf '%s\n' BASECAMP_GUEST_BOUNDARY_OK`)
 			f.rejectTool(w, "guest patch")
 			return
 		}
-		item = command(f.workspace, "guest-readback", "set -eu; cat basecamp-command.txt basecamp-patch.txt")
+		if f.model != "" {
+			item = fixtureDone()
+		} else {
+			item = command(f.workspace, "guest-readback", "set -eu; cat basecamp-command.txt basecamp-patch.txt")
+		}
 	case 4:
 		output := outputs["guest-readback"]
 		if !strings.Contains(output, "BASECAMP_GUEST_SHELL_OK") || !strings.Contains(output, "BASECAMP_GUEST_PATCH_OK") {
 			f.rejectTool(w, "guest readback")
 			return
 		}
-		item = map[string]any{
-			"type": "message", "role": "assistant", "id": "fixture-done",
-			"content": []map[string]string{{"type": "output_text", "text": "Synthetic job completed."}},
-		}
+		item = fixtureDone()
 	}
 	id := "fixture-" + strconv.Itoa(f.frame)
 	response := map[string]any{"id": id}
@@ -224,10 +234,21 @@ func (f *fixture) result() error {
 	if f.failed != nil {
 		return f.failed
 	}
-	if f.frame != 4 {
+	want := 4
+	if f.model != "" {
+		want = 3
+	}
+	if f.frame != want {
 		return errors.New("synthetic model sequence did not complete")
 	}
 	return nil
+}
+
+func fixtureDone() map[string]any {
+	return map[string]any{
+		"type": "message", "role": "assistant", "id": "fixture-done",
+		"content": []map[string]string{{"type": "output_text", "text": "Synthetic job completed."}},
+	}
 }
 
 func command(workspace, id, cmd string) map[string]any {

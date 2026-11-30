@@ -1,0 +1,156 @@
+package codex
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+const requestBody = `{"model":"reviewed","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,
+"reasoning":{"effort":"low"},"input":[{"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[
+{"type":"function","name":"exec_command"},{"type":"custom","name":"apply_patch"}]}]},{"type":"message","role":"user","content":"fixture"}]}`
+
+type inferenceTransport func(*http.Request) (*http.Response, error)
+
+func (f inferenceTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestInferencePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, method, path, bearer, body string
+		code                                   int
+	}{
+		{"allowed", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer synthetic", requestBody, 200},
+		{"other host", "different.test", "POST", "/private" + inferencePath, "Bearer synthetic", requestBody, 404},
+		{"other method", "127.0.0.1:1234", "CONNECT", "/private" + inferencePath, "Bearer synthetic", requestBody, 404},
+		{"wrong path", "127.0.0.1:1234", "POST", "/wrong" + inferencePath, "Bearer synthetic", requestBody, 404},
+		{"query", "127.0.0.1:1234", "POST", "/private" + inferencePath + "?other=1", "Bearer synthetic", requestBody, 404},
+		{"no bearer", "127.0.0.1:1234", "POST", "/private" + inferencePath, "", requestBody, 401},
+		{"other bearer", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer sk-fallback", requestBody, 401},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := testInference(func(r *http.Request) (*http.Response, error) {
+				if tc.code != 200 {
+					t.Error("denied request reached upstream")
+				}
+				if r.URL.String() != "https://fixed.test"+inferencePath || r.Method != "POST" ||
+					r.Header.Get("Authorization") != "Bearer synthetic" || r.Header.Get("Cookie") != "" ||
+					r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("X-Forwarded-Host") != "" || r.GetBody != nil {
+					t.Error("upstream request escaped its envelope")
+				}
+				return inferenceResponse(http.StatusOK, "data: test\n\n"), nil
+			})
+			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			r.Host = tc.host
+			r.Header.Set("Authorization", tc.bearer)
+			r.Header.Set("Cookie", "synthetic-cookie")
+			r.Header.Set("Proxy-Authorization", "synthetic-proxy")
+			r.Header.Set("X-Forwarded-Host", "unrelated.test")
+			w := httptest.NewRecorder()
+			gate.ServeHTTP(w, r)
+			if w.Code != tc.code {
+				t.Fatalf("HTTP %d, want %d", w.Code, tc.code)
+			}
+		})
+	}
+}
+
+func TestInferenceRejectsUnsupportedBody(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"wrong model", strings.Replace(requestBody, "reviewed", "other", 1)},
+		{"hosted tools", strings.Replace(requestBody, "exec_command", "web_search", 1)},
+		{"host code mode", strings.Replace(requestBody, "functions", "code_mode", 1)},
+		{"system role", strings.Replace(requestBody, `"role":"user"`, `"role":"system"`, 1)},
+		{"storage", strings.Replace(requestBody, `"store":false`, `"store":true`, 1)},
+		{"fast tier", strings.Replace(requestBody, `"stream":true`, `"stream":true,"service_tier":"priority"`, 1)},
+		{"background", strings.Replace(requestBody, `"stream":true`, `"stream":true,"background":true`, 1)},
+		{"continuation", strings.Replace(requestBody, `"stream":true`, `"stream":true,"previous_response_id":"other"`, 1)},
+		{"parallel", strings.Replace(requestBody, `"parallel_tool_calls":false`, `"parallel_tool_calls":true`, 1)},
+		{"reasoning", strings.Replace(requestBody, "low", "high", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := testInference(nil).prepareRequest([]byte(tc.body)); err == nil {
+				t.Fatal("unexpected request was permitted")
+			}
+		})
+	}
+}
+
+func TestInferenceBudget(t *testing.T) {
+	gate := testInference(func(r *http.Request) (*http.Response, error) {
+		return inferenceResponse(http.StatusOK, "data: test\n\n"), nil
+	})
+	for i := range maxInferenceRequests {
+		if w := inferenceCall(gate); w.Code != http.StatusOK {
+			t.Fatalf("request %d returned %d", i+1, w.Code)
+		}
+	}
+	var audit strings.Builder
+	if err := gate.result(&audit); err != nil || !strings.Contains(audit.String(), fmt.Sprint(maxInferenceRequests, " attempts")) {
+		t.Fatal("missing bounded, secret-free usage report")
+	}
+	if w := inferenceCall(gate); w.Code != http.StatusTooManyRequests || gate.started != maxInferenceRequests || gate.result(nil) == nil {
+		t.Fatal("request limit did not fail closed")
+	}
+}
+
+func TestInferenceFailureSticks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport inferenceTransport
+	}{
+		{"redirect", func(*http.Request) (*http.Response, error) {
+			response := inferenceResponse(http.StatusTemporaryRedirect, "synthetic secret")
+			response.Header.Set("Location", "https://unrelated.test/secret")
+			return response, nil
+		}},
+		{"revoked", func(*http.Request) (*http.Response, error) {
+			return inferenceResponse(http.StatusUnauthorized, "synthetic secret"), nil
+		}},
+		{"usage exhausted", func(*http.Request) (*http.Response, error) {
+			return inferenceResponse(http.StatusTooManyRequests, "synthetic purchase or reset offer"), nil
+		}},
+		{"unavailable", func(*http.Request) (*http.Response, error) {
+			return nil, errors.New("synthetic secret")
+		}},
+		{"oversized reply", func(*http.Request) (*http.Response, error) {
+			return inferenceResponse(http.StatusOK, strings.Repeat(" ", maxInferenceOutput+1)), nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gate := testInference(tc.transport)
+			w := inferenceCall(gate)
+			if w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "synthetic secret") ||
+				strings.Contains(w.Body.String(), "purchase") || gate.result(nil) == nil ||
+				inferenceCall(gate).Code != http.StatusTooManyRequests || gate.started != 1 {
+				t.Fatal("provider failure allowed redirect, leakage, retry or a successful result")
+			}
+		})
+	}
+}
+
+func testInference(transport inferenceTransport) *inference {
+	return &inference{
+		host: "127.0.0.1:1234", path: "/private", target: "https://fixed.test" + inferencePath,
+		model: "reviewed", transport: transport, bearer: "Bearer synthetic",
+	}
+}
+
+func inferenceCall(gate *inference) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(http.MethodPost, gate.path+inferencePath, strings.NewReader(requestBody))
+	r.Host = gate.host
+	r.Header.Set("Authorization", "Bearer synthetic")
+	w := httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	return w
+}
+
+func inferenceResponse(code int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: code, Header: http.Header{"Content-Type": {"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader(body)), ContentLength: -1,
+	}
+}

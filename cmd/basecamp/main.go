@@ -39,12 +39,14 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: basecamp run -repo PATH -task TEXT -image RAW -image-sha256 HEX -out NEW_PATCH [-agent mock|codex-synthetic] [-timeout 5m]")
+		return errors.New("usage: basecamp run -repo PATH -task TEXT -image RAW -image-sha256 HEX -out NEW_PATCH (see basecamp run -help)")
 	}
 	flags := flag.NewFlagSet("basecamp run", flag.ContinueOnError)
 	repo := flags.String("repo", "", "local Git repository")
 	task := flags.String("task", "", "task text")
-	agentName := flags.String("agent", "mock", "agent (mock or codex-synthetic)")
+	agentName := flags.String("agent", "mock", "agent (mock, codex-synthetic, or codex-subscription preview)")
+	codexBin := flags.String("codex-bin", "", "absolute path to the reviewed Codex native executable for subscription mode")
+	included := flags.Bool("confirm-included-usage", false, "attest that the supervised ChatGPT trial has included allowance and automatic purchases are off")
 	image := flags.String("image", "", "reviewed offline job image")
 	digest := flags.String("image-sha256", "", "reviewed SHA-256 of the job image")
 	out := flags.String("out", "", "new patch file")
@@ -57,6 +59,13 @@ func run(ctx context.Context, args []string) error {
 	}
 	if err := diskio.ValidateTask(*task); err != nil {
 		return err
+	}
+	if *agentName == "codex-subscription" {
+		if !filepath.IsAbs(*codexBin) || !*included || *timeout > codex.SubscriptionJobTimeout {
+			return errors.New("codex-subscription requires -codex-bin, -confirm-included-usage, a private stdin token pipe, and -timeout of at most 3m")
+		}
+	} else if *codexBin != "" || *included {
+		return errors.New("subscription authentication options require -agent codex-subscription")
 	}
 	if _, err := os.Lstat(*out); err == nil {
 		return errors.New("output file already exists")
@@ -84,8 +93,16 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		agent = codex.Agent{Binary: binary}
+	case "codex-subscription":
+		if !localTokenInput(os.Stdin) {
+			return errors.New("subscription requires the app-issued access token on a private stdin pipe or Unix socket")
+		}
+		agent, err = codex.NewSubscription(*codexBin, os.Stdin, os.Stderr)
+		if err != nil {
+			return err
+		}
 	default:
-		return errors.New("agent must be mock or codex-synthetic")
+		return errors.New("agent must be mock, codex-synthetic, or codex-subscription")
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -110,6 +127,23 @@ func run(ctx context.Context, args []string) error {
 	}
 	fmt.Printf("Worker destroyed. Unapplied patch written to %q.\n", *out)
 	return nil
+}
+
+func localTokenInput(input *os.File) bool {
+	info, err := input.Stat()
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeNamedPipe != 0 {
+		return true
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	// Node's child stdin uses a Unix socketpair on macOS.
+	address, err := syscall.Getpeername(int(input.Fd()))
+	_, unix := address.(*syscall.SockaddrUnix)
+	return err == nil && unix
 }
 
 func localExecutable(name string) (string, error) {

@@ -1,5 +1,4 @@
 // Package codex implements a host app-server backed by one remote worker.
-// This adapter only exposes the synthetic model profile.
 package codex
 
 import (
@@ -22,12 +21,14 @@ import (
 var ErrDisconnect = errors.New("worker executor transport disconnected")
 
 type Agent struct {
-	Binary string
+	Binary       string
+	subscription *subscription
 
 	// The live suite can interrupt the first authenticated inference request
 	// and use a shorter turn deadline. CLI jobs use the default behavior.
 	onFirstInference func(context.Context, func())
 	turnTimeout      time.Duration
+	onExecutor       func(string, job.RemoteSession)
 }
 
 func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ []byte, err error) {
@@ -44,15 +45,26 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 		return nil, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(home)) }()
-	if err := checkVersion(ctx, a.Binary, home); err != nil {
+	var strictBinary string
+	if a.subscription != nil {
+		strictBinary, err = filepath.EvalSymlinks(a.Binary)
+		if err != nil || !filepath.IsAbs(strictBinary) {
+			return nil, errors.New("subscription requires an absolute path to the reviewed Codex executable")
+		}
+		a.Binary = strictBinary
+	}
+	if err := checkVersion(ctx, a.Binary, home, strictBinary != ""); err != nil {
 		return nil, err
 	}
-	token, key := randomHex(), "basecamp-synthetic-"+randomHex()
+	token := randomHex()
 	session, err := remote.StartRemote(ctx, req, sha256.Sum256([]byte(token)))
 	if err != nil {
 		return nil, err
 	}
 	defer session.Close()
+	if a.onExecutor != nil {
+		a.onExecutor(token, session)
+	}
 
 	for _, bearer := range []string{"", randomHex()} {
 		if err := probeRejection(ctx, session, bearer); err != nil {
@@ -64,37 +76,63 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 		return nil, err
 	}
 	defer link.close()
+	safeCtx, stop := watchTransport(ctx, session.Done(), link.done)
+	defer stop()
 	canary := filepath.Join(home, "host-only")
 	const canaryContent = "synthetic host canary\n"
 	if err := os.WriteFile(canary, []byte(canaryContent), 0o600); err != nil {
 		return nil, err
 	}
-	model := &fixture{key: key, workspace: remotewire.Workspace, canary: canary}
-	if a.onFirstInference != nil {
-		model.first = func(ctx context.Context) { a.onFirstInference(ctx, link.close) }
-	}
-	modelAddr, closeModel, err := serveFixture(model)
-	if err != nil {
-		return nil, err
-	}
-	defer closeModel()
 	execAddr := link.listener.Addr().String()
-	if err := writeProfile(home, modelAddr, execAddr, token); err != nil {
-		return nil, err
+	model, provider := modelName, providerName
+	var key, modelAddr string
+	var checkResult func() error
+	if a.subscription != nil {
+		model, provider = subscriptionModel, subscriptionProvider
+		gate, baseURL, closeGate, err := a.subscription.startInference(safeCtx)
+		if err != nil {
+			return nil, err
+		}
+		defer closeGate()
+		modelAddr = gate.host
+		checkResult = func() error { return gate.result(a.subscription.audit) }
+		if err := a.subscription.writeProfile(home, baseURL, execAddr, token); err != nil {
+			return nil, err
+		}
+	} else {
+		key = "basecamp-synthetic-" + randomHex()
+		fixture := &fixture{key: key, workspace: remotewire.Workspace, canary: canary}
+		if a.onFirstInference != nil {
+			fixture.first = func(ctx context.Context) { a.onFirstInference(ctx, link.close) }
+		}
+		addr, closeModel, err := serveFixture(fixture)
+		if err != nil {
+			return nil, err
+		}
+		defer closeModel()
+		modelAddr = addr
+		checkResult = fixture.result
+		if err := writeProfile(home, modelAddr, execAddr, token); err != nil {
+			return nil, err
+		}
 	}
-	cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandboxPolicy(home, modelAddr, execAddr),
+	cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, strictBinary, modelAddr, execAddr),
 		a.Binary, "app-server", "--listen", "stdio://"), home, key)
+	if a.subscription != nil {
+		cmd.Env = append(cmd.Env, subscriptionTokenEnv+"="+a.subscription.accessToken)
+	}
 	app, err := startRPC(cmd)
 	if err != nil {
 		return nil, err
 	}
-	safeCtx, stop := watchTransport(ctx, session.Done(), link.done)
-	defer stop()
 	turnTimeout := a.turnTimeout
 	if turnTimeout == 0 {
 		turnTimeout = 75 * time.Second
 	}
-	err = runTurn(safeCtx, app, req.Task, turnTimeout)
+	if a.subscription != nil {
+		turnTimeout = subscriptionTurnTimeout
+	}
+	err = runTurn(safeCtx, app, req.Task, model, provider, turnTimeout)
 	if ctx.Err() == nil {
 		select {
 		case <-session.Done():
@@ -109,10 +147,7 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	if contents, readErr := os.ReadFile(canary); readErr != nil || string(contents) != canaryContent {
 		err = errors.Join(err, errors.New("host canary changed"))
 	}
-	if err != nil {
-		return nil, errors.Join(err, model.failure())
-	}
-	if err := model.result(); err != nil {
+	if err := errors.Join(err, checkResult()); err != nil {
 		return nil, err
 	}
 	return session.Finish(ctx)
@@ -143,7 +178,7 @@ func watchTransport(ctx context.Context, vm, link <-chan struct{}) (context.Cont
 	}
 }
 
-func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration) error {
+func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeout time.Duration) error {
 	setup, cancelSetup := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelSetup()
 	if err := initialize(setup, app); err != nil {
@@ -177,7 +212,7 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration) 
 		return err
 	}
 	if selected.ID.ID == "" || selected.CWD != workspace || !slices.Equal(selected.Roots, []string{workspace}) ||
-		selected.Model != modelName || selected.From != providerName {
+		selected.Model != model || selected.From != provider {
 		return errors.New("app-server selected unexpected thread settings")
 	}
 	var statuses struct {
@@ -223,7 +258,7 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration) 
 
 func initialize(ctx context.Context, app *rpc) error {
 	client := map[string]any{
-		"clientInfo":   map[string]string{"name": "basecamp", "version": "0.1.0"},
+		"clientInfo":   map[string]string{"name": "basecamp", "title": "Basecamp", "version": "0.1.0"},
 		"capabilities": map[string]bool{"experimentalApi": true},
 	}
 	if err := app.call(ctx, "initialize", client, nil); err != nil {

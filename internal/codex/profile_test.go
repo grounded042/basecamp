@@ -59,7 +59,7 @@ func TestLiveHostProfile(t *testing.T) {
 	}
 
 	path := executable(t, "codex")
-	if err := checkVersion(ctx, path, home); err != nil {
+	if err := checkVersion(ctx, path, home, false); err != nil {
 		t.Fatal(err)
 	}
 	addr := strings.TrimPrefix(allowed.URL, "http://")

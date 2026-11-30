@@ -1,0 +1,243 @@
+package codex
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"sync"
+)
+
+const (
+	maxInferenceRequests = 3
+	maxInferenceInput    = 256 << 10
+	maxInferenceOutput   = 1 << 20
+	inferencePath        = "/v1/responses"
+)
+
+type inference struct {
+	host, path        string
+	target, model     string
+	bearer            string
+	transport         http.RoundTripper
+	mu                sync.Mutex
+	started, finished int
+	active            bool
+	failure           error
+}
+
+func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Host != g.host || r.Method != http.MethodPost || r.RequestURI != g.path+inferencePath ||
+		r.Header.Get("Upgrade") != "" {
+		http.Error(w, "unavailable", http.StatusNotFound)
+		return
+	}
+	if len(r.Header.Values("Authorization")) != 1 ||
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(g.bearer)) != 1 {
+		http.Error(w, "ChatGPT plan authorization required", http.StatusUnauthorized)
+		return
+	}
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
+	if err != nil || r.Header.Get("Content-Encoding") != "" {
+		g.fail(errors.New("subscription request exceeded size or encoding policy"))
+		http.Error(w, "request denied", http.StatusBadRequest)
+		return
+	}
+	body, err := g.prepareRequest(payload)
+	if err != nil {
+		g.fail(err)
+		http.Error(w, "request denied", http.StatusBadRequest)
+		return
+	}
+	g.mu.Lock()
+	if g.failure != nil || g.started >= maxInferenceRequests || g.active {
+		g.mu.Unlock()
+		g.fail(errors.New("subscription inference limit reached"))
+		http.Error(w, "inference unavailable", http.StatusTooManyRequests)
+		return
+	}
+	g.started++
+	g.active = true
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.active = false
+		g.mu.Unlock()
+	}()
+
+	ctx, cancel := context.WithTimeout(r.Context(), subscriptionTurnTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.target, bytes.NewReader(body))
+	if err != nil {
+		g.fail(errors.New("invalid subscription destination"))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	req.Header.Set("Authorization", g.bearer)
+	req.Header.Set("Originator", "basecamp")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.GetBody = nil
+	// RoundTrip issues a single HTTP request. A redirect is a provider error.
+	resp, err := g.transport.RoundTrip(req)
+	if err != nil {
+		g.fail(errors.New("subscription provider unavailable"))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		g.fail(fmt.Errorf("subscription provider rejected inference (HTTP %d)", resp.StatusCode))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || media != "text/event-stream" || resp.Header.Get("Content-Encoding") != "" ||
+		resp.ContentLength > maxInferenceOutput {
+		g.fail(errors.New("unexpected subscription response"))
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	limited := &io.LimitedReader{R: resp.Body, N: maxInferenceOutput}
+	if _, err := io.Copy(flushingWriter{w}, limited); err != nil {
+		g.fail(errors.New("subscription response interrupted"))
+		return
+	}
+	// Distinguish an exact-size response from one truncated at our limit.
+	if limited.N == 0 {
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err != io.EOF {
+			g.fail(errors.New("subscription response exceeded limit"))
+			return
+		}
+	}
+	g.mu.Lock()
+	g.finished++
+	g.mu.Unlock()
+}
+
+func (g *inference) prepareRequest(body []byte) ([]byte, error) {
+	// Validate and send the same JSON object. This removes ambiguity from
+	// repeated keys and preserves positional values and numeric precision.
+	var request map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF ||
+		request["model"] != g.model || request["stream"] != true {
+		return nil, errors.New("subscription request must use the configured model and stream")
+	}
+	// Use an allowlist for the SIWC preview. In particular there are no
+	// background, continuation, paid tier, or hosted-tool operations.
+	for field := range request {
+		switch field {
+		case "model", "stream", "store", "input", "tool_choice", "parallel_tool_calls", "reasoning", "include", "text":
+		case "client_metadata", "prompt_cache_key":
+			delete(request, field) // optional client telemetry and cache metadata
+		default:
+			return nil, errors.New("subscription request contains an unsupported field")
+		}
+	}
+	if request["store"] != false || request["tool_choice"] != "auto" || request["parallel_tool_calls"] != false {
+		return nil, errors.New("subscription requires stateless sequential tools")
+	}
+	if reasoning, ok := request["reasoning"].(map[string]any); !ok || reasoning["effort"] != "low" {
+		return nil, errors.New("subscription requires low reasoning effort")
+	}
+	if err := validateWorkerToolInput(request["input"]); err != nil {
+		return nil, err
+	}
+	normalized, err := json.Marshal(request)
+	if err != nil || len(normalized) > maxInferenceInput {
+		return nil, errors.New("subscription request exceeded JSON size policy")
+	}
+	return normalized, nil
+}
+
+func validateWorkerToolInput(value any) error {
+	input, ok := value.([]any)
+	if !ok {
+		return errors.New("subscription requires an input array")
+	}
+	var command, patch bool
+	declarations := 0
+	for _, value := range input {
+		item, ok := value.(map[string]any)
+		if !ok || item["role"] == "system" {
+			return errors.New("subscription request contains unsupported input")
+		}
+		if item["type"] != "additional_tools" {
+			continue
+		}
+		declarations++
+		namespaces, ok := item["tools"].([]any)
+		if !ok || len(namespaces) != 1 || item["role"] != "developer" || declarations != 1 {
+			return errors.New("subscription requires a single developer tool namespace")
+		}
+		namespace, ok := namespaces[0].(map[string]any)
+		if !ok || namespace["type"] != "namespace" || namespace["name"] != "functions" {
+			return errors.New("subscription request contains an unapproved tool namespace")
+		}
+		tools, _ := namespace["tools"].([]any)
+		for _, value := range tools {
+			tool, ok := value.(map[string]any)
+			if !ok {
+				return errors.New("subscription request contains malformed tools")
+			}
+			switch {
+			case tool["type"] == "function" && tool["name"] == "exec_command":
+				command = true
+			case tool["type"] == "custom" && tool["name"] == "apply_patch":
+				patch = true
+			case tool["type"] == "function" && tool["name"] == "write_stdin":
+			default:
+				return errors.New("subscription request contains an unapproved tool")
+			}
+		}
+	}
+	if !command || !patch {
+		return errors.New("subscription requires the direct worker shell and patch tools")
+	}
+	return nil
+}
+
+func (g *inference) fail(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failure == nil {
+		g.failure = err
+	}
+}
+
+func (g *inference) result(audit io.Writer) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if audit != nil {
+		if _, err := fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (limit %d).\n",
+			g.started, g.finished, maxInferenceRequests); err != nil {
+			return errors.New("cannot record subscription inference usage")
+		}
+	}
+	if g.failure != nil {
+		return g.failure
+	}
+	if g.started == 0 || g.started != g.finished {
+		return errors.New("subscription inference did not complete")
+	}
+	return nil
+}
+
+type flushingWriter struct{ http.ResponseWriter }
+
+func (w flushingWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	if err == nil {
+		err = http.NewResponseController(w.ResponseWriter).Flush()
+	}
+	return n, err
+}
