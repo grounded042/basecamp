@@ -16,10 +16,12 @@ Record the Basecamp revision, lockfile, store path, and digest. Use the recorded
 
 ## Build and run the CLI on Apple Silicon
 
-Use the pinned development shell and run as an ordinary user. The output path must be new. Allow enough time and disk space for a 40 GiB root disk copy and checksum.
+Use the pinned development shell and the separate Tart package for offline jobs. Run as an ordinary user. The output path must be new. Allow enough time and disk space for a 40 GiB root disk copy and checksum.
 
 ```sh
 nix develop --no-update-lock-file
+tart_offline="$(nix build --no-link --print-out-paths --no-update-lock-file .#tart-offline)"
+export PATH="$tart_offline/bin:$PATH"
 go build -o /tmp/basecamp ./cmd/basecamp
 /tmp/basecamp run \
   -repo /path/to/synthetic-git-repository \
@@ -35,7 +37,7 @@ Read the patch as untrusted data and verify it independently in an isolated chec
 
 - The host reads Git tree and blob objects for `HEAD` only. It sends no history, remotes, refs, index, working files outside that tree, or host environment. Git runs with global and system configuration, credential prompts, lazy fetching, and network transports disabled. A file committed in `HEAD` is included even if it appears in an archive exclusion rule. Submodules are rejected. LFS pointer blobs stay as committed text.
 - The host attaches two private, fixed-format raw disks. The request disk is read-only; the second disk is a bounded result mailbox. The VM receives no host directory, serial shell, forwarded agent, credential, or broker connection. The host reads only the versioned patch record, checks its length and checksum, and never mounts a guest filesystem or runs guest code.
-- For Tart 2.37.0, `--net-softnet` selects its Unix datagram socket attachment. The executable named `softnet` on Tart's private `PATH` is Basecamp's unprivileged packet sink. It opens no network connection and sends no replies. Tart receives pipes instead of a terminal and the private path contains no `sudo`. There is no NAT retry. Tart still presents its default vsock device and a private local control socket. Basecamp registers no host service for the guest, and the offline job service can create only Unix sockets. Review the pinned paths again on upgrade. [Tart attachment and interactive privilege path](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift) · [Tart socketpair and child lifecycle](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Network/Softnet.swift)
+- Tart 2.40.1 selects a Unix datagram socket attachment with `--net-softnet`. The executable named `softnet` on Tart's private `PATH` is Basecamp's unprivileged packet sink. It opens no network connection and sends no replies. Tart receives pipes instead of a terminal and the private path contains no `sudo`. There is no NAT retry. Tart still presents its default vsock device and a private local control socket. Basecamp registers no host service for the guest, and the offline mock service can create only Unix sockets. Review the pinned paths again on upgrade. [Tart attachment and interactive privilege path](https://github.com/openai/tart/blob/2.40.1/Sources/tart/Commands/Run.swift) · [Tart socketpair and child lifecycle](https://github.com/openai/tart/blob/2.40.1/Sources/tart/Network/Softnet.swift)
 - The job package separates worker provisioning and destruction from agent execution. The mock adapter uses the attached disks and waits for the guest to power off. A later provider adapter must independently enforce private transport, host-only model authentication, explicit remote executor selection, bounded liveness and interruption, and no local fallback. [Codex adapter contract](codex-executor-contract.md)
 - Limits are 64 MiB for the packed source, 16 KiB for the task, and 1 MiB for the patch. The VM uses 4 vCPU and 4 GiB RAM. The job deadline defaults to five minutes with a separate 45-second cleanup budget. Compressed objects expand on the disposable root disk. This slice does not establish production resource policy or approve credentials.
 

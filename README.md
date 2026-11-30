@@ -12,6 +12,6 @@ The ARM64 builder and smoke image work. Scoped network trials and a synthetic Co
 - [Architecture](docs/architecture.md) for how the trusted host and disposable workers fit together.
 - [Worker image runbook](docs/worker-image.md) for building and booting the smoke image.
 
-On an Apple Silicon Mac with Nix, `nix develop` opens the pinned Tart, Softnet, Go, and Git development shell.
+On an Apple Silicon Mac with Nix, `nix develop` opens the development shell. The offline job runbooks select a separate, pinned Tart package.
 
 Basecamp is [MIT-licensed](LICENSE).

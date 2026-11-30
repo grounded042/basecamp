@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. Two approved Sign in with ChatGPT (SIWC) attempts completed browser sign-in and stopped before inference. The second attempt and a synthetic replay exposed an intermittent crash in the pinned Tart control socket. The next real attempt is gated on the transport fix, synthetic verification, and fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. Two approved Sign in with ChatGPT (SIWC) attempts completed browser sign-in and stopped before inference. Offline jobs now use Tart 2.40.1, which passed repeated synthetic runs after the control-socket crash in 2.37.0. The next real attempt requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -32,11 +32,13 @@ Codex 0.169.0 with a direct-tool Responses Lite catalog for `gpt-6.1-sol` produc
 
 The approved sign-in on 2026-11-30 completed and the selected account listed GPT-6.1 Sol. Go rejected Node's closed-peer Unix socket before provisioning a worker or attempting inference. The helper completed its revocation request. The subprocess regression now checks the exact Node-to-Go handoff. The first real inference still needs a separately approved follow-up. [Supervised attempt](codex-subscription.md#first-supervised-attempt)
 
-The approved retry passed the OAuth handoff and reached worker readiness. Tart 2.37.0 crashed during an executor authentication probe. The job stopped before inference, the worker and trial state were removed, and the refresh-token revocation request completed. A synthetic subscription replay reproduced the same crash on one of two runs. Tart 2.40.1 contains the upstream fixes for descriptor ownership and listener recovery and is pending owner review. [Retry evidence](codex-subscription.md#second-supervised-attempt)
+The approved retry passed the OAuth handoff and reached worker readiness. Tart 2.37.0 crashed during an executor authentication probe. The job stopped before inference, the worker and trial state were removed, and the refresh-token revocation request completed. A synthetic subscription replay reproduced the same crash on one of two runs. [Retry evidence](codex-subscription.md#second-supervised-attempt)
+
+The owner-approved `tart-offline` package pins Tart 2.40.1 independently of the network-enabled Softnet trial. The five Codex lifecycle cases, three consecutive synthetic subscription runs, and the host filesystem and destination checks passed. The existing image checksum matched after testing. Each subscription run verified that the next worker rejected the prior executor bearer and that synthetic provider revocation stopped inference without a patch. Terminating the live discard process also stopped the VM and withheld the patch. The separate mock image was absent from the store, so this upgrade was exercised with the Codex image. [Upgrade evidence](codex-subscription.md#tart-2401-regression-results) · [Credential provisioning](codex-job.md#per-job-executor-credential)
 
 ## Current implementation priorities
 
-1. Obtain owner approval for the Tart 2.40.1 pin and repeat the offline subscription, isolation, and lifecycle checks with synthetic credentials. After they pass, request fresh approval for one bounded SIWC inference job. Verify account allowance, the per-app plan and credit settings, and the account-specific model catalog before inference. Verify the patch, usage, and dedicated registration teardown afterward.
+1. Request fresh owner approval for one bounded SIWC inference job. Verify account allowance, the per-app plan and credit settings, and the account-specific model catalog before inference. Verify the patch, usage, and dedicated registration teardown afterward.
 2. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 3. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows and GitHub publishing separately.

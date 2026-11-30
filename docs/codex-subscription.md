@@ -1,8 +1,8 @@
 # Run a supervised ChatGPT subscription trial
 
-The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac. It retains Codex 0.169.0, Tart 2.37.0, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
+The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac, with Codex 0.169.0, the `tart-offline` package, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
 
-Real trials are on hold pending review of the Tart control-socket fix and a synthetic regression run. The commands below record the configuration used in the supervised attempts. [Second supervised attempt](#second-supervised-attempt)
+Real trials require fresh owner approval after the offline transport regression checks. [Second supervised attempt](#second-supervised-attempt)
 
 ## Integration decision
 
@@ -21,7 +21,7 @@ Codex 0.172.0 was the latest stable release at review. Its GPT-6.2 Sol catalog s
 
 ## Exact commands for the owner's review
 
-Run these commands from the reviewed Basecamp checkout on the Mac with the pinned tools. The preparation block downloads the pinned DevKit and its integrity-locked dependencies with lifecycle hooks disabled, builds the CLI, and creates a disposable Git repository and sparse copy of the reviewed image. It performs no sign-in. The three Nix store paths below refer to the artifacts tested on the current host.
+Run these commands from the reviewed Basecamp checkout on the Mac with the pinned tools. The preparation block obtains the offline Tart package, downloads the pinned DevKit and its integrity-locked dependencies with lifecycle hooks disabled, builds the CLI, and creates a disposable Git repository and sparse copy of the reviewed image. It performs no sign-in. The Codex and image store paths refer to the artifacts tested on the current host.
 
 ```sh
 set -eu
@@ -30,7 +30,7 @@ checkout="$(pwd -P)"
 trial="$(mktemp -d /private/tmp/basecamp-siwc.XXXXXX)"
 node_bin="$(command -v node)"
 native_codex=/nix/store/j8wdpzxj1v8y5cml8a8j75dkc6x965wk-codex-0.169.0/bin/codex
-tart_bin_dir=/nix/store/a90fph1xfggrk7pkj1pdaca609q8ih1a-tart-2.37.0/bin
+tart_bin_dir="$(nix build --no-link --print-out-paths --no-update-lock-file .#tart-offline)/bin"
 source_image=/nix/store/010iwgk12bljzr24zibzl5vy41ld9ilw-basecamp-worker-codex/basecamp-worker-codex.raw
 image_sha256=231234dc135c2567deb5ca67ca62306061972b1c8243c4699d5f3b812e1206db
 devkit_rev=0a36fefeb913055c8c7a1a29b63d82b96b2e841a
@@ -40,7 +40,7 @@ test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
   CODEX_HOME="$trial/version-home" TMPDIR="$trial/version-home" \
   "$native_codex" --version)" = 'codex-cli 0.169.0'
 test "$(env -i PATH=/usr/bin:/bin HOME="$trial/version-home" \
-  TART_HOME="$trial/version-home" "$tart_bin_dir/tart" --version)" = '2.37.0'
+  TART_HOME="$trial/version-home" "$tart_bin_dir/tart" --version)" = '2.40.1'
 test "$("$node_bin" --version)" = 'v24.16.0'
 source_sum="$(/usr/bin/openssl dgst -sha256 -r "$source_image")"
 test "${source_sum%% *}" = "$image_sha256"
@@ -119,6 +119,9 @@ PATH="$tart_bin_dir:$PATH" BASECAMP_CODEX_NATIVE="$native_codex" \
   BASECAMP_CODEX_IMAGE="$trial/worker.raw" BASECAMP_CODEX_SHA256="$image_sha256" \
   BASECAMP_CODEX_HOST_CHECK=1 \
   go test -count=1 -v -timeout 8m ./internal/codex -run '^TestLive(Subscription|Tart|HostProfile)'
+PATH="$tart_bin_dir:$PATH" BASECAMP_CODEX_NATIVE="$native_codex" \
+  BASECAMP_CODEX_IMAGE="$trial/worker.raw" BASECAMP_CODEX_SHA256="$image_sha256" \
+  go test -count=3 -v -timeout 12m ./internal/codex -run '^TestLiveSubscriptionTart$'
 go test -race ./...
 go vet ./...
 ```
@@ -140,4 +143,10 @@ The approved retry on 2026-11-30 passed OAuth, model selection, and the local to
 
 One of two subsequent live synthetic subscription runs passed, including three fixture requests, a valid guest patch, and rejection of the revoked synthetic bearer. The other run received `connection refused` from the Tart control socket after the guest signaled readiness. The macOS crash reports for the real and synthetic failures both recorded `SIGTRAP` in SwiftNIO's `fcntl` call under Tart's `ControlSocket.handleClient`. This matches the upstream descriptor ownership race. Retrying an incomplete authentication probe cannot recover an exited Tart process. [Upstream descriptor fix](https://github.com/openai/tart/pull/1333)
 
-Proposed next step for approval is to pin Tart 2.40.1 for the offline path. It includes the descriptor ownership fix and recovery from a separate accept-loop failure. Review the pinned build and the packet-discard attachment, then repeat the synthetic subscription and five-case Codex Tart suites. Verify the discarded network path, explicit HTTP `401` rejections, credential separation, cleanup, and the source image checksum. Use a fresh owner approval for the next real sign-in after those checks pass. [Tart 2.40.1 release](https://github.com/openai/tart/releases/tag/2.40.1) · [Upstream accept-loop fix](https://github.com/openai/tart/pull/1351)
+The owner approved pinning Tart 2.40.1 for offline jobs. It includes the descriptor ownership fix and recovery from a separate accept-loop failure. The Nix package uses the release's published SHA-256, and the app passed macOS strict signature verification against the Apple chain and Cirrus Labs team `9M2P8L4D89`. [Tart 2.40.1 release](https://github.com/openai/tart/releases/tag/2.40.1) · [Upstream accept-loop fix](https://github.com/openai/tart/pull/1351)
+
+## Tart 2.40.1 regression results
+
+Three consecutive synthetic subscription runs passed. Each completed one job in three fixture requests, verified the guest patch and host canaries, and started a second worker that rejected the previous executor bearer. The simulated provider revocation stopped that second job after one request and yielded no patch. Session and worker cleanup passed on all six boots. The host filesystem and destination checks passed, and both the test copy and source image matched the reviewed SHA-256 after the runs. The live tests used local fixtures. Real inference and account usage reconciliation await a separately approved trial.
+
+A separate disposable boot verified the live packet-discard child of Tart. Its descriptor 0 was a Unix socket and it had no IP socket. After the private control socket appeared, terminating only that discard process made Tart exit with `Softnet process terminated prematurely`. The job stopped before executor readiness, returned no patch, and removed its temporary state.

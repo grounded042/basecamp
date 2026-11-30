@@ -24,6 +24,13 @@
     workerCodex = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-codex.nix];
     };
+    tartOffline = pkgs.tart.overrideAttrs (final: _: {
+      version = "2.40.1";
+      src = pkgs.fetchurl {
+        url = "https://github.com/openai/tart/releases/download/${final.version}/tart.tar.gz";
+        hash = "sha256-Nj4nARVKgVXLwbtthFQwybQml9KhhrxJV0Rxyih320Y=";
+      };
+    });
     softnetIsolation = pkgs.softnet.overrideAttrs (final: _: {
       version = "0.26.0";
       src = pkgs.fetchurl {
@@ -45,6 +52,7 @@
     };
 
     packages.${system} = {
+      tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
       softnet-bootpd =
         pkgs.runCommandCC "basecamp-softnet-bootpd" {

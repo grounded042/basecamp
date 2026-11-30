@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	Version = "2.37.0"
+	Version = "2.40.1"
 	vmName  = "basecamp-job"
 )
 
