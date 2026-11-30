@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -31,10 +32,18 @@ func TestLocalTokenInput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer syscall.Close(pair[1])
+	sender := os.NewFile(uintptr(pair[1]), "sender")
 	socket := os.NewFile(uintptr(pair[0]), "private-pair")
 	defer socket.Close()
+	_, writeErr := sender.WriteString("synthetic")
+	closeErr := sender.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write and close the sender: %v, %v", writeErr, closeErr)
+	}
 	if !localTokenInput(socket) {
-		t.Fatal("Unix socketpair was rejected")
+		t.Fatal("Unix socketpair was rejected after the sender closed")
+	}
+	if data, err := io.ReadAll(socket); err != nil || string(data) != "synthetic" {
+		t.Fatalf("read the buffered synthetic token: %v", err)
 	}
 }

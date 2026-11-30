@@ -110,7 +110,8 @@ After any outcome, disconnect the dedicated `basecamp` registration in ChatGPT i
 The preparation block completed against the pinned artifacts without sign-in. From that environment, use the pinned programs and the reviewed digest. The Node tests replace the browser and every external OAuth/model-list request. The Go tests use local TLS fixtures for inference.
 
 ```sh
-BASECAMP_SIWC_DEVKIT_DIST="$trial/devkit/packages/local/dist" \
+PATH="$tart_bin_dir:$PATH" BASECAMP_SIWC_TEST_CLI="$trial/basecamp" \
+  BASECAMP_SIWC_DEVKIT_DIST="$trial/devkit/packages/local/dist" \
   "$node_bin" --test tests/siwc/trial.test.mjs
 PATH="$tart_bin_dir:$PATH" BASECAMP_CODEX_NATIVE="$native_codex" \
   BASECAMP_CODEX_IMAGE="$trial/worker.raw" BASECAMP_CODEX_SHA256="$image_sha256" \
@@ -126,3 +127,7 @@ go vet ./...
 | Remote model profile | Three SIWC-format HTTPS inference calls with the `gpt-6.1-sol` model name and direct-tool catalog produced a valid unapplied patch in an offline Tart worker. The fixture verified the bearer header and absence of the bearer in the body. Guest checks found loopback only and no provider variable, auth file, or host canary. |
 | External boundary | A separate reachable TLS origin received the positive control and no redirect request, credential or body. The strict sandbox blocked direct access around the guard and denied an external file canary. |
 | Failure and budgets | A revoked synthetic bearer failed after one provider attempt and returned no patch. The previous executor capability was rejected on a fresh worker. Unit tests blocked a fourth attempt, usage-limit retries, tier changes and alternate bearers. The existing five-case synthetic Tart suite passed. |
+
+## First supervised attempt
+
+On 2026-11-30, the approved browser sign-in completed and the account catalog listed GPT-6.1 Sol. Basecamp stopped before VM creation or inference because macOS returned an error when the CLI queried the peer address after Node closed its end of the socketpair. The helper completed its revocation request. The corrected CLI checks the local socket family and can read the buffered token after the sender closes. A subprocess test exercises that handoff with the built Go CLI and a synthetic token. A separate test covers launching the JavaScript entry point through a filesystem alias. Any further real sign-in requires fresh owner approval.

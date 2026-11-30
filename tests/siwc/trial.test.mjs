@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { runTrial } from "../../scripts/siwc-trial.mjs";
 
 const issuer = "https://auth.openai.com";
@@ -13,6 +16,36 @@ const access = "synthetic-access-only";
 const refresh = "synthetic-refresh-only";
 const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const dist = process.env.BASECAMP_SIWC_DEVKIT_DIST;
+const cli = process.env.BASECAMP_SIWC_TEST_CLI;
+
+test("the CLI entry point runs through a symlink", async (t) => {
+  const scratch = await mkdtemp("/private/tmp/bc-siwc-entry-");
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const entry = join(scratch, "trial.mjs");
+  await symlink(fileURLToPath(new URL("../../scripts/siwc-trial.mjs", import.meta.url)), entry);
+  const child = spawnSync(process.execPath, [entry], {
+    encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.equal(child.status, 1);
+  assert.match(child.stderr, /Use an interactive host terminal/);
+});
+
+test("the Go CLI reads buffered Unix stdin after the Node sender closes", { skip: !cli }, async (t) => {
+  const dir = await mkdtemp("/private/tmp/bc-siwc-cli-");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // Reject the dummy bytes at token preflight, before any worker or provider request.
+  const child = spawn(cli, ["run", "-agent", "codex-subscription", "-codex-bin", "/usr/bin/true",
+    "-confirm-included-usage", "-repo", dir, "-task", "Fixture", "-image", "/dev/null",
+    "-image-sha256", "a".repeat(64), "-out", join(dir, "proof.patch"), "-timeout", "2m"],
+  { stdio: ["pipe", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const done = once(child, "close");
+  child.stdin.end("synthetic");
+  const [code] = await done;
+  assert.equal(code, 1);
+  assert.match(stderr, /a fresh app-issued Sign in with ChatGPT access token is required/);
+});
 
 for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed"]) {
   test(mode, { skip: !dist }, async (t) => {

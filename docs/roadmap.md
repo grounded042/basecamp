@@ -30,6 +30,8 @@ The earlier native Codex login and ChatGPT backend prototype passed synthetic is
 
 Codex 0.169.0 with a direct-tool Responses Lite catalog for `gpt-6.1-sol` produced a valid offline patch in three authenticated fixture requests. The synthetic provider rejected a revoked bearer without fallback, and the next worker rejected the earlier executor capability. The pinned OpenAI DevKit passed synthetic dynamic registration, identity verification, model entitlement rejection, private token handoff, and revocation checks. The first real trial requires approval and confirmation of the selected account's model and usage controls. Codex 0.172.0 still uses a local Code Mode host, so the host and worker pins stay at 0.169.0. [Test evidence and supervised commands](codex-subscription.md)
 
+The approved sign-in on 2026-11-30 completed and the selected account listed GPT-6.1 Sol. Go rejected Node's closed-peer Unix socket before provisioning a worker or attempting inference. The helper completed its revocation request. The subprocess regression now checks the exact Node-to-Go handoff. The first real inference still needs a separately approved follow-up. [Supervised attempt](codex-subscription.md#first-supervised-attempt)
+
 ## Current implementation priorities
 
 1. Obtain separate owner approval for the supervised SIWC trial. Verify account allowance, the per-app plan and credit settings, and the account-specific model catalog before making one bounded inference job. Verify the patch, usage, and dedicated registration teardown afterward.

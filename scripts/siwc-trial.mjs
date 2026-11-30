@@ -107,7 +107,7 @@ export async function runTrial(args, {
   return succeeded;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (import.meta.main) {
   if (!process.stdin.isTTY) {
     console.error("Use an interactive host terminal for the supervised trial.");
     process.exitCode = 1;
