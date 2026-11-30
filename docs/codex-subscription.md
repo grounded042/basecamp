@@ -2,6 +2,8 @@
 
 The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac. It retains Codex 0.169.0, Tart 2.37.0, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
 
+Real trials are on hold pending review of the Tart control-socket fix and a synthetic regression run. The commands below record the configuration used in the supervised attempts. [Second supervised attempt](#second-supervised-attempt)
+
 ## Integration decision
 
 The [self-hosted VM guide](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms) assumes the registered app runs in the VM and receives the selected account's access and refresh tokens. Basecamp's registered app stays on the Mac. The VM is an offline executor with a disposable vsock capability. The host app-server uses the app-issued SIWC access token and the public `POST https://api.openai.com/v1/responses` operation. This replaces the earlier native Codex login experiment and its ChatGPT backend route. [SIWC app-server integration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
@@ -131,3 +133,11 @@ go vet ./...
 ## First supervised attempt
 
 On 2026-11-30, the approved browser sign-in completed and the account catalog listed GPT-6.1 Sol. Basecamp stopped before VM creation or inference because macOS returned an error when the CLI queried the peer address after Node closed its end of the socketpair. The helper completed its revocation request. The corrected CLI checks the local socket family and can read the buffered token after the sender closes. A subprocess test exercises that handoff with the built Go CLI and a synthetic token. A separate test covers launching the JavaScript entry point through a filesystem alias. Any further real sign-in requires fresh owner approval.
+
+## Second supervised attempt
+
+The approved retry on 2026-11-30 passed OAuth, model selection, and the local token handoff. The ARM64 worker signaled readiness, then an executor authentication probe returned `unexpected EOF`. Basecamp stopped before starting the Codex app-server. It sent zero inference requests and produced no patch. The helper completed its revocation request, and the disposable worker and trial files were removed.
+
+One of two subsequent live synthetic subscription runs passed, including three fixture requests, a valid guest patch, and rejection of the revoked synthetic bearer. The other run received `connection refused` from the Tart control socket after the guest signaled readiness. The macOS crash reports for the real and synthetic failures both recorded `SIGTRAP` in SwiftNIO's `fcntl` call under Tart's `ControlSocket.handleClient`. This matches the upstream descriptor ownership race. Retrying an incomplete authentication probe cannot recover an exited Tart process. [Upstream descriptor fix](https://github.com/openai/tart/pull/1333)
+
+Proposed next step for approval is to pin Tart 2.40.1 for the offline path. It includes the descriptor ownership fix and recovery from a separate accept-loop failure. Review the pinned build and the packet-discard attachment, then repeat the synthetic subscription and five-case Codex Tart suites. Verify the discarded network path, explicit HTTP `401` rejections, credential separation, cleanup, and the source image checksum. Use a fresh owner approval for the next real sign-in after those checks pass. [Tart 2.40.1 release](https://github.com/openai/tart/releases/tag/2.40.1) · [Upstream accept-loop fix](https://github.com/openai/tart/pull/1351)
