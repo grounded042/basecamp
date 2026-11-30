@@ -3,13 +3,32 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { pathToFileURL } from "node:url";
 
 const model = "gpt-6.1-sol";
 const usageURL = "https://chatgpt.com/settings/usage";
+const issuedClientId = /^oaiapp_[a-zA-Z0-9_-]{1,193}$/;
+
+async function readRegistration(path, hostID) {
+  let contents;
+  try {
+    contents = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  const record = JSON.parse(contents);
+  if (record?.hostId !== hostID || typeof record.clientId !== "string" || !issuedClientId.test(record.clientId) ||
+      (record.subject !== undefined && (typeof record.subject !== "string" || !record.subject))) {
+    throw new Error("invalid registration record");
+  }
+  // Pass only registration identity into the SDK. Tokens are always issued
+  // anew and revoked by the trial that obtains them.
+  return { clientId: record.clientId, subject: record.subject };
+}
 
 async function confirmIncludedUsage(signal) {
   const prompt = createInterface({ input: process.stdin, output: process.stderr });
@@ -52,13 +71,21 @@ export async function runTrial(args, {
   confirm = confirmIncludedUsage, launch = launchBasecamp, openBrowser,
   signal = new AbortController().signal, report = console.error,
 } = {}) {
-  const [dist, hostID, binary, codex, repo, image, digest, patch] = args;
-  if (args.length !== 8 ||
+  const [dist, hostID, binary, codex, repo, image, digest, patch, registration] = args;
+  if (args.length !== 9 ||
       !/^urn:uuid:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(hostID) ||
-      ![dist, binary, codex, repo, image, patch].every(isAbsolute) ||
+      ![dist, binary, codex, repo, image, patch, registration].every(isAbsolute) ||
       !/^[a-f0-9]{64}$/.test(digest)) {
-    report("Expected absolute DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, and new patch path.");
+    report("Expected DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, new patch path, and registration path.");
     return false;
+  }
+  const lock = registration + ".lock";
+  let locked = false;
+  async function saveRegistration(clientId, subject) {
+    if (!issuedClientId.test(clientId)) throw new Error("invalid issued client ID");
+    const next = join(lock, "next");
+    await writeFile(next, JSON.stringify({ hostId: hostID, clientId, subject }) + "\n", { flag: "wx", mode: 0o600 });
+    await rename(next, registration);
   }
   let connection;
   let revoke;
@@ -70,10 +97,20 @@ export async function runTrial(args, {
     const { authorize, revokeConnection } = await import(pathToFileURL(join(dist, "oauth.js")));
     const { listModels } = await import(pathToFileURL(join(dist, "models.js")));
     revoke = revokeConnection;
+    phase = "lock the basecamp registration for this trial";
+    await mkdir(lock, { mode: 0o700 });
+    locked = true;
+    phase = "read the basecamp registration for this Mac";
+    const previous = await readRegistration(registration, hostID);
     phase = "authorize the dedicated basecamp registration";
     connection = await authorize({
       appName: "basecamp", appId: "basecamp", redirectPort: 0, sendHostId: true, openBrowser,
-    }, undefined, hostID, AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)]));
+    }, previous, hostID, AbortSignal.any([signal, AbortSignal.timeout(5 * 60_000)]), {
+      // Registration can succeed even if the one-time code exchange fails.
+      onRegistration: previous ? undefined : (clientId) => saveRegistration(clientId),
+    });
+    phase = "save the verified basecamp registration";
+    if (!previous?.subject) await saveRegistration(connection.clientId, connection.subject);
     if (!connection.scopes.includes("chatgpt.tokens.use.direct") ||
         !connection.scopes.includes("resource.invoke") || !connection.credentials?.refreshToken) {
       report("The dedicated registration did not grant ChatGPT plan usage and revocation access.");
@@ -101,6 +138,14 @@ export async function runTrial(args, {
       } catch {
         succeeded = false;
         report("Revocation could not be confirmed. Disconnect basecamp in ChatGPT settings.");
+      }
+    }
+    if (locked) {
+      try {
+        await rm(lock, { recursive: true });
+      } catch {
+        succeeded = false;
+        report("Could not remove the basecamp registration lock.");
       }
     }
   }

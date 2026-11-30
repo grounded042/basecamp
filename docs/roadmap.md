@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The third approved Sign in with ChatGPT (SIWC) trial passed worker authentication on Tart 2.40.1 and made one inference request. The host guard rejected the response before streaming, and the job produced no patch. Another real attempt requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The fourth approved Sign in with ChatGPT (SIWC) trial made one inference request after worker authentication. The host guard rejected its media type before streaming, and the job produced no patch. Another real request requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -38,9 +38,13 @@ The owner-approved `tart-offline` package pins Tart 2.40.1 independently of the 
 
 The third trial received HTTP `200` for one request. The host guard rejected the response format or declared size before forwarding bytes. The guard now explicitly requests an uncompressed stream and distinguishes a media-type, encoding, or declared-size rejection without recording raw headers or bodies. The operator still needs to reconcile usage for the single provider request. [Third attempt](codex-subscription.md#third-supervised-attempt)
 
+Repeated first-time sign-ins created several ChatGPT app entries. The helper now keeps one registration per Mac for this supervised path. It stores the issued client ID, the verified account identifier, and the host ID in a private local record. Access, refresh, and ID tokens remain in memory and the helper revokes each renewable session. Twelve synthetic operator cases passed, including reuse, a pending registration, another account, a different host ID, and a concurrent start. [Registration reuse and cleanup](codex-subscription.md#keep-one-basecamp-registration)
+
+The fourth trial saved and checked the registration metadata locally. One real inference request received HTTP `200` and failed the event-stream media-type check. No patch or provider session was retained. The specific returned media type and account usage remain unverified. [Fourth attempt](codex-subscription.md#fourth-supervised-attempt)
+
 ## Current implementation priorities
 
-1. Reconcile usage for the third SIWC trial. Obtain fresh owner approval before a bounded retry with the response diagnostics. Verify account allowance, per-app plan and credit settings, and the account-specific model catalog before inference. Verify any patch, reconcile usage, and confirm registration teardown afterward.
+1. Reconcile usage for the live SIWC trials. Prepare a minimal host-only comparison request using the official Responses example to diagnose the response media type. Obtain fresh owner approval before sending it, reuse the saved registration, and verify account allowance and spending settings. Preserve event-stream validation and revoke the renewable session afterward.
 2. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 3. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 4. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows and GitHub publishing separately.

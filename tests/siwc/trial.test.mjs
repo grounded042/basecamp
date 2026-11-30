@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -47,12 +47,14 @@ test("the Go CLI reads buffered Unix stdin after the Node sender closes", { skip
   assert.match(stderr, /a fresh app-issued Sign in with ChatGPT access token is required/);
 });
 
-for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed"]) {
+for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed",
+  "wrong returning account", "pending registration", "different host", "already running"]) {
   test(mode, { skip: !dist }, async (t) => {
     let authorization;
     let launches = 0;
     let catalogs = 0;
     let revocations = 0;
+    let signIns = 0;
     const messages = [];
     const now = Math.floor(Date.now() / 1000);
     const callbackCode = "synthetic-code";
@@ -78,7 +80,8 @@ for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonc
         assert.equal(createHash("sha256").update(options.body.get("code_verifier")).digest("base64url"),
           authorization.searchParams.get("code_challenge"));
         const payload = Buffer.from(JSON.stringify({
-          iss: issuer, aud: client, sub: "synthetic-identity", iat: now, exp: now + 3600,
+          iss: issuer, aud: client, sub: mode === "wrong returning account" ? "other-identity" : "synthetic-identity",
+          iat: now, exp: now + 3600,
           nonce: mode === "wrong nonce" ? "wrong" : authorization.searchParams.get("nonce"),
         })).toString("base64url");
         const message = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUifQ." + payload;
@@ -106,6 +109,14 @@ for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonc
     });
     const scratch = await mkdtemp("/private/tmp/bc-siwc-handoff-");
     t.after(() => rm(scratch, { recursive: true, force: true }));
+    const registration = join(scratch, "registration.json");
+    const saved = { hostId: hostID, clientId: client, subject: "synthetic-identity" };
+    const pending = { hostId: hostID, clientId: client };
+    const returning = mode === "wrong returning account" || mode === "pending registration";
+    if (mode === "wrong returning account") await writeFile(registration, JSON.stringify(saved), { mode: 0o600 });
+    if (mode === "pending registration") await writeFile(registration, JSON.stringify(pending), { mode: 0o600 });
+    if (mode === "different host") await writeFile(registration, JSON.stringify({ ...saved, hostId: "other" }), { mode: 0o600 });
+    if (mode === "already running") await mkdir(registration + ".lock", { mode: 0o700 });
     const child = join(scratch, "basecamp");
     const handoff = join(scratch, "received");
     await writeFile(child, `#!${process.execPath}
@@ -119,8 +130,9 @@ assert.ok(!Object.values(process.env).includes(${JSON.stringify(access)}));
 assert.equal(readFileSync(0, "utf8"), ${JSON.stringify(access)});
 writeFileSync(${JSON.stringify(handoff)}, "received");
 `, { mode: 0o700 });
-    const result = await runTrial([resolve(dist), hostID, mode === "accepted" ? child : "/usr/bin/true", "/usr/bin/true",
-      "/private/tmp", "/dev/null", "a".repeat(64), "/private/tmp/fixture.patch"], {
+    const args = [resolve(dist), hostID, mode === "accepted" ? child : "/usr/bin/true", "/usr/bin/true",
+      "/private/tmp", "/dev/null", "a".repeat(64), "/private/tmp/fixture.patch", registration];
+    const options = {
       report: (message) => messages.push(message),
       confirm: async () => mode !== "operator canceled",
       launch: mode === "accepted" ? undefined : async (_args, token) => {
@@ -129,31 +141,46 @@ writeFileSync(${JSON.stringify(handoff)}, "received");
         return true;
       },
       openBrowser: async (url) => {
+        const reused = returning || signIns > 0;
+        signIns++;
         authorization = new URL(url);
         assert.equal(authorization.origin + authorization.pathname, issuer + "/api/accounts/authorize");
-        assert.equal(authorization.searchParams.get("client_id"), "dynamic_agent_client");
-        assert.equal(authorization.searchParams.get("agent_name_hint"), "basecamp");
+        assert.equal(authorization.searchParams.get("client_id"), reused ? client : "dynamic_agent_client");
+        assert.equal(authorization.searchParams.get("agent_name_hint"), reused ? null : "basecamp");
+        assert.equal(authorization.searchParams.get("id_token_hint"), null);
         assert.equal(authorization.searchParams.get("ext_agent_host_id"), hostID);
         assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
         assert.ok(authorization.searchParams.get("scope").split(" ").includes("chatgpt.tokens.use.direct"));
         const callback = new URL(authorization.searchParams.get("redirect_uri"));
         assert.equal(callback.hostname, "127.0.0.1");
         callback.searchParams.set("code", callbackCode);
-        callback.searchParams.set("client_id", client);
+        if (!reused) callback.searchParams.set("client_id", client);
         callback.searchParams.set("state", "unrelated");
         assert.equal((await httpGet(callback)).status, 400);
         callback.searchParams.set("state", authorization.searchParams.get("state"));
         assert.equal((await httpGet(callback)).status, 200);
       },
-    });
+    };
+    const result = await runTrial(args, options);
+    if (mode === "different host" || mode === "already running") {
+      assert.equal(result, false);
+      assert.equal(signIns, 0);
+      assert.match(messages.join(" "), /registration/);
+      return;
+    }
     if (mode === "accepted") {
       assert.equal(await readFile(handoff, "utf8"), "received");
       launches++;
+      assert.equal(await runTrial(args, { ...options, confirm: async () => false }), false);
     }
-    assert.equal(result, mode === "accepted");
-    assert.equal(launches, ["accepted", "revocation failed"].includes(mode) ? 1 : 0);
-    assert.equal(catalogs, ["accepted", "model absent", "revocation failed"].includes(mode) ? 1 : 0);
-    assert.equal(revocations, mode === "wrong nonce" ? 0 : 1);
+    assert.equal(result, ["accepted", "pending registration"].includes(mode));
+    assert.equal(signIns, mode === "accepted" ? 2 : 1);
+    assert.equal(launches, ["accepted", "revocation failed", "pending registration"].includes(mode) ? 1 : 0);
+    assert.equal(catalogs, ["accepted", "model absent", "revocation failed", "pending registration"].includes(mode) ? 1 : 0);
+    assert.equal(revocations, mode === "accepted" ? 2 : ["wrong nonce", "wrong returning account"].includes(mode) ? 0 : 1);
+    assert.deepEqual(JSON.parse(await readFile(registration, "utf8")), mode === "wrong nonce" ? pending : saved);
+    assert.equal((await stat(registration)).mode & 0o777, 0o600);
+    await assert.rejects(stat(registration + ".lock"), { code: "ENOENT" });
     assert.ok(!messages.join(" ").includes(access) && !messages.join(" ").includes(refresh));
     if (mode === "revocation failed") assert.match(messages.join(" "), /Disconnect basecamp/);
   });

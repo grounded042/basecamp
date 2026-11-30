@@ -34,6 +34,12 @@ A worker can return misleading tool output or a malicious patch. The model may a
 
 Synthetic checks exercised guest command and file placement, blocked reads of host canaries, redirect rejection, failure on disconnect, and worker cleanup. The pinned app-server still parses messages from the worker, so a bug in that parser or the transport remains a risk beyond those tests. [Runtime results](#runtime-results)
 
+### Where Git commits and pushes happen
+
+Today the Mac reads the tree at your local repository's committed `HEAD`. The VM reconstructs that tree in a fresh Git repository without history or remotes. A local commit made in the VM would disappear with it. Basecamp exports the final file changes relative to the original tree as an unapplied patch. Publishing is a manual step.
+
+The planned GitHub flow adds an independent verification step. A trusted publishing process would take the verified patch, create a commit on a job branch in a separate checkout, push that branch, and open a pull request for human review. GitHub permissions and any signing key belong on the trusted side. Branch protection and human approval govern merging. [Architecture](architecture.md) · [Open GitHub integration gates](roadmap.md#deferred-security-work-and-credential-gates)
+
 ## Build and run
 
 Use the existing trusted ARM64 builder to build `packages.aarch64-linux.worker-codex-image`. The image contains the official Codex 0.169.0 ARM64 executor and matching bubblewrap from the checksum-pinned release. The host `codex` executable must also be the reviewed version 0.169.0. [Builder procedure](worker-image.md#build-and-record-the-smoke-image) · [Pinned release assets](https://github.com/openai/codex/releases/expanded_assets/rust-v0.169.0)

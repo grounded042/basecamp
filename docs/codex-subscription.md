@@ -4,6 +4,14 @@ The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac, with Co
 
 Real trials require fresh owner approval after the offline transport regression checks. [Second supervised attempt](#second-supervised-attempt)
 
+## Keep one Basecamp registration
+
+ChatGPT assigns an app its own client ID on first sign-in. Earlier trials registered a new client every time, so several entries can have the same `basecamp` name. Revoking each trial's sign-in session still leaves its app registration in ChatGPT. [OpenAI account and session docs](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+
+Basecamp now keeps the issued client ID and verified account identifier in a private file beside this Mac's stable host ID. Returning sign-ins reuse the same registration and verify the account. Every trial still starts a fresh browser sign-in and revokes the resulting session at teardown. The file holds only identifiers. The tokens stay in memory on the Mac.
+
+The old helper discarded its client IDs. The first trial with the new helper therefore needs one initial registration. If ChatGPT offers a name field, use a recognizable label such as `Basecamp (Mac)`. Keep that registration and review usage on the older entries before disconnecting them in **Settings → Security and login → Login connections → Sign in with ChatGPT**. Some sign-in-only entries may lack a Disconnect control. [OpenAI connection controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
+
 ## Integration decision
 
 The [self-hosted VM guide](https://developers.openai.com/siwc/token-sharing-open-source/self-hosted-vms) assumes the registered app runs in the VM and receives the selected account's access and refresh tokens. Basecamp's registered app stays on the Mac. The VM is an offline executor with a disposable vsock capability. The host app-server uses the app-issued SIWC access token and the public `POST https://api.openai.com/v1/responses` operation. This replaces the earlier native Codex login experiment and its ChatGPT backend route. [SIWC app-server integration](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
@@ -74,11 +82,11 @@ fixture_git -C "$trial/repo" -c user.name='Basecamp Fixture' \
 printf 'Trial directory %s\n' "$trial"
 ```
 
-**Pause for explicit owner approval before the next block.** Confirm the account settings first. Use a browser on this Mac so the loopback callback reaches the helper. The command persists one non-secret host UUID outside the repository for this installation. The helper keeps the issued credentials in memory and opens the browser for the dedicated registration. After consent, check the app's credit and usage settings and type `run` only when they match the approved scope.
+**Pause for explicit owner approval before the next block.** Confirm the account settings first. Use a browser on this Mac so the loopback callback reaches the helper. The host UUID and app registration identifiers stay in the private state directory outside the repository. The helper keeps the issued credentials in memory and opens the browser for the dedicated registration. After sign-in, check the app's credit and usage settings and type `run` only when they match the approved scope.
 
 ```sh
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/basecamp"
-mkdir -p "$state_dir"
+mkdir -p -m 700 "$state_dir"
 if [ ! -e "$state_dir/siwc-host-id" ]; then
   (set -C; printf 'urn:uuid:%s\n' "$(/usr/bin/uuidgen)" > "$state_dir/siwc-host-id")
 fi
@@ -88,6 +96,7 @@ env -i HOME="$HOME" PATH="$tart_bin_dir:/usr/bin:/bin" \
   "$node_bin" "$checkout/scripts/siwc-trial.mjs" \
   "$trial/devkit/packages/local/dist" "$host_id" "$trial/basecamp" \
   "$native_codex" "$trial/repo" "$trial/worker.raw" "$image_sha256" "$trial/result.patch" \
+  "$state_dir/siwc-registration.json" \
   || trial_status=$?
 printf 'Trial exit status %s\n' "$trial_status"
 ```
@@ -105,7 +114,7 @@ case "$trial" in
 esac
 ```
 
-After any outcome, disconnect the dedicated `basecamp` registration in ChatGPT if revocation failed, sign-in stopped after consent, or the host process was killed. Confirm it is disconnected after the trial. There is no automatic second attempt. Use the account's usage controls to investigate any usage rejection before proposing another trial. [SIWC session teardown](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
+Keep the saved registration after successful revocation. Disconnect it in ChatGPT if revocation failed, sign-in stopped after consent before the helper could revoke, or the host process was killed. If ChatGPT no longer accepts the saved registration, the helper stops. Replace the saved registration only after confirming in ChatGPT that the previous one is disconnected. If an uncatchable kill leaves `siwc-registration.json.lock`, verify that no trial is still running before removing the lock directory. Use the account's usage controls to investigate any usage rejection before proposing another trial. [SIWC session teardown](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
 
 ## Synthetic verification
 
@@ -156,3 +165,11 @@ A separate disposable boot verified the live packet-discard child of Tart. Its d
 The approved attempt on 2026-11-30 completed sign-in, model selection, and executor authentication on Tart 2.40.1. The host sent one HTTPS inference request and received HTTP `200`. The guard rejected the response before it streamed any data to Codex. The diagnostic grouped invalid event-stream media type, unexpected content encoding, and declared lengths above 1 MiB under one message. The exact condition remains unknown. The job exited without a patch, removed the worker and trial files, and completed the refresh-token revocation request. Account usage still requires operator reconciliation.
 
 The host now explicitly requests an uncompressed event stream and reports each of those three rejections separately using fixed strings. The event-stream check, size limits, route, and request budget still apply. Regression tests passed for one permitted stream and all three rejection cases. A Tart replay passed with three synthetic inference responses and a valid patch, followed by a revoked-token test without a patch. The Mac filesystem and redirect checks also passed. The next real attempt requires fresh approval.
+
+## Fourth supervised attempt
+
+The revised helper saved one verified registration on the Mac. The private record contained only the host ID, client ID, and account identifier. A returning sign-in reused the client in the synthetic tests. Live reauthorization awaits a separately approved sign-in.
+
+The disposable worker authenticated, and the Mac made one inference request. The response had HTTP `200`, but its media type was missing, invalid, or something other than `text/event-stream`. The guard forwarded zero responses, and the job produced no patch. The helper completed the refresh-token revocation request and removed the disposable trial state. Token revocation preserves the app registration.
+
+The exact media type was not recorded. Keep the event-stream requirement. For a separately approved diagnostic, compare against one minimal host-only request using OpenAI's documented Responses example. Capture only the status and sanitized media-type category. This would help distinguish a provider response issue from a request-shape difference in the Codex integration. [Official inference example](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#2-call-the-responses-api)
