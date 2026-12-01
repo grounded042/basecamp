@@ -35,6 +35,8 @@
       ];
     };
     vendorHash = null;
+    # Build the guest's standard-library packages offline in module mode.
+    proxyVendor = true;
     subPackages = ["cmd/basecamp-executor"];
     env.CGO_ENABLED = "0";
     doCheck = false;

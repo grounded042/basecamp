@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The first supervised Sign in with ChatGPT (SIWC) worker job succeeded with two inference requests and returned a verified, unapplied patch. The trusted GitHub publisher passed synthetic tests. Live publishing awaits a way to verify complete bypass data using the approved permission boundary. Another real inference request requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The first supervised Sign in with ChatGPT (SIWC) worker job succeeded with two inference requests and returned a verified, unapplied patch. The trusted GitHub publisher passed synthetic tests and a live read-only ruleset preflight. The owner registered the GitHub App. Key enrollment, real App preflight, and a separately approved draft PR remain. Another real inference request requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -61,7 +61,7 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 ## Current implementation priorities
 
 1. Reconcile usage for the live SIWC trials. Keep the bounded worker configuration and require separate approval for further inference. Follow up with OpenAI on the missing header using the private client correlation ID.
-2. Resolve the [trusted GitHub publishing live verification gate](github-publishing.md#live-verification-gate). Obtain owner approval before creating real GitHub credentials or publishing an actual PR. Keep the publisher's App permissions unchanged while resolving bypass visibility.
+2. Checkpoint the tested publisher before the owner grants the signed build access to a real key. Run [App preflight](github-publishing.md#app-preflight) on one approved repository, then obtain separate approval for a draft PR with a reviewed patch.
 3. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 4. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
@@ -75,7 +75,13 @@ The owner approved beginning trusted GitHub publishing after the successful supe
 - Push only to a unique `basecamp/<job-id>` branch. Disallow force pushes and automatic merging.
 - Require GitHub-side protection of `main` with human approval and passing required CI checks. The Basecamp App must have no branch protection bypass. Fail closed when any required protection is absent or its status cannot be verified.
 
-GitHub documents that `bypass_actors` may be hidden from a caller without ruleset write access. The publisher fails closed when the list is hidden. Proving bypass visibility without granting Administration to the publishing App, verifying reviewer eligibility, and reviewing isolated CI are open before a real trial. No live App or PR was created. [GitHub ruleset visibility](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
+A read-only GitHub preflight through the owner's existing CLI session confirmed an active `main` ruleset with one required approval, stale approval dismissal, an explicitly empty bypass list, and a required check pinned to GitHub Actions. The baseline check passed on a GitHub-hosted runner and matched the pinned integration ID. The private trial repository had one active workflow and zero active repository webhooks.
+
+GitHub restricts `bypass_actors` visibility to callers with ruleset write access. The approved `-owner-gh` mode uses the owner's existing GitHub CLI login for fresh ruleset details and the App token for its effective-rule reads and publishing. It verifies all pages, refuses changed protections or missing owner evidence, and excludes token overrides and telemetry from the subprocess. The compiled verifier passed three live read-only checks and refused a signed-out profile. Fixtures verified token separation and that owner ruleset changes stopped publishing before the branch or draft PR, depending on when the change occurred. The repository owner had admin access, the configured workflow matched the reviewed GitHub-hosted check, and GitHub reported zero repository Actions secrets. Validate App installation and token revocation, then the draft PR's check and review state in the separately approved live trial. [Publishing verification gate](github-publishing.md#live-verification-gate)
+
+The owner chose standing Keychain access for the signed Mac publisher. The signer uses pinned Go bindings for macOS and passed the signing and refusal checks with cgo disabled. Synthetic Keychains denied private key export and refused an unapproved or replaced executable, an exportable key, a locked Keychain, and ambiguous key selection. Cleanup restored the original search list. Both guest binaries built offline with empty module caches. The real App key still needs owner enrollment, and access after logout or reboot remains unverified. [Keychain signing and test evidence](github-publishing.md#keychain-signing)
+
+The `-verify-app` mode verifies App identity, exact token scope, and current rules before any publishing trial. Synthetic GitHub fixtures confirmed zero repository writes, accepted a verified revocation, and rejected a token that stayed usable after revocation. A hardened publisher candidate built and passed macOS signature verification. Real App enrollment and preflight are pending. [App preflight](github-publishing.md#app-preflight)
 
 ## Deferred security work and credential gates
 

@@ -193,7 +193,7 @@ type boundedOutput struct {
 
 func (b *boundedOutput) Write(data []byte) (int, error) {
 	if len(data) > b.remaining {
-		return 0, errors.New("Git output exceeds publishing limit")
+		return 0, errors.New("output exceeds publishing limit")
 	}
 	b.remaining -= len(data)
 	return b.buffer.Write(data)

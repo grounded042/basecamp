@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -45,9 +46,65 @@ func TestProtectionGate(t *testing.T) {
 					return nil, nil
 				}
 			})}}
-			err := api.verifyProtection(context.Background(), "/repos/owner/repo", "synthetic", 5, "checks/test", 42)
+			var protection protectionCheck
+			err := protection.verify(context.Background(), api, "/repos/owner/repo", "synthetic",
+				Request{AppID: 5, Check: "checks/test", CIAppID: 42})
 			if (err == nil) != tc.ok {
 				t.Fatalf("policy verification returned %v", err)
+			}
+		})
+	}
+}
+
+func TestProtectionReadsBeyondFirstPage(t *testing.T) {
+	const repo = "/repos/owner/repo"
+	const firstRule = `{"type":"deletion","ruleset_id":1}`
+	firstPage := "[" + strings.TrimSuffix(strings.Repeat(firstRule+",", 100), ",") + "]"
+	for _, tc := range []struct {
+		name, laterPage, bypass string
+		laterStatus             int
+		nextLink, ok            bool
+	}{
+		{"complete", effectiveRulesFixture, "[]", 200, false, true},
+		{"short page with next link", effectiveRulesFixture, "[]", 200, true, true},
+		{"hidden bypass on second page", effectiveRulesFixture, "null", 200, false, false},
+		{"second page unavailable", "{}", "[]", 502, false, false},
+		{"null page", "null", "[]", 200, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pages []string
+			api := githubAPI{client: &http.Client{Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.Path {
+				case repo + "/rules/branches/main":
+					page := r.URL.Query().Get("page")
+					pages = append(pages, page)
+					if r.URL.Query().Get("per_page") != "100" {
+						t.Fatal("unexpected page size")
+					}
+					if page == "1" {
+						if tc.nextLink {
+							response := jsonReply(200, "["+firstRule+"]")
+							response.Header.Set("Link", `<https://another.invalid/rules?page=2>; rel="next"`)
+							return response, nil
+						}
+						return jsonReply(200, firstPage), nil
+					}
+					if page == "2" {
+						return jsonReply(tc.laterStatus, tc.laterPage), nil
+					}
+				case repo + "/rulesets/1":
+					return jsonReply(200, `{"id":1,"target":"branch","enforcement":"active","bypass_actors":[]}`), nil
+				case repo + "/rulesets/2":
+					return jsonReply(200, `{"id":2,"target":"branch","enforcement":"active","bypass_actors":`+tc.bypass+`}`), nil
+				}
+				t.Fatalf("unexpected policy route %q", r.URL.String())
+				return nil, nil
+			})}}
+			var protection protectionCheck
+			err := protection.verify(context.Background(), api, repo, "synthetic",
+				Request{AppID: 5, Check: "checks/test", CIAppID: 42})
+			if (err == nil) != tc.ok || strings.Join(pages, ",") != "1,2" {
+				t.Fatalf("policy verification returned %v after pages %v", err, pages)
 			}
 		})
 	}

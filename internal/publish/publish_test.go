@@ -98,8 +98,18 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		mint, revoke int
 		writes       []string
 		result       Result
+		useOwnerGH   bool
+		ownerChanges int
 	}{
 		{name: "published", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, 9}},
+		{name: "published with owner lookup", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, 9}, useOwnerGH: true},
+		{name: "owner login lost", mint: 1, revoke: 1, useOwnerGH: true, ownerChanges: 1},
+		{name: "owner ruleset changed before ref", mint: 1, revoke: 1, writes: []string{"trees", "commits"}, useOwnerGH: true, ownerChanges: 2},
+		{name: "owner ruleset changed before PR", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs"}, result: Result{Branch: branch}, useOwnerGH: true, ownerChanges: 3},
+		{name: "ambiguous signing key"},
+		{name: "unavailable keychain"},
+		{name: "verify app only", mint: 1, revoke: 1, useOwnerGH: true},
+		{name: "verify app token remains usable", mint: 1, revoke: 1},
 		{name: "extra app permission"},
 		{name: "wrong token scope", mint: 1, revoke: 1},
 		{name: "extra token permission", mint: 1, revoke: 1},
@@ -118,7 +128,30 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		{name: "token revocation failed", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, 9}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var mint, revoke, rulesReads int
+			r := r
+			switch tc.name {
+			case "ambiguous signing key":
+				r.Keychain = filepath.Join(files, "absent.keychain-db")
+			case "unavailable keychain":
+				r.KeyFile = ""
+				r.Keychain = filepath.Join(files, "absent.keychain-db")
+			case "verify app only", "verify app token remains usable":
+				r.VerifyOnly = true
+				r.Source, r.Base, r.JobID, r.PatchFile, r.PatchSHA256 = "", "", "", "", ""
+			}
+			if tc.useOwnerGH {
+				r.OwnerGH = ownerGHFixture(t, `
+	case "$8" in
+		'repos/owner/repo/rulesets/1?includes_parents=true') id=1 ;;
+		'repos/owner/repo/rulesets/2?includes_parents=true') id=2 ;;
+		*) exit 2 ;;
+	esac
+	IFS= read -r updated < "${0%/*}/revision" || exit 2
+	[ "$updated" != denied ] || exit 4
+	printf '{"id":%s,"target":"branch","enforcement":"active","updated_at":"%s","bypass_actors":[]}\n' "$id" "$updated"
+`)
+			}
+			var mint, revoke, rulesReads, revocationChecks int
 			var writes []string
 			branchCreated := false
 			api := newGitHubAPI()
@@ -158,12 +191,30 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					}
 					return jsonReply(201, fmt.Sprintf(`{"token":%q,"expires_at":%q,"permissions":{%s}}`, token, expires.UTC().Format(time.RFC3339), perms)), nil
 				case "GET /installation/repositories":
+					if revoke > 0 {
+						revocationChecks++
+						if tc.name == "verify app only" {
+							return jsonReply(401, `{}`), nil
+						}
+					}
 					if tc.name == "wrong token scope" {
 						return jsonReply(200, `{"total_count":2,`+repositories+`}`), nil
 					}
 					return jsonReply(200, `{"total_count":1,`+repositories+`}`), nil
 				case "GET " + repo + "/rules/branches/main":
 					rulesReads++
+					if tc.useOwnerGH {
+						revision := "2026-11-28T00:00:00Z"
+						if tc.ownerChanges > 0 && rulesReads >= tc.ownerChanges {
+							revision = "2026-11-29T00:00:00Z"
+							if tc.name == "owner login lost" {
+								revision = "denied"
+							}
+						}
+						if err := os.WriteFile(filepath.Join(filepath.Dir(r.OwnerGH), "revision"), []byte(revision+"\n"), 0o600); err != nil {
+							t.Fatal(err)
+						}
+					}
 					if tc.name == "redirect" {
 						response := jsonReply(307, "")
 						response.Header.Set("Location", "https://another.invalid/collect")
@@ -175,11 +226,17 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					}
 					return jsonReply(200, effectiveRulesFixture), nil
 				case "GET " + repo + "/rulesets/1":
+					if tc.useOwnerGH {
+						t.Fatal("supervised verification used the App token to read ruleset details")
+					}
 					if tc.name == "hidden bypass" {
 						return jsonReply(200, `{"id":1,"target":"branch","enforcement":"active"}`), nil
 					}
 					return jsonReply(200, `{"id":1,"target":"branch","enforcement":"active","bypass_actors":[]}`), nil
 				case "GET " + repo + "/rulesets/2":
+					if tc.useOwnerGH {
+						t.Fatal("supervised verification used the App token to read ruleset details")
+					}
 					return jsonReply(200, `{"id":2,"target":"branch","enforcement":"active","bypass_actors":[]}`), nil
 				case "GET " + repo + "/git/ref/heads/main":
 					sha := base
@@ -248,8 +305,12 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				}
 			})
 			result, err := api.publish(context.Background(), git, r)
-			if (err == nil) != (tc.name == "published") || (err != nil && strings.Contains(err.Error(), token)) {
+			if (err == nil) != (tc.name == "published" || tc.name == "published with owner lookup" || tc.name == "verify app only") ||
+				(err != nil && strings.Contains(err.Error(), token)) {
 				t.Fatalf("unexpected result error: %v", err)
+			}
+			if r.VerifyOnly && (revocationChecks != 1 || rulesReads != 1) {
+				t.Fatalf("app verification ran %d rules checks and %d revocation checks", rulesReads, revocationChecks)
 			}
 			if result != tc.result || mint != tc.mint || revoke != tc.revoke || !reflect.DeepEqual(writes, tc.writes) {
 				t.Fatalf("result=%+v mint=%d revoke=%d writes=%v", result, mint, revoke, writes)

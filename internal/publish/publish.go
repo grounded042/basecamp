@@ -19,6 +19,8 @@ import (
 type Request struct {
 	Repository, Source, Base, JobID, Check, PatchFile, PatchSHA256, KeyFile string
 	RepositoryID, AppID, InstallationID, CIAppID                            int64
+	Keychain, OwnerGH                                                       string
+	VerifyOnly                                                              bool
 }
 
 type Result struct {
@@ -36,25 +38,35 @@ func Publish(ctx context.Context, r Request) (Result, error) {
 }
 
 func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result, err error) {
-	if !repositoryPattern.MatchString(r.Repository) || !jobIDPattern.MatchString(r.JobID) ||
-		!filepath.IsAbs(r.Source) || !filepath.IsAbs(r.PatchFile) || !filepath.IsAbs(r.KeyFile) ||
+	if !repositoryPattern.MatchString(r.Repository) ||
 		r.AppID <= 0 || r.InstallationID <= 0 || r.RepositoryID <= 0 || r.CIAppID <= 0 || r.CIAppID == r.AppID ||
 		strings.TrimSpace(r.Check) == "" || strings.IndexFunc(r.Check, unicode.IsControl) >= 0 {
-		return Result{}, errors.New("expected repository identities, a unique job ID, absolute inputs, and a required check from an independent CI App")
+		return Result{}, errors.New("expected repository identities and a required check from an independent CI App")
 	}
-	patch, err := readRegular(r.PatchFile, diskio.MaxPatch, false)
-	if err != nil {
-		return Result{}, errors.New("could not read a bounded, regular patch artifact")
+	if r.VerifyOnly && (r.Source != "" || r.Base != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "") {
+		return Result{}, errors.New("App verification does not accept source, patch, base, or job inputs")
 	}
-	prepared, err := preparePatch(ctx, git, r.Source, r.Base, patch, r.PatchSHA256)
-	if err != nil {
-		return Result{}, err
+	if (r.KeyFile != "" && r.Keychain != "") || (!filepath.IsAbs(r.KeyFile) && !filepath.IsAbs(r.Keychain)) {
+		return Result{}, errors.New("select exactly one absolute signing source with -app-keychain or -app-key")
 	}
-	key, err := appKey(r.KeyFile)
-	if err != nil {
-		return Result{}, err
+	if r.OwnerGH != "" && !filepath.IsAbs(r.OwnerGH) {
+		return Result{}, errors.New("supervised ruleset verification requires an absolute path to the trusted gh executable")
 	}
-	jwt, err := appJWT(key, r.AppID, time.Now())
+	var prepared preparedPatch
+	if !r.VerifyOnly {
+		if !jobIDPattern.MatchString(r.JobID) || !filepath.IsAbs(r.Source) || !filepath.IsAbs(r.PatchFile) {
+			return Result{}, errors.New("expected a unique job ID and absolute source and patch paths")
+		}
+		patch, err := readRegular(r.PatchFile, diskio.MaxPatch, false)
+		if err != nil {
+			return Result{}, errors.New("could not read a bounded, regular patch artifact")
+		}
+		prepared, err = preparePatch(ctx, git, r.Source, r.Base, patch, r.PatchSHA256)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	jwt, err := appJWT(r, time.Now())
 	if err != nil {
 		return Result{}, err
 	}
@@ -69,14 +81,24 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 			defer cancel()
 			if revokeErr := g.call(cleanup, http.MethodDelete, "/installation/token", token, 204, nil, nil); revokeErr != nil {
 				err = errors.Join(err, errors.New("could not confirm GitHub installation token revocation"))
+				return
+			}
+			if r.VerifyOnly && err == nil {
+				if probeErr := g.call(cleanup, http.MethodGet, tokenReposPath, token, http.StatusUnauthorized, nil, nil); probeErr != nil {
+					err = errors.New("GitHub did not confirm that the revoked installation token is unusable")
+				}
 			}
 		}()
 	}
 	if err != nil {
 		return Result{}, err
 	}
-	if err := g.verifyProtection(ctx, repo, token, r.AppID, r.Check, r.CIAppID); err != nil {
+	var protection protectionCheck
+	if err := protection.verify(ctx, g, repo, token, r); err != nil {
 		return Result{}, err
+	}
+	if r.VerifyOnly {
+		return Result{}, nil
 	}
 	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
 		return Result{}, err
@@ -97,7 +119,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 	// Confirm approval and CI rules and the pinned base immediately before
 	// exposing the new commit as a repository branch.
-	if err := g.verifyProtection(ctx, repo, token, r.AppID, r.Check, r.CIAppID); err != nil {
+	if err := protection.verify(ctx, g, repo, token, r); err != nil {
 		return Result{}, err
 	}
 	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
@@ -114,7 +136,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 
 	result := Result{Branch: branch}
-	if err := g.verifyProtection(ctx, repo, token, r.AppID, r.Check, r.CIAppID); err != nil {
+	if err := protection.verify(ctx, g, repo, token, r); err != nil {
 		return result, err
 	}
 	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
