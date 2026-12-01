@@ -45,15 +45,20 @@ async function confirmIncludedUsage(signal, word) {
   }
 }
 
-async function launchBasecamp(args, token, signal) {
+async function launchBasecamp(args, token, signal, draftArgs) {
   const [binary, codex, repo, image, digest, patch] = args;
-  const child = spawn(binary, [
-    "run", "-agent", "codex-subscription", "-codex-bin", codex,
-    "-confirm-included-usage", "-timeout", "2m",
-    "-repo", repo, "-image", image, "-image-sha256", digest, "-out", patch,
+  const job = draftArgs ? ["draft-pr", ...draftArgs, "-source", repo] : [
+    "run", "-repo", repo, "-out", patch,
     "-task", "Use the worker tools to create proof.txt containing exactly BASECAMP_SIWC_OK followed by a newline. Leave other files alone.",
+  ];
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: "/private/tmp" };
+  if (draftArgs && process.env.HOME) env.HOME = process.env.HOME;
+  const child = spawn(binary, [
+    ...job, "-agent", "codex-subscription", "-codex-bin", codex,
+    "-confirm-included-usage", "-timeout", "2m",
+    "-image", image, "-image-sha256", digest,
   ], {
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: "/private/tmp" },
+    env,
     stdio: ["pipe", "inherit", "inherit"],
   });
   const stop = () => child.kill("SIGTERM");
@@ -162,16 +167,23 @@ export async function runTrial(args, {
   signal = new AbortController().signal, report = console.error,
 } = {}) {
   const probeOnly = args[0] === "--probe-response";
-  const [dist, hostID] = probeOnly ? args.slice(1) : args;
-  const registration = args.at(-1);
-  const workerArgs = probeOnly ? [] : args.slice(2, -1);
+  const draft = args[0] === "--draft-pr";
+  const separator = draft ? args.indexOf("--") : args.length;
+  const inputs = args.slice(probeOnly || draft ? 1 : 0, separator);
+  const [dist, hostID] = inputs;
+  const registration = inputs.at(-1);
+  const workerArgs = probeOnly ? [] : inputs.slice(2, -1);
+  const draftArgs = draft ? args.slice(separator + 1) : undefined;
   const [binary, codex, repo, image, digest, patch] = workerArgs;
-  if (args.length !== (probeOnly ? 4 : 9) ||
+  if (inputs.length !== (probeOnly ? 3 : draft ? 8 : 9) ||
+      (draft && (separator < 0 || draftArgs.length === 0)) ||
       !/^urn:uuid:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(hostID) ||
       ![dist, registration].every(isAbsolute) ||
-      (!probeOnly && (![binary, codex, repo, image, patch].every(isAbsolute) || !/^[a-f0-9]{64}$/.test(digest)))) {
+      (!probeOnly && (![binary, codex, repo, image].every(isAbsolute) || (!draft && !isAbsolute(patch)) ||
+        !/^[a-f0-9]{64}$/.test(digest)))) {
     report(probeOnly ? "Expected --probe-response, absolute DevKit dist, host UUID, and absolute registration path." :
-      "Expected DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, new patch path, and registration path.");
+      draft ? "Expected --draft-pr, DevKit dist, host UUID, Basecamp, Codex, source repo, image, SHA-256, registration, --, and draft options." :
+        "Expected DevKit dist, host UUID, Basecamp, Codex, fixture repo, image, SHA-256, new patch path, and registration path.");
     return false;
   }
   const lock = registration + ".lock";
@@ -225,9 +237,9 @@ export async function runTrial(args, {
         phase = "complete the host-only response probe";
         succeeded = await probeResponse(token, signal, report);
       } else {
-        phase = "complete the disposable worker job";
+        phase = draft ? "complete the supervised draft job" : "complete the disposable worker job";
         signal.throwIfAborted();
-        succeeded = await launch(workerArgs, token, signal);
+        succeeded = await launch(workerArgs, token, signal, draftArgs);
       }
     }
   } catch {

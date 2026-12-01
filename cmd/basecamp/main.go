@@ -41,24 +41,33 @@ func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] == "publish" {
 		return runPublish(ctx, args[1:])
 	}
-	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: basecamp run -help or basecamp publish -help")
+	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
+		return errors.New("usage: basecamp run -help, basecamp publish -help, or basecamp draft-pr -help")
 	}
-	flags := flag.NewFlagSet("basecamp run", flag.ContinueOnError)
-	repo := flags.String("repo", "", "local Git repository")
+	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
+	var draft *draftOptions
+	var repo, out string
+	if args[0] == "draft-pr" {
+		draft = &draftOptions{}
+		addPublishFlags(flags, &draft.request)
+		flags.StringVar(&draft.publisher, "publisher", "", "absolute path to the reviewed Basecamp publisher")
+		flags.StringVar(&draft.publisherDigest, "publisher-sha256", "", "reviewed SHA-256 of the publisher executable")
+	} else {
+		flags.StringVar(&repo, "repo", "", "local Git repository")
+		flags.StringVar(&out, "out", "", "new patch file")
+	}
 	task := flags.String("task", "", "task text")
 	agentName := flags.String("agent", "mock", "agent (mock, codex-synthetic, or codex-subscription preview)")
 	codexBin := flags.String("codex-bin", "", "absolute path to the reviewed Codex native executable for subscription mode")
 	included := flags.Bool("confirm-included-usage", false, "attest that the supervised ChatGPT trial has included allowance and automatic purchases are off")
 	image := flags.String("image", "", "reviewed offline job image")
 	digest := flags.String("image-sha256", "", "reviewed SHA-256 of the job image")
-	out := flags.String("out", "", "new patch file")
 	timeout := flags.Duration("timeout", 5*time.Minute, "job deadline")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *repo == "" || *image == "" || *digest == "" || *out == "" || *timeout <= 0 {
-		return errors.New("a repository, task, image, image digest, and new output file are required (see basecamp run -help)")
+	if flags.NArg() != 0 || *image == "" || *digest == "" || *timeout <= 0 {
+		return errors.New("expected a job image, its reviewed digest, and a positive timeout")
 	}
 	if err := diskio.ValidateTask(*task); err != nil {
 		return err
@@ -70,10 +79,19 @@ func run(ctx context.Context, args []string) error {
 	} else if *codexBin != "" || *included {
 		return errors.New("subscription authentication options require -agent codex-subscription")
 	}
-	if _, err := os.Lstat(*out); err == nil {
-		return errors.New("output file already exists")
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+	if draft != nil {
+		if err := draft.validate(); err != nil {
+			return err
+		}
+	} else {
+		if repo == "" || out == "" {
+			return errors.New("expected a local repository and a new output file (see basecamp run -help)")
+		}
+		if _, err := os.Lstat(out); err == nil {
+			return errors.New("output file already exists")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	disk, err := filepath.Abs(*image)
 	if err != nil {
@@ -107,28 +125,52 @@ func run(ctx context.Context, args []string) error {
 	default:
 		return errors.New("agent must be mock, codex-synthetic, or codex-subscription")
 	}
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	jobCtx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
-	source, err := gitinput.Read(ctx, git, *repo)
+	var source job.Source
+	if draft != nil {
+		source, err = gitinput.ReadCommit(jobCtx, git, draft.request.Source, draft.request.Base)
+	} else {
+		source, err = gitinput.Read(jobCtx, git, repo)
+	}
 	if err != nil {
 		return err
 	}
-	patch, err := job.Run(ctx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent, job.Request{Source: source, Task: *task})
+	var terminal *os.File
+	if draft != nil {
+		terminal, err = os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return errors.New("draft-pr requires an interactive approval terminal")
+		}
+		defer terminal.Close()
+	}
+	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent, job.Request{Source: source, Task: *task})
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
+	if err := jobCtx.Err(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(*out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	cancel()
+	if draft != nil {
+		return draft.reviewAndPublish(ctx, terminal, patch)
+	}
+	if err := writePatch(out, patch); err != nil {
+		return err
+	}
+	fmt.Printf("Worker destroyed. Unapplied patch written to %q.\n", out)
+	return nil
+}
+
+func writePatch(path string, patch []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	_, writeErr := f.Write(patch)
 	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return errors.Join(err, os.Remove(*out))
+		return errors.Join(err, os.Remove(path))
 	}
-	fmt.Printf("Worker destroyed. Unapplied patch written to %q.\n", *out)
 	return nil
 }
 

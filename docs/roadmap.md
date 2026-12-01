@@ -4,7 +4,7 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Current position
 
-The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor trial are complete. Both the offline mock job and the synthetic Codex adapter have completed end to end in disposable Tart VMs. The first supervised Sign in with ChatGPT (SIWC) worker job succeeded with two inference requests and returned a verified, unapplied patch. Trusted GitHub publishing passed its first supervised draft PR trial. Another real inference request requires fresh owner approval. There is no persistent orchestrator or provider session.
+The bootstrap and scoped isolation trials are complete. The offline mock and synthetic Codex jobs passed in disposable Tart VMs. A single supervised `basecamp draft-pr` invocation used real Sign in with ChatGPT (SIWC) inference in an offline worker, stopped for patch approval, and opened a verified GitHub draft through the trusted publisher. Further real inference requires fresh owner approval. There is no persistent orchestrator or provider session.
 
 ## Completed milestones and slices
 
@@ -16,6 +16,7 @@ The bootstrap, scoped VM isolation trials, and synthetic Codex host/executor tri
 | Credential routing review | Reviewed Codex masking and the standalone network proxy. The separate Responses API proxy passed its synthetic method, path, and header-substitution checks, then followed a `307` to a second origin and forwarded the body. Its API-key mode does not satisfy the fixed-destination gate in that release. [Credential boundary review](codex-credential-broker.md) |
 | Synthetic Codex host/executor trial | Codex 0.169.0 and the matching ARM64 executor and sandbox helper ran against a synthetic model fixture. Worker commands and native patch/readback ran in the guest. The trial used private host app-server state, denied unrelated session lookup and raw host file RPCs, and found no provider value or auth file in the tested guest locations. Missing and wrong capabilities were rejected. No local execution or authentication fallback was observed after a relay disconnect. Codex needed a bounded interrupt in the repeat and reported `interrupted`. [Adapter contract and runtime results](codex-executor-contract.md) |
 | Supervised GitHub publishing | The dedicated App opened one draft from a reviewed test patch. GitHub confirmed the exact change, the required CI check passed, and human review was still required. [Draft trial evidence](github-publishing.md#supervised-draft-trial) |
+| Connected task-to-draft workflow | One approved real subscription job produced the patch published by the existing trial App. The GitHub diff matched the worker artifact byte for byte, required CI passed, human review was required, and `main` stayed at the pinned base. [Connected trial evidence](codex-subscription.md#connected-trial-result) |
 
 ## Offline Go CLI slice
 
@@ -62,7 +63,7 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 ## Current implementation priorities
 
 1. Reconcile usage for the live SIWC trials. Keep the bounded worker configuration and require separate approval for further inference. Follow up with OpenAI on the missing header using the private client correlation ID.
-2. Review the [supervised draft trial](github-publishing.md#supervised-draft-trial) and the operator procedure before approving any additional repositories or unattended publishing. Preserve per-repository protection and credential checks.
+2. Review the [connected draft trial](codex-subscription.md#connected-trial-result) and the operator procedure before approving any additional repositories or unattended publishing. Preserve per-repository protection and credential checks.
 3. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 4. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
@@ -88,7 +89,9 @@ The initial live preflight stopped at Keychain signing. With owner approval, dis
 
 The owner approved a one-line test patch for the first live draft. The publisher validated it against the pinned base commit fetched into a private shallow bare repository. GitHub confirmed the exact diff, sole parent, and unchanged `main` reference. The PR-triggered CI run passed on the pinned GitHub Actions integration, and review remained required. GitHub confirmed token revocation. The temporary source and patch were removed. The draft remains open for owner review. [Draft trial evidence](github-publishing.md#supervised-draft-trial)
 
-The separate live worker and publisher trials close this supervised milestone. Revisit a combined mock run when automating the patch handoff. Reserve another real inference run for a task that needs it, with separate approval and usage review.
+The separate live worker and publisher trials closed the initial supervised publishing milestone. The connected `basecamp draft-pr` command now reads the tree of a pinned commit and computes the worker patch's SHA-256 before review. The exact digest is required at the approval prompt. The command delegates publication to the existing signed publisher, which independently enforces artifact, base, and branch protection checks. [Connected trial runbook](codex-subscription.md#connected-task-to-draft-trial)
+
+Focused Go race tests verified the original patch bytes and exact base passed to the publisher, credential environment filtering, private artifact cleanup, and refusal for missing, incorrect, or timed-out approval. The synthetic SIWC child handoff passed with the existing usage flags and private input channel. An interactive macOS check reached the worker validation step and stopped on an intentionally invalid image before VM creation.
 
 ## Deferred security work and credential gates
 

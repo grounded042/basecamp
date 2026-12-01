@@ -1,6 +1,16 @@
 # Trusted GitHub publishing
 
-`basecamp publish` prepares an independently reviewed patch on the trusted Mac and opens a draft pull request when GitHub supplies complete protection evidence. It is a separate operator action after the offline worker returns its patch. The worker has no role in credential handling or publishing.
+`basecamp publish` prepares an independently reviewed patch on the trusted Mac and opens a draft pull request when GitHub supplies complete protection evidence. Use it directly for an existing patch, or use `basecamp draft-pr` to run a worker job and review its patch in one supervised command.
+
+## Run a task through to a draft
+
+Give `basecamp draft-pr` the full current GitHub `main` commit with `-base` and an absolute `-source` path to a local repository containing that commit. A private bare repository is sufficient. Basecamp sends only the committed tree to the disposable worker. It destroys the worker before opening the review prompt.
+
+Review the patch at the printed path from another terminal. Basecamp keeps it in a private temporary directory and prints the target repository, job branch, pinned base and SHA-256 of the worker's original bytes. Type `publish <printed SHA-256>` into the waiting terminal only after reviewing that patch. Return cancels, and the approval expires after five minutes. The temporary patch is removed when the command exits. Copy it to private review storage while the prompt is open if you need it for later verification.
+
+Point `-publisher` at the reviewed absolute path of the signed publisher enrolled in Keychain and pass its reviewed hash with `-publisher-sha256`. The connected command checks the executable at startup and again after approval. It invokes the existing publisher with the pinned base and digest on a filtered host environment. The publisher validates the exact artifact and checks GitHub's base and protections using its usual policy. The publisher executable keeps its existing Keychain grant.
+
+For ChatGPT subscription inference, use the [supervised sign-in procedure](codex-subscription.md#connected-task-to-draft-trial). The usage confirmation authorizes inference. The later patch confirmation authorizes publication.
 
 ## Review and publish
 

@@ -173,6 +173,31 @@ esac
 
 Keep the saved registration after successful revocation. Disconnect it in ChatGPT if revocation failed, sign-in stopped after consent before the helper could revoke, or the host process was killed. If ChatGPT no longer accepts the saved registration, the helper stops. Replace the saved registration only after confirming in ChatGPT that the previous one is disconnected. If an uncatchable kill leaves `siwc-registration.json.lock`, verify that no trial is still running before removing the lock directory. Use the account's usage controls to investigate any usage rejection before proposing another trial. [SIWC session teardown](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions)
 
+## Connected task-to-draft trial
+
+Prepare the pinned DevKit, offline image, and CLI as above. Fetch the approved repository's current `main` into a disposable bare repository. Set `source` to its absolute path and `base` to that full commit ID. Set the repository, App, installation, CI, and signed publisher inputs from the [publishing runbook](github-publishing.md). Use the reviewed SHA-256 of the signed publisher and a unique job ID.
+
+With separate owner approval for real inference, run this in a foreground Terminal session. The helper passes the access token privately to one `basecamp draft-pr` invocation, enforces the same inference limits and usage confirmation, and revokes the provider session when the invocation ends.
+
+```sh
+env -i HOME="$HOME" PATH="$tart_bin_dir:/usr/bin:/bin" \
+  "$node_bin" "$checkout/scripts/siwc-trial.mjs" --draft-pr \
+  "$trial/devkit/packages/local/dist" "$host_id" "$trial/basecamp" \
+  "$native_codex" "$source" "$source_image" "$image_sha256" "$state_dir/siwc-registration.json" \
+  -- -task "$task" -repo "$repo" -repo-id "$repo_id" -base "$base" -job-id "$job_id" \
+  -publisher "$publisher" -publisher-sha256 "$publisher_sha256" \
+  -app-id "$app_id" -installation-id "$installation_id" -app-keychain "$keychain" \
+  -owner-gh "$owner_gh" -ci-check "$ci_check" -ci-app-id "$ci_app_id"
+```
+
+Review the worker patch before authorizing the draft. For verification, save a private copy during the review prompt, confirm its SHA-256, and apply it to a disposable index loaded with the pinned base. Compare the resulting tree with the GitHub PR head and check its sole parent. Read GitHub's draft status, required CI result, review decision, and `main` reference independently. [Patch approval and publishing policy](github-publishing.md#run-a-task-through-to-a-draft)
+
+### Connected trial result
+
+On 2026-12-01, one approved `basecamp draft-pr` job used the existing SIWC registration, the reviewed offline Tart worker, and the existing Keychain-backed trial App. The worker added only `basecamp-connected-proof.txt` with the line `BASECAMP_CONNECTED_OK`. The VM was destroyed before review. A disposable index independently applied the worker's patch to the pinned base, and publication followed confirmation of the worker patch's SHA-256 at the terminal prompt.
+
+GitHub reported an open draft authored by the trial App and a head commit with the independently computed tree and the pinned base as its sole parent. The GitHub diff matched the worker patch byte for byte. The required `Basecamp patch check` passed from the pinned GitHub Actions integration, GitHub reported `REVIEW_REQUIRED` and `BLOCKED`, and `main` retained its original commit. The CLI exited successfully after both revocation requests completed. The worker, host Codex state, publication scratch, patch staging, and registration lock were gone after the command.
+
 ## Synthetic verification
 
 From the worker preparation shell, use the pinned programs and the reviewed digest. The Node tests replace the browser and external OAuth and model-list requests. A loopback fixture receives the media probe and verifies its request and response handling. The Go tests use local TLS fixtures for inference.

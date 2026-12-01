@@ -79,7 +79,7 @@ const probeCases = {
   "probe without a saved registration": {},
 };
 
-for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed",
+for (const mode of ["accepted", "accepted draft", "operator canceled", "model absent", "wrong nonce", "missing scope", "revocation failed",
   "wrong returning account", "pending registration", "different host", "already running", ...Object.keys(probeCases)]) {
   test(mode, { skip: !dist, timeout: 5000 }, async (t) => {
     let authorization;
@@ -90,6 +90,8 @@ for (const mode of ["accepted", "operator canceled", "model absent", "wrong nonc
     let providerPosts = 0;
     let clientRequestId;
     const probe = probeCases[mode];
+    const draft = mode === "accepted draft";
+    const childHandoff = mode === "accepted" || draft;
     const messages = [];
     const now = Math.floor(Date.now() / 1000);
     const callbackCode = "synthetic-code";
@@ -206,21 +208,29 @@ const { fstatSync, readFileSync, writeFileSync } = require("node:fs");
 assert.ok(fstatSync(0).isFIFO() || fstatSync(0).isSocket());
 assert.ok(process.argv.includes("-confirm-included-usage"));
 assert.ok(process.argv.includes("2m"));
+assert.equal(process.argv[2], ${JSON.stringify(draft ? "draft-pr" : "run")});
+if (process.argv[2] === "draft-pr") {
+  assert.equal(process.argv[process.argv.indexOf("-source") + 1], "/private/tmp");
+  assert.equal(process.argv[process.argv.indexOf("-repo") + 1], "fixture/repo");
+  assert.ok(!process.argv.includes("-out"));
+}
 assert.ok(!process.argv.includes(${JSON.stringify(access)}));
 assert.ok(!Object.values(process.env).includes(${JSON.stringify(access)}));
 assert.equal(readFileSync(0, "utf8"), ${JSON.stringify(access)});
 writeFileSync(${JSON.stringify(handoff)}, "received");
 `, { mode: 0o700 });
-    const args = probe ? ["--probe-response", resolve(dist), hostID, registration] :
-      [resolve(dist), hostID, mode === "accepted" ? child : "/usr/bin/true", "/usr/bin/true",
-      "/private/tmp", "/dev/null", "a".repeat(64), "/private/tmp/fixture.patch", registration];
+    const worker = [resolve(dist), hostID, childHandoff ? child : "/usr/bin/true", "/usr/bin/true",
+      "/private/tmp", "/dev/null", "a".repeat(64)];
+    const args = probe ? ["--probe-response", resolve(dist), hostID, registration] : draft ?
+      ["--draft-pr", ...worker, registration, "--", "-repo", "fixture/repo", "-task", "Fixture"] :
+      [...worker, "/private/tmp/fixture.patch", registration];
     const options = {
       report: (message) => messages.push(message),
       confirm: async (_signal, word) => {
         if (probe) assert.equal(word, "probe");
         return !["operator canceled", "probe canceled"].includes(mode);
       },
-      launch: mode === "accepted" ? undefined : async (_args, token) => {
+      launch: childHandoff ? undefined : async (_args, token) => {
         launches++;
         assert.equal(token, access);
         return true;
@@ -254,16 +264,16 @@ writeFileSync(${JSON.stringify(handoff)}, "received");
       assert.match(messages.join(" "), /registration/);
       return;
     }
-    if (mode === "accepted") {
+    if (childHandoff) {
       assert.equal(await readFile(handoff, "utf8"), "received");
       launches++;
-      assert.equal(await runTrial(args, { ...options, confirm: async () => false }), false);
+      if (!draft) assert.equal(await runTrial(args, { ...options, confirm: async () => false }), false);
     }
-    assert.equal(result, ["accepted", "pending registration", "probe event stream"].includes(mode));
+    assert.equal(result, childHandoff || ["pending registration", "probe event stream"].includes(mode));
     assert.equal(signIns, mode === "accepted" ? 2 : 1);
-    assert.equal(launches, ["accepted", "revocation failed", "pending registration"].includes(mode) ? 1 : 0);
+    assert.equal(launches, childHandoff || ["revocation failed", "pending registration"].includes(mode) ? 1 : 0);
     const expectsCatalog = probe?.status ||
-      ["accepted", "model absent", "revocation failed", "pending registration", "probe model absent"].includes(mode);
+      childHandoff || ["model absent", "revocation failed", "pending registration", "probe model absent"].includes(mode);
     assert.equal(catalogs, expectsCatalog ? 1 : 0);
     assert.equal(revocations, mode === "accepted" ? 2 : ["wrong nonce", "wrong returning account"].includes(mode) ? 0 : 1);
     assert.deepEqual(JSON.parse(await readFile(registration, "utf8")), mode === "wrong nonce" ? pending : saved);
