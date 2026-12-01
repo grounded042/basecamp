@@ -63,7 +63,7 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 ## Current implementation priorities
 
 1. Reconcile usage for the live SIWC trials. Keep the bounded worker configuration and require separate approval for further inference. Follow up with OpenAI on the missing header using the private client correlation ID.
-2. Review the [connected draft trial](codex-subscription.md#connected-trial-result) and the operator procedure before approving any additional repositories or unattended publishing. Preserve per-repository protection and credential checks.
+2. Review the [connected draft trial](codex-subscription.md#connected-trial-result) before approving any additional repositories or unattended publishing. Prepare the [GitHub App enrollment command](#github-app-enrollment) for the first approved repository.
 3. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
 4. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
 5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
@@ -92,6 +92,14 @@ The owner approved a one-line test patch for the first live draft. The publisher
 The separate live worker and publisher trials closed the initial supervised publishing milestone. The connected `basecamp draft-pr` command now reads the tree of a pinned commit and computes the worker patch's SHA-256 before review. The exact digest is required at the approval prompt. The command delegates publication to the existing signed publisher, which independently enforces artifact, base, and branch protection checks. [Connected trial runbook](codex-subscription.md#connected-task-to-draft-trial)
 
 Focused Go race tests verified the original patch bytes and exact base passed to the publisher, credential environment filtering, private artifact cleanup, and refusal for missing, incorrect, or timed-out approval. The synthetic SIWC child handoff passed with the existing usage flags and private input channel. An interactive macOS check reached the worker validation step and stopped on an intentionally invalid image before VM creation.
+
+### GitHub App enrollment
+
+When the owner selects the first repository for regular use, prepare one setup command for the trusted Mac. Keep the App private and install it only on owner-approved repositories. Use Metadata read, Contents write, and Pull requests write, with webhooks and user OAuth disabled. The owner approves App creation and repository selection in GitHub.
+
+Start by scripting the [existing Keychain enrollment](github-publishing.md#keychain-signing). Verify the signed publisher, import the App key as non-exportable into a dedicated Keychain, and restrict signing access to the exact enrolled binary. Let macOS prompt for the Keychain password during enrollment. Keep the PEM and password out of logs and configuration, and remove any temporary PEM after import. Finish with [`basecamp publish -verify-app`](github-publishing.md#app-preflight) to check repository scope, branch protections, and token revocation before the first PR. Document re-enrollment for a replaced binary and verify logout and reboot recovery before relying on unattended publishing.
+
+If registration needs to be repeated, evaluate a manifest to prefill the App settings and exchange the one-time code on the Mac. Pass the returned key directly to local enrollment and keep GitHub's browser confirmations for creation and installation. [GitHub App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 
 ## Deferred security work and credential gates
 
