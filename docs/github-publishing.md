@@ -38,6 +38,16 @@ Create and unlock a dedicated Keychain using Keychain Access. The owner imports 
 
 Standing access removes per-use Keychain prompts while this Keychain is unlocked. A rebuilt binary needs a new reviewed access grant. Keep the ordinary owner approval for the reviewed publish job. The separate Keychain must be available to the publishing session, and reboot recovery for headless operation remains unverified. [Apple Security tool options](https://github.com/apple-oss-distributions/Security/blob/main/SecurityTool/macOS/security.c)
 
+The owner approved disabling automatic sleep and idle locks for the dedicated Basecamp Keychain. `/usr/bin/security set-keychain-settings "$keychain"` applied the change, and `/usr/bin/security show-keychain-info "$keychain"` confirmed `no-timeout` with sleep locking off. To restore the previous settings, run `/usr/bin/security set-keychain-settings -l -u -t 300 "$keychain"` against the same dedicated Keychain.
+
+The live key initially listed the signed publisher in its signing access entry and only Apple tools in its separate partition entry. macOS logged a partition mismatch for the publisher. After verifying the executable and that the dedicated Keychain had exactly one signing key, the owner set the key's partition to the publisher's exact code hash. The command prompts for the Keychain password during enrollment.
+
+```sh
+publisher_cdhash=$(/usr/bin/codesign -d --verbose=4 "$publisher" 2>&1 | sed -nE 's/^CDHash=([0-9a-f]{40})$/\1/p')
+test -n "$publisher_cdhash" &&
+  /usr/bin/security set-key-partition-list -S "cdhash:$publisher_cdhash" -s -t private "$keychain"
+```
+
 ## Live verification gate
 
 GitHub's effective branch rules endpoint reports active rules from the repository and its parents. Its ruleset detail endpoint can omit `bypass_actors` for callers without write access to the ruleset. The publisher requires an explicit list for every effective branch ruleset. It accepts an empty list or bypass entries naming only other GitHub App integrations. An omitted list, this App's ID, or a bypass category the publisher cannot resolve blocks the next content write. The gate requires active rulesets. [Effective branch rules](https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch) · [Ruleset details](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset)
@@ -46,7 +56,7 @@ For supervised publishing, pass `-owner-gh /absolute/path/to/gh` using the trust
 
 The publisher enumerates all effective rules pages and refuses incomplete evidence. It reads policy before uploading the commit, before creating the branch, and again before opening a draft. It compares each result with the first check and stops if GitHub returns changed policy or if the required lookup fails. The separate API operations cannot lock the repository's rules or refs across the whole transaction.
 
-The private trial repository preflight confirmed an eligible human repository administrator, zero repository Actions secrets, and an exact match to the reviewed GitHub-hosted workflow. The workflow runs Git checks with read-only contents access. The baseline succeeded. The first draft PR still needs to exercise the pull request trigger and review state. GitHub enforces actual reviews and successful checks at merge time. [GitHub required reviews](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/approving-a-pull-request-with-required-reviews)
+The private trial repository preflight confirmed an eligible human repository administrator, zero repository Actions secrets, and an exact match to the reviewed GitHub-hosted workflow. The workflow runs Git checks with read-only contents access. Both the baseline and the draft PR's workflow run succeeded. GitHub enforces actual reviews and successful checks at merge time. [GitHub required reviews](https://docs.github.com/en/pull-requests/how-tos/review-pull-requests/approving-a-pull-request-with-required-reviews)
 
 Get owner approval before creating real GitHub App credentials and again before opening a real PR.
 
@@ -61,6 +71,14 @@ Run the signed publisher in verification mode after importing the App key. This 
   -app-keychain "$keychain" -owner-gh "$owner_gh" \
   -ci-check "$ci_check" -ci-app-id "$ci_app_id"
 ```
+
+The signed build completed this preflight on the private test repository from both the owner's Terminal and the publishing session. GitHub confirmed the exact one-repository installation token, active protections for `main`, and rejection of the revoked token.
+
+## Supervised draft trial
+
+On 2026-12-01 the signed publisher used the Keychain-backed GitHub App to open one draft PR from an owner-approved one-line test patch. GitHub showed the App's bot identity, the requested job branch, the exact patch, and a commit whose only parent was the pinned `main` commit. The `main` reference matched the pre-trial value.
+
+The PR triggered the required check on a GitHub-hosted runner. The check passed through the pinned GitHub Actions integration. The review decision was `REVIEW_REQUIRED` and merge state was `BLOCKED`. Basecamp received confirmation that the installation token was revoked. The operator removed the disposable source and patch after verification. The draft remains open for owner review.
 
 ## Verification
 
