@@ -44,10 +44,26 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func Read(ctx context.Context, git, dir string) (job.Source, error) {
+	return readTree(ctx, git, dir, "HEAD")
+}
+
+// ReadCommit exports a pinned commit's tree without consulting its working copy.
+func ReadCommit(ctx context.Context, git, dir, commit string) (job.Source, error) {
+	if ObjectFormat(commit) == "" {
+		return job.Source{}, errors.New("expected a full Git commit ID")
+	}
+	out, err := Command(ctx, git, dir, "rev-parse", "--verify", commit+"^{commit}").Output()
+	if err != nil || strings.TrimSpace(string(out)) != commit {
+		return job.Source{}, errors.New("expected base commit is unavailable")
+	}
+	return readTree(ctx, git, dir, commit)
+}
+
+func readTree(ctx context.Context, git, dir, revision string) (job.Source, error) {
 	var result job.Source
-	tree, err := Command(ctx, git, dir, "rev-parse", "--verify", "HEAD^{tree}").Output()
+	tree, err := Command(ctx, git, dir, "rev-parse", "--verify", revision+"^{tree}").Output()
 	if err != nil {
-		return result, gitError(ctx, "resolve local HEAD tree", err)
+		return result, gitError(ctx, "resolve local commit tree", err)
 	}
 	result.Tree = strings.TrimSpace(string(tree))
 	if ObjectFormat(result.Tree) == "" {

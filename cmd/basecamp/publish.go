@@ -1,0 +1,45 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/grounded042/basecamp/internal/publish"
+)
+
+func runPublish(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("basecamp publish", flag.ContinueOnError)
+	var req publish.Request
+	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name")
+	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID")
+	flags.StringVar(&req.Source, "source", "", "absolute path to a trusted local repository with the base commit")
+	flags.StringVar(&req.Base, "base", "", "expected full commit ID on GitHub main")
+	flags.StringVar(&req.JobID, "job-id", "", "unique job ID used under basecamp/")
+	flags.StringVar(&req.PatchFile, "patch", "", "absolute path to the reviewed patch artifact")
+	flags.StringVar(&req.PatchSHA256, "patch-sha256", "", "approved SHA-256 of the patch artifact")
+	flags.Int64Var(&req.AppID, "app-id", 0, "reviewed publishing GitHub App ID")
+	flags.Int64Var(&req.InstallationID, "installation-id", 0, "reviewed GitHub App installation ID")
+	flags.StringVar(&req.KeyFile, "app-key", "", "absolute path to the private host-only App key file")
+	flags.StringVar(&req.Check, "ci-check", "", "expected required CI check context")
+	flags.Int64Var(&req.CIAppID, "ci-app-id", 0, "reviewed independent CI GitHub App ID")
+	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch and GitHub repository")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || !*confirmed {
+		return errors.New("publishing requires explicit owner approval with -confirm-publish (see basecamp publish -help)")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	result, err := publish.Publish(ctx, req)
+	if result.PullRequest != 0 {
+		fmt.Printf("Draft pull request https://github.com/%s/pull/%d\n", req.Repository, result.PullRequest)
+	} else if result.Branch != "" {
+		fmt.Fprintf(os.Stderr, "Job branch %s was created. Review it before retrying.\n", result.Branch)
+	}
+	return err
+}

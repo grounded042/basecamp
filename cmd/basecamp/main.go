@@ -38,8 +38,11 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "publish" {
+		return runPublish(ctx, args[1:])
+	}
 	if len(args) == 0 || args[0] != "run" {
-		return errors.New("usage: basecamp run -repo PATH -task TEXT -image RAW -image-sha256 HEX -out NEW_PATCH (see basecamp run -help)")
+		return errors.New("usage: basecamp run -help or basecamp publish -help")
 	}
 	flags := flag.NewFlagSet("basecamp run", flag.ContinueOnError)
 	repo := flags.String("repo", "", "local Git repository")
