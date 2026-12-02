@@ -1,0 +1,301 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/grounded042/basecamp/internal/codex"
+	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/job"
+	"github.com/grounded042/basecamp/internal/publish"
+	"github.com/grounded042/basecamp/internal/siwc"
+	"github.com/grounded042/basecamp/internal/tart"
+)
+
+type standingPolicy struct {
+	ExpiresAt         time.Time   `json:"expires_at"`
+	MaxAttempts       int         `json:"max_attempts"`
+	IncludedUsageOnly bool        `json:"included_usage_only"`
+	Tart              string      `json:"tart"`
+	Image             string      `json:"image"`
+	ImageSHA256       string      `json:"image_sha256"`
+	Codex             string      `json:"codex"`
+	Source            string      `json:"source"`
+	Repository        string      `json:"repository"`
+	RepositoryID      int64       `json:"repository_id"`
+	AppID             int64       `json:"app_id"`
+	InstallationID    int64       `json:"installation_id"`
+	AppKeychain       string      `json:"app_keychain"`
+	Check             string      `json:"required_check"`
+	CIAppID           int64       `json:"ci_app_id"`
+	OwnerGH           string      `json:"ruleset_gh"`
+	GitHubHome        string      `json:"github_home"`
+	Publisher         string      `json:"publisher"`
+	PublisherSHA256   string      `json:"publisher_sha256"`
+	AllowedPaths      []string    `json:"allowed_paths"`
+	Subscription      siwc.Config `json:"subscription"`
+}
+
+func runUnattended(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("basecamp unattended", flag.ContinueOnError)
+	file := flags.String("policy", "", "absolute owner-only standing policy JSON")
+	var tasks []string
+	flags.Func("task", "task for the approved source (repeat to run in order)", func(task string) error {
+		if len(tasks) == 100 {
+			return errors.New("too many tasks in one launch")
+		}
+		if err := diskio.ValidateTask(task); err != nil {
+			return err
+		}
+		tasks = append(tasks, task)
+		return nil
+	})
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || len(tasks) == 0 {
+		return errors.New("specify one or more -task arguments")
+	}
+	p, dir, lock, err := loadStandingPolicy(*file)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := p.checkUsage(time.Now()); err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if err := p.execute(ctx, dir, task, p.Subscription.Action, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The optional agent is a test seam. The CLI always uses the enrolled account.
+func (p standingPolicy) execute(ctx context.Context, dir, task string,
+	session func(context.Context, string) (string, error), agent job.Agent) error {
+	ctx, cancel := context.WithDeadline(ctx, p.ExpiresAt)
+	defer cancel()
+	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeychain, p.GitHubHome} {
+		if !filepath.IsAbs(name) {
+			return errors.New("standing policy requires absolute trusted host paths")
+		}
+	}
+	if p.AppKeychain == p.Subscription.Keychain || (p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
+		return errors.New("standing policy requires separate Keychains and an absolute ruleset reader")
+	}
+	digest, err := hex.DecodeString(p.ImageSHA256)
+	if err != nil || len(digest) != 32 {
+		return errors.New("standing policy requires the reviewed image SHA-256")
+	}
+	if err := publish.ValidateStandingPaths(p.AllowedPaths); err != nil {
+		return err
+	}
+	task += fmt.Sprintf("\n\nStanding job scope: change only the following regular, non-executable text files: %q.", p.AllowedPaths)
+	if err := diskio.ValidateTask(task); err != nil {
+		return err
+	}
+	base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/main^{commit}").Output()
+	if err != nil {
+		return errors.New("approved source has no committed main ref")
+	}
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	d := draftOptions{publisher: p.Publisher, publisherDigest: p.PublisherSHA256, home: p.GitHubHome,
+		request: publish.Request{Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
+			Base: strings.TrimSpace(string(base)), JobID: hex.EncodeToString(nonce[:]), AppID: p.AppID,
+			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain, OwnerGH: p.OwnerGH}}
+	if err := d.validate(); err != nil {
+		return err
+	}
+	if err := publish.ValidateTarget(d.request); err != nil {
+		return err
+	}
+	source, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, d.request.Base)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := reserveAttempt(dir, d.request.JobID, p.MaxAttempts); err != nil {
+		return err
+	}
+	fmt.Printf("Standing job %s against %s\n", d.request.JobID, d.request.Base)
+	if agent == nil {
+		access, err := session(ctx, "access")
+		if err != nil {
+			return err
+		}
+		agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), os.Stderr)
+		if err != nil {
+			return err
+		}
+	}
+	jobCtx, stopJob := context.WithTimeout(ctx, 2*time.Minute)
+	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}, agent,
+		job.Request{Source: source, Task: task})
+	err = errors.Join(err, jobCtx.Err())
+	stopJob()
+	if err != nil {
+		return err
+	}
+	return d.publishPatch(ctx, patch, func(r publish.Request) error {
+		if err := publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths); err != nil {
+			return err
+		}
+		fmt.Printf("Worker destroyed. Validated patch SHA-256 %s\n", r.PatchSHA256)
+		return nil
+	})
+}
+
+func runSubscription(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("basecamp subscription", flag.ContinueOnError)
+	file := flags.String("policy", "", "absolute owner-only standing policy JSON")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	action := flags.Arg(0)
+	if flags.NArg() != 1 || (action != "enroll" && action != "revoke") {
+		return errors.New("usage: basecamp subscription -policy /absolute/policy.json enroll|revoke")
+	}
+	p, _, lock, err := loadStandingPolicy(*file)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if action == "enroll" {
+		if err := p.checkUsage(time.Now()); err != nil {
+			return err
+		}
+		terminal, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		if err != nil {
+			return errors.New("owner enrollment requires an interactive Mac terminal")
+		}
+		defer terminal.Close()
+		fmt.Fprintln(terminal, "In https://chatgpt.com/settings/usage, verify Basecamp may use your included plan and that app credit use, automatic reload and any workspace paid overage are off.")
+	}
+	if _, err := p.Subscription.Action(ctx, action); err != nil {
+		return err
+	}
+	if action == "enroll" {
+		fmt.Println("Standing ChatGPT session enrolled in the dedicated Mac Keychain.")
+	} else {
+		fmt.Println("Standing ChatGPT session revocation confirmed and the Keychain record removed.")
+	}
+	return nil
+}
+
+func (p standingPolicy) checkUsage(now time.Time) error {
+	if !p.IncludedUsageOnly || !now.Before(p.ExpiresAt) || p.MaxAttempts < 1 || p.MaxAttempts > 100 {
+		return errors.New("standing policy requires an unexpired included-usage authorization for 1–100 attempts")
+	}
+	return nil
+}
+
+func loadStandingPolicy(name string) (standingPolicy, string, *os.File, error) {
+	var p standingPolicy
+	if os.Geteuid() == 0 {
+		return p, "", nil, errors.New("standing authorization requires an unprivileged host user")
+	}
+	if !filepath.IsAbs(name) || filepath.Clean(name) != name {
+		return p, "", nil, errors.New("expected an absolute standing policy path")
+	}
+	dir := filepath.Dir(name)
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || !privateOwner(info) {
+		return p, "", nil, errors.New("standing policy directory must be owner-only")
+	}
+	lock, err := lockUnattended(dir)
+	if err != nil {
+		return p, "", nil, err
+	}
+	f, err := openPrivate(name, os.O_RDONLY)
+	if err != nil {
+		lock.Close()
+		return p, "", nil, errors.New("standing policy must be an owner-only regular file")
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 16<<10+1))
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err != nil || len(data) > 16<<10 || dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF {
+		lock.Close()
+		return p, "", nil, errors.New("invalid standing policy JSON")
+	}
+	p.Subscription.Keychain = filepath.Join(dir, "siwc.keychain-db")
+	return p, dir, lock, nil
+}
+
+func privateOwner(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid()) && info.Mode().Perm()&0o077 == 0
+}
+
+func openPrivate(name string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(name, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !privateOwner(info) {
+		f.Close()
+		return nil, errors.New("unsafe standing authorization file")
+	}
+	return f, nil
+}
+
+func lockUnattended(dir string) (*os.File, error) {
+	f, err := openPrivate(filepath.Join(dir, "run.lock"), os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("the standing policy is already in use or cannot be locked")
+	}
+	return f, nil
+}
+
+func reserveAttempt(dir, jobID string, max int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	count := 0
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "attempt-") {
+			count++
+		}
+	}
+	if count >= max {
+		return errors.New("standing job allowance exhausted")
+	}
+	f, err := openPrivate(filepath.Join(dir, "attempt-"+jobID), os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	_, writeErr := fmt.Fprintln(f, time.Now().UTC().Format(time.RFC3339))
+	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}

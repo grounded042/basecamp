@@ -37,11 +37,19 @@ func Publish(ctx context.Context, r Request) (Result, error) {
 	return newGitHubAPI().publish(ctx, "/usr/bin/git", r)
 }
 
-func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result, err error) {
+// ValidateTarget rejects an incomplete publishing target before worker admission.
+func ValidateTarget(r Request) error {
 	if !repositoryPattern.MatchString(r.Repository) ||
 		r.AppID <= 0 || r.InstallationID <= 0 || r.RepositoryID <= 0 || r.CIAppID <= 0 || r.CIAppID == r.AppID ||
 		strings.TrimSpace(r.Check) == "" || strings.IndexFunc(r.Check, unicode.IsControl) >= 0 {
-		return Result{}, errors.New("expected repository identities and a required check from an independent CI App")
+		return errors.New("expected repository identities and a required check from an independent CI App")
+	}
+	return nil
+}
+
+func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result, err error) {
+	if err := ValidateTarget(r); err != nil {
+		return Result{}, err
 	}
 	if r.VerifyOnly && (r.Source != "" || r.Base != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "") {
 		return Result{}, errors.New("App verification does not accept source, patch, base, or job inputs")
@@ -151,7 +159,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 	body := map[string]any{
 		"title": "Basecamp job " + r.JobID,
-		"body":  "Reviewed patch prepared against `" + r.Base + "`.",
+		"body":  "Patch validated against `" + r.Base + "`. Review the changes before merging.",
 		"head":  branch,
 		"base":  "main",
 		"draft": true,

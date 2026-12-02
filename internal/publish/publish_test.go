@@ -288,7 +288,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "POST " + repo + "/pulls":
 					writes = append(writes, "pulls")
 					jsonFixture(t, req, map[string]any{"title": "Basecamp job test-job",
-						"body": "Reviewed patch prepared against `" + base + "`.", "head": branch, "base": "main", "draft": true})
+						"body": "Patch validated against `" + base + "`. Review the changes before merging.", "head": branch, "base": "main", "draft": true})
 					if tc.name == "PR failed" {
 						return jsonReply(422, `{"message":"synthetic-installation-token"}`), nil
 					}

@@ -2,9 +2,25 @@
 
 This is the source of truth for project status, priorities, gates, and deferred decisions. Update it after every implementation slice. Link to the runbook or test evidence, distinguish runtime results from source review, and keep open work visible until evidence closes it or the owner explicitly retires it. The [architecture](architecture.md) describes the design. Host changes, new dependencies, and credentials require separate approval.
 
+## Product goal
+
+Run a secure software factory from the phone. The owner submits tasks through Rex, checks their progress, and can stop a run. Basecamp executes in disposable workers and returns draft PRs the owner can review in GitHub. Standing permissions cover routine jobs within approved repositories, network destinations, and usage limits. The owner approves changes to those limits, security permissions, merges, and deployments.
+
 ## Current position
 
-The bootstrap and scoped isolation trials are complete. The offline mock and synthetic Codex jobs passed in disposable Tart VMs. A single supervised `basecamp draft-pr` invocation used real Sign in with ChatGPT (SIWC) inference in an offline worker, stopped for patch approval, and opened a verified GitHub draft through the trusted publisher. Further real inference requires fresh owner approval. There is no persistent orchestrator or provider session.
+The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The next capability is policy-controlled outbound networking. [Rex pilot evidence](unattended.md#live-rex-pilot)
+
+## Verified Rex pilot
+
+On 2026-12-01 the owner launched one batch from a regular Rex terminal. Both offline workers returned exact patches. The existing trial App opened two draft PRs. Both passed the required CI check, still required human review, and left `main` unchanged. The provider guard recorded four requests and four completed streams within the six-request batch ceiling. The launcher revoked the session and removed the temporary Keychain and worker state. Account-side usage reconciliation remains open. [Evidence and limits](unattended.md#live-rex-pilot)
+
+The Mac verified the existing App installation, active protections, and installation-token revocation, then pinned `main` in a private bare mirror. The test repository had one read-only PR check, zero repository Actions secrets, zero deployment environments, and zero webhooks at preflight. The same App preflight passed again from the owner's Rex terminal.
+
+The first two Rex enrollment attempts stalled in the regular Safari profile. The account chooser was inert and the alternate form reported a missing JavaScript module export before submission. Both stopped before inference. A fresh authorization link opened in Safari Private Browsing resolved that browser failure.
+
+The first private-window sign-in reached the Keychain write, which failed with macOS status `-25293`. A read-only status check confirmed the trial Keychain was locked. Automatic revocation of that grant could not be confirmed. The owner disconnected Basecamp in ChatGPT Settings before reauthorizing the same registration.
+
+Enrollment now verifies that the running binary can write, read, and delete a synthetic record in the unlocked Keychain before opening the browser. The corrected path passed from Rex during the live batch. Synthetic tests confirmed that the SIWC helper revokes a grant after a rejected write during enrollment or rotation. Live renewal across access-token expiry and Keychain availability after Mac logout or reboot remain open. [Unattended runbook](unattended.md)
 
 ## Completed milestones and slices
 
@@ -62,11 +78,17 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 
 ## Current implementation priorities
 
-1. Reconcile usage for the live SIWC trials. Keep the bounded worker configuration and require separate approval for further inference. Follow up with OpenAI on the missing header using the private client correlation ID.
-2. Review the [connected draft trial](codex-subscription.md#connected-trial-result) before approving any additional repositories or unattended publishing. Prepare the [GitHub App enrollment command](#github-app-enrollment) for the first approved repository.
-3. Apply the owner-approved Softnet deferral only to offline workers. Keep the separate network-enabled isolation gates, scoped activation, checksum checks, and rollback requirements.
-4. Review converging Softnet on a single pin before the next network-enabled trial. The development shell uses locked nixpkgs and the isolation module uses `0.26.0`. Review package and policy differences, record the version decision, and rerun boundary and rollback checks before changing versions.
-5. Complete the pending Gas City and Symphony evaluations before committing to orchestration architecture. Approve broader or connected workflows separately.
+1. Add general-purpose, policy-controlled outbound networking as the next worker capability. Allow approved access to websites, documentation, Git repositories, and package registries through the same networking policy and standard client tools. Design for default deny, least-privilege destinations and operations, volume and time limits, and fail-closed enforcement. Cover DNS and IPv6, private network access, redirects, and bypass paths with external runtime evidence before activation. Keep the owner-approved Softnet deferral scoped to offline workers. Reconcile the Softnet pins, audit privileges, and preserve the tests and rollback procedure before changing versions.
+2. Move routine work to one owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment) and reconcile the recorded pilot requests with account usage. Use Rex to launch a task, check status, cancel if needed, and open its draft on the phone. Start with the existing terminal and add a fixed-policy Rex action if that improves the workflow. Verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
+3. Resume the deferred orchestration research before selecting a workflow engine or building persistent orchestration. Keep the existing bounded batch workflow until there is evidence for new scheduling or recovery infrastructure.
+
+## Standing authorization slice
+
+`basecamp unattended` accepts repeated task arguments and uses an owner-private policy for the repository, approved text paths, job allowance, expiry, and host tooling. It pins the committed base from the configured local source for each attempt, uses the existing offline runner, and sends the exact validated patch and digest to the enrolled publisher. A local lock serializes jobs and session rotation. The attempt ledger charges failed and interrupted work and has no automatic reset. The supervised and synthetic CLI modes remain available.
+
+The Mac's dedicated Keychain holds the renewable SIWC session for this path. The pinned SIWC DevKit owns OAuth, identity verification, rotation, and revocation. The owner verifies included-only billing settings and authorizes the policy and enrollment. The host passes short-lived access only to its existing guarded provider adapter. API-key authentication, paid usage, and a general scheduler remain separate decisions. [Runbook and verification](unattended.md)
+
+The live Tart integration exercised the standing policy with a synthetic provider and local publisher fixture. It verified the digest and base handoff, clean teardown, the source canary, and refusal after the budget was spent. A separate standalone `basecamp run` with closed stdin returned a valid unapplied patch and removed its VM. The provider session and publisher each passed their synthetic tests. The later Rex pilot verified two live drafts from the intended remote account. [Verification commands and evidence](unattended.md#verification)
 
 ## Trusted GitHub publishing milestone
 
@@ -117,14 +139,18 @@ Each gate requires evidence and owner review before introducing real provider or
 
 Use both positive and negative runtime tests and preserve the fixtures and procedures where practical. An uncalibrated capture or unavailable fixture is inconclusive. Image checksum checks verify preservation of the source image. Independent rebuilds are still needed to establish byte-for-byte reproducibility.
 
-The supervised trial signs in and revokes each session. For unattended jobs, evaluate owner-approved protected storage for the renewable session on the Mac and serialize refresh-token rotation. Authorize jobs within an explicit owner-approved scope and usage budget. Stop when the grant is revoked or unusable, or when usage controls cannot be enforced. Keep browser reauthorization for cases that need fresh consent. This requires a separate credential storage and usage review after successful supervised inference. [OpenAI refresh and storage guidance](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#refreshing-tokens)
+The supervised trial still signs in and revokes each session. Before granting standing access, review the dedicated Keychain and test the exact signed binary in the intended remote login context. Verify repeated live access, renewal, revocation, and refusal of a locked store, replaced binary, expired policy, and exhausted budget. The account's included usage and credit settings need owner verification before enabling standing inference. Reconcile usage during the pilot. Logout and reboot recovery remain open. [OpenAI refresh and storage guidance](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#refreshing-tokens)
 
 ## Pending evaluations
+
+Orchestration research is deferred behind unattended operation and policy-controlled outbound networking. Pinned source and documentation snapshots were staged for a proposed offline research job. The pivot occurred before sign-in or inference, so there is no worker recommendation to review.
 
 | Candidate | Questions to answer |
 | --- | --- |
 | Gas City | Assess the workflow and adapter model, whether it preserves the disposable-worker credential boundary, operational and dependency cost, recovery, and ability to replace providers. Record a recommendation and supporting evidence. |
 | Symphony | Assess how it assigns and isolates work, where credentials and sessions live, how it handles approvals, cancellation, and restart, and how its interfaces fit a provider-independent adapter. Record a recommendation and supporting evidence. |
+| Attractor | Compare its specification for composable steps, outcome-based routing, checkpoints, and bounded revisions with the smallest Go implementation. |
+| OpenHands Software Agent SDK | Compare its typed events, workspace boundary, conversation persistence and budget handling with Basecamp's runner and provider adapters. |
 
 ## Unresolved architecture decisions
 

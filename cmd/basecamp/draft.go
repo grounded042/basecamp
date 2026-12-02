@@ -23,6 +23,7 @@ type draftOptions struct {
 	request         publish.Request
 	publisher       string
 	publisherDigest string
+	home            string
 }
 
 func (d draftOptions) validate() error {
@@ -55,7 +56,22 @@ func (d draftOptions) verifyPublisher() error {
 	return nil
 }
 
-func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, patch []byte) (err error) {
+func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, patch []byte) error {
+	return d.publishPatch(ctx, patch, func(req publish.Request) error {
+		review, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		if _, err := fmt.Fprintf(terminal,
+			"Worker destroyed. Review the unapplied patch at %q in a separate terminal.\n"+
+				"Draft target %q, branch %q, base %s.\n"+
+				"Type publish %s to approve this patch within 5 minutes, or press Return to cancel: ",
+			req.PatchFile, req.Repository, "basecamp/"+req.JobID, req.Base, req.PatchSHA256); err != nil {
+			return err
+		}
+		return readApproval(review, terminal, req.PatchSHA256)
+	})
+}
+
+func (d draftOptions) publishPatch(ctx context.Context, patch []byte, authorize func(publish.Request) error) (err error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -74,16 +90,7 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 		return err
 	}
 
-	review, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	if _, err := fmt.Fprintf(terminal,
-		"Worker destroyed. Review the unapplied patch at %q in a separate terminal.\n"+
-			"Draft target %q, branch %q, base %s.\n"+
-			"Type publish %s to approve this patch within 5 minutes, or press Return to cancel: ",
-		req.PatchFile, req.Repository, "basecamp/"+req.JobID, req.Base, req.PatchSHA256); err != nil {
-		return err
-	}
-	if err := readApproval(review, terminal, req.PatchSHA256); err != nil {
+	if err := authorize(req); err != nil {
 		return err
 	}
 	return d.publish(ctx, req)
@@ -116,8 +123,11 @@ func (d draftOptions) publish(ctx context.Context, r publish.Request) error {
 	if err := d.verifyPublisher(); err != nil {
 		return err
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
+	home := d.home
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if !filepath.IsAbs(home) {
 		return errors.New("publishing requires an absolute host home directory")
 	}
 	// Use the enrolled publisher's CLI so only that executable uses the App key.

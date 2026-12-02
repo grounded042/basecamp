@@ -1,0 +1,95 @@
+# Run Basecamp without per-job approvals
+
+An owner sets up one standing policy and enrolls a ChatGPT session on the trusted Mac. After that, an existing trusted remote operator can launch Basecamp with just the task descriptions. Basecamp runs tasks in order. Each gets its own offline VM, executor capability, attempt record, and draft branch.
+
+```sh
+basecamp unattended -policy /absolute/path/to/policy.json \
+  -task 'Update the usage guide for the current CLI' \
+  -task 'Add a short troubleshooting example to the FAQ'
+```
+
+Run this directly as the configured Mac user through the existing remote operator connection. The command accepts closed stdin. It generates a job ID, resolves the committed `main` ref from the configured local source, checks the allowance, and prepares the disposable worker automatically. The first failed task stops the batch. Drafts from earlier successful tasks remain available for review. Concurrent invocations for the same policy directory fail before admission.
+
+In Rex, run the command in a regular terminal pane. Each job prints its ID and its draft URL on success. Open the URL in GitHub to review the patch and CI from the phone. Keep the terminal pane open while the Rex client disconnects. To cancel deliberately, press Ctrl+C in the running pane. Basecamp uses the same worker cleanup path as a local run. [Rex session behavior](https://www.superlogical.com/rex/docs/automate/cli)
+
+## One-time owner setup
+
+1. Install a reviewed, signed build of Basecamp and the pinned Tart, Codex, Node, and [SIWC DevKit](codex-subscription.md#prepare-the-pinned-devkit) on the Mac. Keep the executable and tool paths under trusted host control. Enroll the signed publisher's GitHub signing access using the [publishing runbook](github-publishing.md#keychain-signing).
+2. Approve one test repository and its local source mirror. The local mirror must have `refs/heads/main` at the expected GitHub base. Audit the repository's PR-triggered CI and deployment rules before allowing autonomous drafts. Use independent CI with human-gated deployment and review on `main`. Run `basecamp publish -verify-app` against the selected repository. If GitHub hides bypass data from the App, the `ruleset_gh` and `github_home` settings pin an owner-approved, already authenticated host lookup. It runs fixed GET requests with prompts disabled.
+3. Create a private policy directory with mode `0700`. Use Keychain Access to create and unlock a separate file-based Keychain called `siwc.keychain-db` in that directory. Set the new Keychain file to mode `0600` and keep it separate from the App signing Keychain. The enrollment command creates the session item as the reviewed executable. Reuse that exact signed executable for subsequent session access. Verify the operator context has access without a prompt. A locked or unavailable Keychain stops execution.
+4. Save the policy as an owner-only file with mode `0600`. Use the existing verified `siwc-registration.json` created by a supervised sign-in. The policy records the owner-approved GitHub target, allowed paths, deadline, and maximum job attempts. In ChatGPT Usage, allow Basecamp to use the included plan and disable credit use for apps, automatic reload, and any workspace paid overage. The app usage limit is a cap on its share of the plan. Basecamp does not fetch a remaining balance. Record the owner's confirmation through `included_usage_only` and choose a short expiry for the initial trial. [ChatGPT Usage](https://chatgpt.com/settings/usage) · [OpenAI app usage and credit controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites)
+5. Run `basecamp subscription -policy /absolute/path/to/policy.json enroll` in a Mac terminal and consent in the browser once. This reuses the existing registration and binds the retained session to its verified account. Subsequent jobs reuse the grant and renew it when eligible. For revocation, run `basecamp subscription -policy /absolute/path/to/policy.json revoke`. Basecamp deletes the local item after the provider confirms revocation. If revocation fails, disconnect the app in ChatGPT Settings. [OpenAI session renewal and revocation](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions#refreshing-tokens)
+
+Enrollment checks the unlocked Keychain by writing, reading, and deleting a synthetic record before the browser opens. Keep the Keychain available until enrollment finishes. The helper waits for the host to acknowledge each persisted grant. If secure storage rejects a new grant, the helper attempts revocation before exiting and reports whether OpenAI confirmed it.
+
+Example policy with placeholder paths and IDs.
+
+```json
+{
+  "expires_at": "2026-12-02T18:00:00Z",
+  "max_attempts": 2,
+  "included_usage_only": true,
+  "tart": "/absolute/path/to/tart",
+  "image": "/absolute/path/to/offline-worker.raw",
+  "image_sha256": "<reviewed image SHA-256>",
+  "codex": "/absolute/path/to/codex",
+  "source": "/absolute/path/to/approved-mirror.git",
+  "repository": "owner/repository",
+  "repository_id": 123,
+  "app_id": 456,
+  "installation_id": 789,
+  "app_keychain": "/absolute/path/to/github-app.keychain-db",
+  "required_check": "Independent CI",
+  "ci_app_id": 101112,
+  "ruleset_gh": "/absolute/path/to/gh",
+  "github_home": "/absolute/path/to/approved-github-cli-home",
+  "publisher": "/absolute/path/to/enrolled-publisher",
+  "publisher_sha256": "<reviewed publisher SHA-256>",
+  "allowed_paths": ["docs/usage.md", "docs/faq.md"],
+  "subscription": {
+    "node": "/absolute/path/to/node",
+    "helper": "/absolute/path/to/scripts/siwc-session.mjs",
+    "helper_sha256": "<reviewed helper SHA-256>",
+    "devkit": "/absolute/path/to/devkit/packages/local/dist",
+    "registration": "/absolute/path/to/siwc-registration.json"
+  }
+}
+```
+
+## What the policy permits
+
+- One job at a time per policy directory. Basecamp records and syncs an attempt before it asks for a subscription token or boots a VM. Every admitted attempt counts, including failures and interrupted runs. The ledger survives process restart and has no automatic refill. Only the owner renews the policy by reviewing usage and changing its allowance or expiry.
+- Up to three inference requests per job, a 45-second turn, and a two-minute worker deadline. Session renewal uses the pinned DevKit and protects the replacement in Keychain before releasing an access token to the job. The access token stays on the Mac. Provider entitlement or refresh failures stop the batch. The account settings govern credit use, while local policy governs request admission. The SIWC preview does not expose a per-request output token ceiling. [Preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+- Changes to configured non-executable Markdown or text paths. The trusted host validates the exact patch with an isolated Git index and passes its digest and base commit to the enrolled publisher. The publisher independently checks the base and required GitHub protections, then creates a unique `basecamp/` branch and a draft. It stops on a stale mirror, path violation, or incomplete protection evidence. Refreshing the trusted local mirror is separate host maintenance. The disposable worker has no GitHub credential, host checkout, or general network access.
+- Human review and the required CI remain necessary for merging. Deployment and changes to credentials, permissions, or policy are owner actions. To stop an active batch before changing its policy or revoking its session, send `SIGTERM` to that Basecamp process. A crash or lost acknowledgment during GitHub publication can leave a branch or a draft. Inspect the reported job ID before retrying. [Recover a worker after an uncatchable failure](mock-job.md#build-and-run-the-cli-on-apple-silicon)
+
+## Verification
+
+The synthetic session tests cover repeat access after one enrollment, rotation checkpoint ordering, explicit revocation, and refusal of unapproved accounts, missing or revoked grants, and unavailable models. The publisher fixture suite exercises protected draft creation and failed GitHub policy checks. The offline standing-policy integration test uses a synthetic model and a local publisher fixture.
+
+```sh
+node --test tests/siwc/session.test.mjs
+go test ./...
+BASECAMP_TART="$tart" BASECAMP_CODEX_NATIVE="$codex" \
+  BASECAMP_CODEX_IMAGE="$image" BASECAMP_CODEX_SHA256="$image_sha256" \
+  go test -count=1 -v ./cmd/basecamp -run '^TestLiveStandingDraft$'
+```
+
+The live fixture on Tart 2.40.1 and Codex 0.169.0 booted an offline ARM64 VM for the standing-policy path. The local publisher received the exact worker patch, digest, and pinned base without stdin or credential environment variables. The VM and private job state were gone, the local source stayed intact, and the next launch was denied at the one-attempt limit. The publisher used synthetic credentials in its separate GitHub fixture suite.
+
+A separate standalone invocation from the Mac used closed stdin and returned an unapplied patch with both guest execution markers. `git apply --cached --check` passed, the source stayed clean, and the disposable copy of the reviewed image matched its checksum before removal. The program ran directly with no interactive Codex supervisor.
+
+```sh
+basecamp run -agent codex-synthetic -repo "$fixture" \
+  -task 'Demonstrate direct non-interactive Basecamp execution' \
+  -image "$image" -image-sha256 "$image_sha256" \
+  -out "$patch" -timeout 2m </dev/null
+```
+
+## Live Rex pilot
+
+On 2026-12-01 the owner launched one `basecamp unattended` batch from a regular Rex terminal after one private-window ChatGPT enrollment. Both offline Tart workers completed. The second job used the same Keychain-backed session without another sign-in or approval. The host recorded two inference requests and two completed streams per job, four total of six permitted. The policy required included-only use. The request counts do not measure the fraction of the ChatGPT plan consumed or verify billing.
+
+The trusted App opened two drafts on unique Basecamp branches. GitHub returned the exact worker patch for each draft, one approved text file per patch, and the pinned `main` as the sole parent of each head commit. Both drafts passed the required independent CI check and remained blocked on human review. `main` stayed at the pinned commit.
+
+Basecamp destroyed both workers, confirmed provider-session revocation, removed the temporary Keychain, and restored the original Keychain search list. Live refresh across access-token expiry and access after Mac logout or reboot still need verification for routine unattended operation. [Roadmap](roadmap.md#current-implementation-priorities)

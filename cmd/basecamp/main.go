@@ -38,11 +38,18 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] == "publish" {
-		return runPublish(ctx, args[1:])
+	if len(args) > 0 {
+		switch args[0] {
+		case "publish":
+			return runPublish(ctx, args[1:])
+		case "unattended":
+			return runUnattended(ctx, args[1:])
+		case "subscription":
+			return runSubscription(ctx, args[1:])
+		}
 	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
-		return errors.New("usage: basecamp run -help, basecamp publish -help, or basecamp draft-pr -help")
+		return errors.New("usage: basecamp {run|publish|draft-pr|unattended|subscription} -help")
 	}
 	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
 	var draft *draftOptions

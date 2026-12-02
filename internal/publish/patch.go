@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode"
@@ -59,6 +60,40 @@ func (e treeEntry) apiEntry() map[string]any {
 type preparedPatch struct {
 	baseTree, resultTree string
 	entries              []treeEntry
+}
+
+// ValidateStandingPaths limits the first unattended slice to explicit text paths.
+func ValidateStandingPaths(paths []string) error {
+	if len(paths) == 0 || len(paths) > 10 {
+		return errors.New("standing publication requires 1–10 explicit relative text paths")
+	}
+	for _, name := range paths {
+		if !allowedPath(name) || (path.Ext(name) != ".md" && path.Ext(name) != ".txt") {
+			return errors.New("standing publication requires explicit Markdown or text paths")
+		}
+		for _, part := range strings.Split(name, "/") {
+			if strings.HasPrefix(part, ".") {
+				return errors.New("standing publication cannot change hidden repository paths")
+			}
+		}
+	}
+	return nil
+}
+
+func ValidateStandingPatch(ctx context.Context, r Request, patch []byte, paths []string) error {
+	if err := ValidateStandingPaths(paths); err != nil {
+		return err
+	}
+	prepared, err := preparePatch(ctx, "/usr/bin/git", r.Source, r.Base, patch, r.PatchSHA256)
+	if err != nil {
+		return err
+	}
+	for _, entry := range prepared.entries {
+		if !slices.Contains(paths, entry.Path) || entry.Mode != "100644" || entry.Content == nil {
+			return errors.New("patch exceeds the approved standing publication scope")
+		}
+	}
+	return nil
 }
 
 func preparePatch(ctx context.Context, git, source, base string, patch []byte, digest string) (_ preparedPatch, err error) {
