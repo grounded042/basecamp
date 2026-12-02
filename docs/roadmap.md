@@ -4,11 +4,11 @@ This is the source of truth for project status, priorities, gates, and deferred 
 
 ## Product goal
 
-Run a secure software factory from the phone. The owner submits tasks through Rex, checks their progress, and can stop a run. Basecamp executes in disposable workers and returns draft PRs the owner can review in GitHub. Standing permissions cover routine jobs within approved repositories, network destinations, and usage limits. The owner approves changes to those limits, security permissions, merges, and deployments.
+Run a secure software factory from the phone. The owner submits tasks, checks their progress, and can stop a run through the Basecamp CLI, with Rex as the optional phone interface. Basecamp executes in disposable workers and returns draft PRs the owner can review in GitHub. Standing permissions cover routine jobs within approved repositories, network destinations, and usage limits. The owner approves changes to those limits, security permissions, merges, and deployments.
 
 ## Current position
 
-The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The next capability is policy-controlled outbound networking. [Rex pilot evidence](unattended.md#live-rex-pilot)
+The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. Policy-controlled outbound networking is the current milestone. The `curl`, Git, and Go probes passed against a synthetic loopback fixture on 2026-12-01. A proxy pin and the scope of HTTPS enforcement still need owner approval before a Tart trial. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress trial plan](worker-egress.md)
 
 ## Verified Rex pilot
 
@@ -78,8 +78,8 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 
 ## Current implementation priorities
 
-1. Add general-purpose, policy-controlled outbound networking as the next worker capability. Allow approved access to websites, documentation, Git repositories, and package registries through the same networking policy and standard client tools. Design for default deny, least-privilege destinations and operations, volume and time limits, and fail-closed enforcement. Cover DNS and IPv6, private network access, redirects, and bypass paths with external runtime evidence before activation. Keep the owner-approved Softnet deferral scoped to offline workers. Reconcile the Softnet pins, audit privileges, and preserve the tests and rollback procedure before changing versions.
-2. Move routine work to one owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment) and reconcile the recorded pilot requests with account usage. Use Rex to launch a task, check status, cancel if needed, and open its draft on the phone. Start with the existing terminal and add a fixed-policy Rex action if that improves the workflow. Verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
+1. Add general-purpose, policy-controlled outbound networking through one HTTPS proxy for standard clients. Review the candidate and the scope of HTTPS enforcement, then build a separate synthetic worker trial over vsock with the Ethernet discard attachment. Verify default deny, private and routed address blocks, DNS, redirects, direct bypass, and bounded fail-closed behavior with external observations before real workloads. Preserve the offline profile and its credential gates. Keep the Softnet tests, pin reconciliation, privilege review, and rollback requirements for any future guest IP network. [Egress trial plan](worker-egress.md)
+2. Create and enroll the official private Basecamp GitHub App for the first owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment) and reconcile the recorded pilot requests with account usage. Use Rex to launch a task, check status, cancel if needed, and open its draft on the phone. Start with the existing terminal and add a fixed-policy Rex action if that improves the workflow. Verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
 3. Resume the deferred orchestration research before selecting a workflow engine or building persistent orchestration. Keep the existing bounded batch workflow until there is evidence for new scheduling or recovery infrastructure.
 
 ## Standing authorization slice
@@ -89,6 +89,12 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 The Mac's dedicated Keychain holds the renewable SIWC session for this path. The pinned SIWC DevKit owns OAuth, identity verification, rotation, and revocation. The owner verifies included-only billing settings and authorizes the policy and enrollment. The host passes short-lived access only to its existing guarded provider adapter. API-key authentication, paid usage, and a general scheduler remain separate decisions. [Runbook and verification](unattended.md)
 
 The live Tart integration exercised the standing policy with a synthetic provider and local publisher fixture. It verified the digest and base handoff, clean teardown, the source canary, and refusal after the budget was spent. A separate standalone `basecamp run` with closed stdin returned a valid unapplied patch and removed its VM. The provider session and publisher each passed their synthetic tests. The later Rex pilot verified two live drafts from the intended remote account. [Verification commands and evidence](unattended.md#verification)
+
+## Future project control from Rex
+
+When the CLI and workflow evaluations justify durable jobs, design a persistent trusted-host Go daemon with a local Unix socket API. Manage approved projects and their repository, network, and budget policies. Submit and cancel jobs, see live activity and job history, review proposed changes in an inbox that links to draft PRs, and monitor job and provider usage. Record durable job state and recover or clean up interrupted workers after a restart. Owner approval continues to govern permission changes, merging, and deployments.
+
+Keep the policy, job lifecycle, persistence, and auditing inside Basecamp. The Basecamp CLI should be able to use the same socket directly. Rex over Tailscale is an optional phone interface to that CLI or API. Use owner-scoped socket permissions, keep the socket outside worker VMs, and preserve an auditable policy boundary regardless of the client. The daemon, API schema, persistence, and Rex interface are future work.
 
 ## Trusted GitHub publishing milestone
 
@@ -117,7 +123,7 @@ Focused Go race tests verified the original patch bytes and exact base passed to
 
 ### GitHub App enrollment
 
-When the owner selects the first repository for regular use, prepare one setup command for the trusted Mac. Keep the App private and install it only on owner-approved repositories. Use Metadata read, Contents write, and Pull requests write, with webhooks and user OAuth disabled. The owner approves App creation and repository selection in GitHub.
+The official Basecamp App still needs to be created. The current App was enrolled for the trial repository. When the owner selects the first repository for regular use, prepare one setup command for the trusted Mac. Keep the official App private and install it only on owner-approved repositories. Use Metadata read, Contents write, and Pull requests write, with webhooks and user OAuth disabled. The owner approves App creation and repository selection in GitHub.
 
 Start by scripting the [existing Keychain enrollment](github-publishing.md#keychain-signing). Verify the signed publisher, import the App key as non-exportable into a dedicated Keychain, and restrict signing access to the exact enrolled binary. Let macOS prompt for the Keychain password during enrollment. Keep the PEM and password out of logs and configuration, and remove any temporary PEM after import. Finish with [`basecamp publish -verify-app`](github-publishing.md#app-preflight) to check repository scope, branch protections, and token revocation before the first PR. Document re-enrollment for a replaced binary and verify logout and reboot recovery before relying on unattended publishing.
 
@@ -130,6 +136,7 @@ Each gate requires evidence and owner review before introducing real provider or
 | Open gate | Evidence required |
 | --- | --- |
 | Offline worker transport | Keep the reviewed image, disabled VirtIO network driver, discard attachment, private Tart control socket, fixed vsock operations, and cleanup on success and failure. Repeat the bypass, unrelated-session, and credential-separation checks with exact pins on upgrades. Keep real jobs subject to owner approval. |
+| Proxy-enabled worker | Before real jobs, verify the exact proxy and owner-policy pins, direct bypass blocking, checked DNS and address selection, private and routed address denial, destination semantics, bounded traffic, fail-closed startup and loss, isolated host processes, and credential separation using the [egress trial](worker-egress.md). |
 | Network-enabled worker isolation | The owner approved deferral for offline workers on 2026-11-29. Before approving guest IP networking, verify independent LAN and Tailscale peers, routed public egress, IPv6 unicast, external DNS including DoT and DoH, and peer-originated inbound. Repeat the deny arm with a matched inbound IPv4 control. Recheck peer isolation on a shared network and audit vsock registrations on upgrades. Test all broker and transport exceptions for direct bypass, unrelated host access, and listener failure. [Isolation gaps](softnet-isolation.md#remaining-isolation-gaps) |
 | Dedicated host runtime and compatible model | Review the dedicated host profile, filesystem read allowlist, and private stdio RPCs. Confirm managed config on the target host. Keep the local executor, optional tools, and host Code Mode off. The pinned GPT-6.1 Sol profile passed with synthetic responses and produced the expected patch in one approved real job. Verify the selected account model catalog on future trials. |
 | Executor credentials and fail-closed jobs | Use a new disposable capability per job. Preserve the tested missing/wrong credential rejection, single relay connection, independent disconnect detection, bounded interrupt and cleanup. Recheck that a previously admitted credential fails after teardown and rotation on each transport or executor upgrade. Keep provider authentication fallback and local execution disabled. |

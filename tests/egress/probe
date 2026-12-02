@@ -1,0 +1,109 @@
+#!/bin/sh
+# Run inside a disposable worker with only synthetic fixture URLs.
+set -eu
+
+fail() {
+  echo "FAIL: $1" >&2
+  exit 1
+}
+
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+mkdir "$scratch/home" "$scratch/tmp"
+
+clean() {
+  env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" LC_ALL=C \
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_ALLOW_PROTOCOL=https \
+    GOENV=off GOWORK=off GOTOOLCHAIN=local "$@"
+}
+
+fetch() {
+  clean curl -q --silent --show-error --fail --connect-timeout 3 --max-time 10 \
+    --proto '=https' --proto-redir '=https' --noproxy '' "$@"
+}
+
+blocked() {
+  status=$(fetch --cacert "$ca" --proxy "$proxy" --location --max-redirs 2 \
+    --output /dev/null --write-out '%{http_connect}' -- "$2" 2>/dev/null) || :
+  [ "$status" = "$denial" ] || fail "$1 did not receive the expected proxy denial"
+  echo "PASS: $1"
+}
+
+case "${1:-}" in
+  allowed)
+    [ "$#" = 6 ] || fail 'usage: probe allowed PROXY CA DOC_URL REPO_URL MODULE_PROXY'
+    proxy=$2 ca=$3
+    if ! doc=$(fetch --cacert "$ca" --proxy "$proxy" --max-filesize 1024 -- "$4") ||
+       [ "$doc" != BASECAMP_EGRESS_DOC ]; then
+      fail 'documentation marker'
+    fi
+    echo 'PASS: curl retrieved the fixture documentation'
+    if ! refs=$(clean git -c http.proxy="$proxy" -c http.sslCAInfo="$ca" \
+        -c http.followRedirects=false -c credential.helper= ls-remote --exit-code -- "$5" refs/heads/main) ||
+       [ "$refs" != "$(printf '0123456789abcdef0123456789abcdef01234567\trefs/heads/main')" ]; then
+      fail 'Git fixture ref'
+    fi
+    echo 'PASS: Git read the fixture repository ref'
+    # Only the synthetic registry uses a private CA and no upstream sumdb.
+    case "$6" in
+      *[,\|]*) fail 'use exactly one synthetic module registry' ;;
+      http://*|https://*) ;;
+      *) fail 'expected an HTTP(S) fixture registry' ;;
+    esac
+    if ! (cd "$scratch" && clean env HTTPS_PROXY="$proxy" HTTP_PROXY="$proxy" SSL_CERT_FILE="$ca" \
+        GOPROXY="$6" GOSUMDB=off GONOPROXY=none GOFLAGS=-modcacherw GOMODCACHE="$scratch/mod" \
+        GOCACHE="$scratch/cache" go mod download -json example.invalid/basecamp-egress-fixture@v1.0.0 \
+        >"$scratch/module.json"); then
+      fail 'module download'
+    fi
+    grep -Fq '"Sum": "h1:' "$scratch/module.json" || fail 'module checksum missing'
+    echo 'PASS: Go downloaded and validated the fixture module archive'
+    ;;
+  denied)
+    [ "$#" -ge 7 ] || fail 'usage: probe denied PROXY CA CONNECT_STATUS DENIED_URL REDIRECT_URL BLOCKED_ADDRESS_URL...'
+    proxy=$2 ca=$3 denial=$4
+    case "$denial" in
+      403|407) ;;
+      *) fail 'expected a CONNECT denial of 403 or 407' ;;
+    esac
+    blocked 'unapproved destination denied' "$5"
+    blocked 'redirect to an unapproved destination denied' "$6"
+    shift 6
+    for url do
+      blocked 'blocked address denied' "$url"
+    done
+    ;;
+  direct)
+    [ "$#" -ge 3 ] || fail 'usage: probe direct CA URL...'
+    ca=$2
+    shift 2
+    for url do
+      if status=$(fetch --cacert "$ca" --proxy '' --output /dev/null \
+        --write-out '%{http_code}' -- "$url" 2>/dev/null); then
+        fail 'direct request reached an origin'
+      else
+        code=$?
+      fi
+      # Exclude unresolved names, certificate errors and HTTP responses from
+      # evidence. Supply known, independently reachable IP URLs for this arm.
+      case "$code:$status" in
+        7:000|28:000) echo 'PASS: direct TCP path unavailable' ;;
+        *) fail 'direct TCP result inconclusive' ;;
+      esac
+    done
+    ;;
+  stopped)
+    [ "$#" = 4 ] || fail 'usage: probe stopped PROXY CA PREVIOUSLY_ALLOWED_URL'
+    if status=$(fetch --cacert "$3" --proxy "$2" --output /dev/null \
+      --write-out '%{http_connect}:%{http_code}' -- "$4" 2>/dev/null); then
+      fail 'request succeeded with the proxy stopped'
+    else
+      code=$?
+    fi
+    case "$code:$status" in
+      7:000:000|28:000:000|52:000:000|56:000:000) echo 'PASS: stopped proxy rejected the request' ;;
+      *) fail 'stopped proxy result inconclusive' ;;
+    esac
+    ;;
+  *) fail 'expected a probe mode of allowed, denied, direct, or stopped' ;;
+esac
