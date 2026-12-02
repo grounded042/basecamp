@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -152,14 +153,19 @@ func rejectOfflineOperation(scratch string) error {
 		return err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	if _, err := conn.Write([]byte{'W'}); err != nil {
+		return err
+	}
+	// Tart waits for both sides of its streams to finish. Close the request
+	// side so the guest's close can propagate to the reader.
+	if err := conn.(*net.UnixConn).CloseWrite(); err != nil {
 		return err
 	}
 	var reply [1]byte
 	n, err := conn.Read(reply[:])
 	if n != 0 || !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-		return errors.New("research vsock did not reject the offline executor operation")
+		return fmt.Errorf("research vsock rejection returned %d bytes and error %v", n, err)
 	}
 	return nil
 }
