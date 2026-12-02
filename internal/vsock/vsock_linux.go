@@ -1,4 +1,5 @@
-package main
+// Package vsock listens on Tart's host-initiated guest control port.
+package vsock
 
 import (
 	"errors"
@@ -7,7 +8,7 @@ import (
 	"unsafe"
 )
 
-// Linux sockaddr_vm, from linux/vm_sockets.h. Tart 2.37.0 forwards its
+// Linux sockaddr_vm, from linux/vm_sockets.h. Tart 2.40.1 forwards its
 // private host control socket to guest port 8080.
 type vmAddress struct {
 	family uint16
@@ -19,7 +20,7 @@ type vmAddress struct {
 
 const afVsock = 40
 
-func listenVSock() (*os.File, error) {
+func Listen() (*os.File, error) {
 	fd, err := syscall.Socket(afVsock, syscall.SOCK_STREAM|syscall.SOCK_NONBLOCK|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -36,7 +37,7 @@ func listenVSock() (*os.File, error) {
 	return os.NewFile(uintptr(fd), "guest vsock listener"), nil
 }
 
-func acceptHost(listener *os.File) (*os.File, error) {
+func AcceptHost(listener *os.File) (*os.File, error) {
 	raw, err := listener.SyscallConn()
 	if err != nil {
 		return nil, err
@@ -58,9 +59,9 @@ func acceptHost(listener *os.File) (*os.File, error) {
 	}
 	if peer.family != afVsock || peer.cid != 2 {
 		syscall.Close(int(fd))
-		return nil, errNonHost
+		return nil, ErrNonHost
 	}
 	return os.NewFile(fd, "host vsock connection"), nil
 }
 
-var errNonHost = errors.New("vsock peer is outside the host boundary")
+var ErrNonHost = errors.New("vsock peer is outside the host boundary")

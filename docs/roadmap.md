@@ -8,7 +8,7 @@ Run a secure software factory from the phone. The owner submits tasks, checks th
 
 ## Current position
 
-The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. Policy-controlled outbound networking is the current milestone. The `curl`, Git, and Go probes passed against a synthetic loopback fixture on 2026-12-01. A proxy pin and the scope of HTTPS enforcement still need owner approval before a Tart trial. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress trial plan](worker-egress.md)
+The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The owner approved the CONNECT-only Smokescreen trial for public research on 2026-12-02. Nix built the pinned proxy and the host policy tests passed. The separate ARM64 research image build, Tart runtime tests, and unattended public retrieval remain open. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress verification](worker-egress.md#verification-status)
 
 ## Verified Rex pilot
 
@@ -78,7 +78,7 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 
 ## Current implementation priorities
 
-1. Add general-purpose, policy-controlled outbound networking through one HTTPS proxy for standard clients. Review the candidate and the scope of HTTPS enforcement, then build a separate synthetic worker trial over vsock with the Ethernet discard attachment. Verify default deny, private and routed address blocks, DNS, redirects, direct bypass, and bounded fail-closed behavior with external observations before real workloads. Preserve the offline profile and its credential gates. Keep the Softnet tests, pin reconciliation, privilege review, and rollback requirements for any future guest IP network. [Egress trial plan](worker-egress.md)
+1. Finish the public-only Smokescreen trial over vsock and the Ethernet discard attachment. Run the separate ARM64 research image, verify the transport, direct bypass and fail-closed cleanup, then demonstrate one unattended public document and Git retrieval job. Keep private source and credentials in the offline profile. A CONNECT allowlist permits a destination socket, including other origins served on a shared address. Enforce stricter HTTPS origin or operation policy before considering private workloads. Keep the Softnet tests, pin reconciliation, privilege review, and rollback requirements for any future guest IP network. [Egress trial runbook](worker-egress.md)
 2. Create and enroll the official private Basecamp GitHub App for the first owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment) and reconcile the recorded pilot requests with account usage. Use Rex to launch a task, check status, cancel if needed, and open its draft on the phone. Start with the existing terminal and add a fixed-policy Rex action if that improves the workflow. Verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
 3. Resume the deferred orchestration research before selecting a workflow engine or building persistent orchestration. Keep the existing bounded batch workflow until there is evidence for new scheduling or recovery infrastructure.
 

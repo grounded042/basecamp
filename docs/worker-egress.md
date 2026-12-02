@@ -1,17 +1,17 @@
 # Policy-controlled worker egress
 
-Basecamp's existing jobs run offline. The proposed trial adds one anonymous HTTPS proxy to a separate disposable worker profile. The owner would select destinations once in private standing project policy. Tools such as `curl`, Git over HTTPS, and Go's module client would use the same proxy. GitHub publishing and model inference would continue through their existing host-side paths with separate credentials.
+Basecamp's existing jobs run offline. The public-research trial adds one anonymous HTTPS proxy to a separate disposable worker profile. The owner selects destinations once in private standing policy. Standard clients use the same proxy. The first research job downloads documents with `curl` and clones public repositories with Git over HTTPS. This CLI has no private source, model, publishing, shell command, or credential input.
 
 ## Proxy and transport review
 
 | Option | Assessment |
 | --- | --- |
-| Stripe Smokescreen | First candidate for a CONNECT-only trial. The stable v1.0.1 release offers enforcing hostname ACLs, resolved-address rules, a host self-connection guard, and bounded CONNECT concurrency. Review and pin the release and its provenance before adoption. Independently constrain methods, ports, and total job bytes if the chosen proxy configuration cannot enforce them. [Release](https://github.com/stripe/smokescreen/releases/tag/v1.0.1) · [Pinned proxy source](https://github.com/stripe/smokescreen/blob/v1.0.1/pkg/smokescreen/smokescreen.go) |
+| Stripe Smokescreen | The owner approved v1.0.1 for the CONNECT-only trial. Nix verifies the upstream ARM64 Darwin archive hash, and Basecamp verifies the unpacked executable hash before launch. Smokescreen enforces its independent hostname ACL and resolved-address rules and dials the checked address. Basecamp constrains the initial CONNECT method and port, total bytes, and byte rate. [Published checksums](https://github.com/stripe/smokescreen/releases/expanded_assets/v1.0.1) · [Pinned proxy source](https://github.com/stripe/smokescreen/blob/v1.0.1/pkg/smokescreen/smokescreen.go) |
 | Tinyproxy | Smaller forward proxy with hostname filtering and CONNECT port constraints. Its documented configuration leaves resolved-address controls to a separate trusted network filter. [Configuration reference](https://github.com/tinyproxy/tinyproxy/blob/master/docs/man5/tinyproxy.conf.txt.in) |
 | Squid | Supports destination, port, and method ACLs. Its SSL Bump mode is an option if the owner requires enforcement of HTTPS request origins and methods. It adds a TLS inspection boundary, a disposable guest CA, and upstream certificate validation that must be tested. [ACL reference](https://www.squid-cache.org/Doc/config/acl/) · [TLS inspection reference](https://www.squid-cache.org/Doc/config/ssl_bump/) |
 | Envoy | Supports dynamic forward proxying. Envoy's guidance calls for a separate network firewall and default-deny RBAC against private-address access. Its configuration and isolation footprint are larger for this trial. [Security guidance](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/dynamic_forward_proxy_filter) |
 
-Tart 2.40.1's private Unix control socket opens host-initiated streams to guest vsock port 8080. A separate stream operation could carry a worker's loopback proxy connection back over such a stream. This keeps guest Ethernet on the existing discard attachment and avoids adding a guest-initiated host listener, guest IP, or Softnet privileges. A fresh trial must verify that the bridge is reachable from the executor's command sandbox and that disabling or closing it cannot expose another service. The offline profile keeps the existing control operations. [Pinned Tart control socket](https://github.com/openai/tart/blob/2.40.1/Sources/tart/ControlSocket.swift) · [Existing executor boundary](codex-job.md#isolation-and-failure-handling)
+Tart 2.40.1's private Unix control socket opens host-initiated streams to guest vsock port 8080. The research image has a single proxy stream operation and pairs each stream with a client on guest loopback. Tart uses the existing Ethernet discard attachment. Smokescreen inherits a Unix socket inside a mode-0700 temporary directory. It uses a narrow macOS sandbox, private config, and a filtered environment. The standalone offline executor continues to accept only its original control operations. [Pinned Tart control socket](https://github.com/openai/tart/blob/2.40.1/Sources/tart/ControlSocket.swift) · [Existing executor boundary](codex-job.md#isolation-and-failure-handling)
 
 ```mermaid
 flowchart LR
@@ -55,4 +55,43 @@ Pair the client exit outcomes with observations outside the guest. Set `deny_sta
 | Credential isolation | Give the host broker's parent and synthetic provider different credential canaries. Probe worker environment, filesystem and transport, proxy process access, origin headers and logs, and ensure none of the canaries arrive there. Check that requests with upstream-proxy or credential headers cannot change routing or cause credentials to be added. |
 | Resource limits, broker loss and cleanup | Use a fixture that holds connections open and emits known byte counts. Exhaust each limit, kill the broker mid-transfer, cancel the job, and verify the boundary closes without a second route, leaked worker or socket, or accepted patch. Re-run the offline regression with the same Tart pin. |
 
-The client probes and proxy review are the first slice. Approve the proxy dependency and hostname policy semantics before implementing the Tart trial. Keep real workloads offline until the exact trial image and pins pass the runtime checks above.
+## Run the public-research trial
+
+Build `.#smokescreen` through Nix. Build `.#packages.aarch64-linux.worker-research-image` through the reviewed ARM64 builder and record the raw image's SHA-256. The research image is separate from the existing offline mock and Codex images. [Builder procedure](worker-image.md)
+
+Set up a mode-`0600` policy owned by the operator. The `private_routes` list must include any privately routed, globally numbered prefixes on that Mac. The broker blocks all IPv6 in this profile. Its audit log can contain host interface addresses and belongs in a private directory.
+
+```json
+{
+  "scope": "public-research",
+  "allowed_hosts": ["github.com", "go.dev"],
+  "private_routes": [],
+  "limits": {"connections": 2, "bytes": 4194304, "bytes_per_second": 524288},
+  "plan": {
+    "documents": ["https://go.dev/doc/modules/managing-dependencies"],
+    "repositories": ["https://github.com/octocat/Hello-World.git", "https://github.com/octocat/Spoon-Knife.git"]
+  }
+}
+```
+
+Run the broker tests with the exact Nix executable, a reachable public IPv4 TCP/443 canary, and a public HTTPS DNS canary. The test DNS server gives changing addresses to the same approved name. The separate client fixture demonstrates the shared-IP limitation using two origins served by one TLS listener. Then run the Tart tests with the exact image and digest before running the public job.
+
+```sh
+BASECAMP_SMOKESCREEN="$smokescreen/bin/smokescreen" \
+BASECAMP_PUBLIC_CANARY_IP=1.1.1.1 BASECAMP_PUBLIC_CANARY_HOST=go.dev \
+  go test -race -count=1 -v ./internal/egress ./tests/egress
+
+BASECAMP_RESEARCH_IMAGE="$research_image" BASECAMP_RESEARCH_SHA256="$research_sha256" \
+BASECAMP_TART="$tart/bin/tart" go test -race -count=1 -v ./cmd/basecamp -run '^TestLiveResearchTransport$'
+
+PATH="$tart/bin:$PATH" "$basecamp" research -policy "$policy" -audit "$new_audit_log" \
+  -smokescreen "$smokescreen/bin/smokescreen" -image "$research_image" -image-sha256 "$research_sha256" </dev/null
+```
+
+The command prints a bounded JSON report with document hashes and sizes and the cloned repository tips. The downloaded bytes and bare repositories stay inside the disposable worker. Git clones without a checkout and the job never runs downloaded code.
+
+## Verification status
+
+On 2026-12-02, the Nix-built Smokescreen executable matched the release archive and passed the host-side proxy tests. The controlled DNS tests observed a reachable public address followed by denied host loopback, private, link-local, tailnet-range, operator-denied, and IPv6 addresses for the same name. Unapproved names were rejected before DNS. The host resolver also produced a working CONNECT to `go.dev`. Two concurrent tunnels succeeded, the third returned `429`, and stopping the broker closed an established tunnel and prevented new ones. The tests passed canonical CONNECT handling, aggregate byte and rate limits, rejection of reads of a synthetic credential outside the broker sandbox, and the synthetic shared-IP example.
+
+The full Go race suite, `go vet`, and both ARM64 guest binary cross-builds passed. The existing offline image passed a live, synthetic Codex job in Tart with the expected patch and teardown. The new research image evaluated, but the unprivileged build stopped on the Darwin/Linux platform mismatch. The staged build requires the existing trusted ARM64 builder. Guest direct IPv4, IPv6, and tailnet TCP probes must pass before the research service opens the relay. The research image, those live VM probes, the transport and cleanup tests, and unattended public retrieval still await the ARM64 build. Host-side policy tests and the prior offline VM regression do not establish the new worker's runtime boundary.

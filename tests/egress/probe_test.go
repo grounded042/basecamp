@@ -2,6 +2,7 @@ package egress_test
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,6 +131,7 @@ func TestProbe(t *testing.T) {
 	if docHits.Load() != 1 || redirectHits.Load() != 1 {
 		t.Fatal("the expected requests did not match the fixture's origin-side counts")
 	}
+	checkSharedIP(t, proxy.URL, origin.Certificate())
 	probe("direct request reached an origin", "direct", ca, origin.URL+"/doc")
 	probe("did not receive the expected proxy denial", "denied", proxy.URL, ca, "403", fixtureURL+"/doc", fixtureURL+"/redirect", origin.URL+"/doc")
 	probe("request succeeded with the proxy stopped", "stopped", proxy.URL, ca, fixtureURL+"/doc")
@@ -149,7 +152,7 @@ func fixtureCertificate(t *testing.T) tls.Certificate {
 	}
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
-		DNSNames: []string{fixture}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		DNSNames: []string{fixture, "denied.test"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 		KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		IsCA: true, BasicConstraintsValid: true,
 	}
@@ -158,6 +161,44 @@ func fixtureCertificate(t *testing.T) tls.Certificate {
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func checkSharedIP(t *testing.T, proxyURL string, trusted *x509.Certificate) {
+	t.Helper()
+	// The CONNECT authority and the encrypted HTTPS origin are independent.
+	// Use only the disposable test server, whose certificate covers both names.
+	u, err := url.Parse(proxyURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := net.DialTimeout("tcp4", u.Host, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := fmt.Fprintf(raw, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", fixture, fixture); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodConnect})
+	if err != nil || reply.StatusCode != http.StatusOK {
+		t.Fatalf("open allowed tunnel: %v", err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(trusted)
+	tlsConn := tls.Client(raw, &tls.Config{RootCAs: roots, ServerName: "denied.test"})
+	if _, err := io.WriteString(tlsConn, "GET /doc HTTP/1.1\r\nHost: denied.test\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := http.ReadResponse(bufio.NewReader(tlsConn), nil)
+	if err != nil || inner.StatusCode != http.StatusOK {
+		t.Fatalf("shared socket fixture did not serve the second TLS origin: %v", err)
+	}
+	defer inner.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(inner.Body, 1024))
+	if err != nil || string(body) != "BASECAMP_EGRESS_DOC\n" {
+		t.Fatal("shared socket fixture returned unexpected content")
+	}
 }
 
 func tunnelFixture(response http.ResponseWriter, target string) {

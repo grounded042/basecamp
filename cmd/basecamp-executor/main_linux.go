@@ -18,6 +18,7 @@ import (
 	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/guestrepo"
 	"github.com/grounded042/basecamp/internal/remotewire"
+	"github.com/grounded042/basecamp/internal/vsock"
 )
 
 const endpoint = "127.0.0.1:43191"
@@ -88,7 +89,7 @@ func run(git, executor, shell string) error {
 	if err := ready(ctx, exited); err != nil {
 		return err
 	}
-	listener, err := listenVSock()
+	listener, err := vsock.Listen()
 	if err != nil {
 		return err
 	}
@@ -155,8 +156,8 @@ func serve(ctx context.Context, listener *os.File, finished chan struct{}) error
 	var finishOnce sync.Once
 	defer clients.Wait()
 	for {
-		conn, err := acceptHost(listener)
-		if errors.Is(err, errNonHost) {
+		conn, err := vsock.AcceptHost(listener)
+		if errors.Is(err, vsock.ErrNonHost) {
 			continue
 		}
 		if err != nil {

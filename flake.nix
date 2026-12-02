@@ -24,6 +24,9 @@
     workerCodex = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-codex.nix];
     };
+    workerResearch = nixpkgs.lib.nixosSystem {
+      modules = [./nix/worker-research.nix];
+    };
     tartOffline = pkgs.tart.overrideAttrs (final: _: {
       version = "2.40.1";
       src = pkgs.fetchurl {
@@ -54,6 +57,21 @@
     packages.${system} = {
       tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
+      smokescreen = pkgs.stdenvNoCC.mkDerivation {
+        pname = "smokescreen";
+        version = "1.0.1";
+        src = pkgs.fetchurl {
+          url = "https://github.com/stripe/smokescreen/releases/download/v1.0.1/smokescreen_v1.0.1_darwin_arm64.tar.gz";
+          hash = "sha256-l422sCnnh496MqiHdHv7pi5guAP4tOaeyYg4xGy9C0M=";
+        };
+        dontBuild = true;
+        dontStrip = true;
+        installPhase = ''
+          install -Dm0555 smokescreen "$out/bin/smokescreen"
+          install -Dm0444 LICENSE.txt "$out/share/licenses/smokescreen/LICENSE.txt"
+        '';
+        meta.license = pkgs.lib.licenses.mit;
+      };
       softnet-bootpd =
         pkgs.runCommandCC "basecamp-softnet-bootpd" {
           nativeBuildInputs = [pkgs.swift];
@@ -69,10 +87,12 @@
       worker-network-test-image = workerNetworkTest.config.system.build.image;
       worker-job-image = workerJob.config.system.build.image;
       worker-codex-image = workerCodex.config.system.build.image;
+      worker-research-image = workerResearch.config.system.build.image;
     };
     nixosConfigurations.worker-smoke = workerSmoke;
     nixosConfigurations.worker-network-test = workerNetworkTest;
     nixosConfigurations.worker-job = workerJob;
     nixosConfigurations.worker-codex = workerCodex;
+    nixosConfigurations.worker-research = workerResearch;
   };
 }

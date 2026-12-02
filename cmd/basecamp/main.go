@@ -46,10 +46,12 @@ func run(ctx context.Context, args []string) error {
 			return runUnattended(ctx, args[1:])
 		case "subscription":
 			return runSubscription(ctx, args[1:])
+		case "research":
+			return runResearch(ctx, args[1:])
 		}
 	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
-		return errors.New("usage: basecamp {run|publish|draft-pr|unattended|subscription} -help")
+		return errors.New("usage: basecamp {run|publish|draft-pr|unattended|subscription|research} -help")
 	}
 	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
 	var draft *draftOptions

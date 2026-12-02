@@ -26,7 +26,7 @@
       fileset = lib.fileset.unions [
         ../go.mod
         ../cmd/basecamp-executor/main_linux.go
-        ../cmd/basecamp-executor/vsock_linux.go
+        ../internal/vsock/vsock_linux.go
         ../internal/diskio/disk.go
         ../internal/gitinput/source.go
         ../internal/guestrepo/repo.go
