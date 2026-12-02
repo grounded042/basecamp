@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -110,6 +111,9 @@ func TestLiveResearchTransport(t *testing.T) {
 				if name == "relay-loss" {
 					return lost
 				}
+				if err := rejectOfflineOperation(scratch); err != nil {
+					return err
+				}
 				_, err := io.WriteString(conn, "HTTP/1.1 407 Denied\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				return err
 			}}, job.Request{})
@@ -118,6 +122,9 @@ func TestLiveResearchTransport(t *testing.T) {
 			}
 			if name == "relay-loss" && (!errors.Is(err, lost) || report != nil) {
 				t.Fatalf("relay loss returned report=%t, error=%v", report != nil, err)
+			}
+			if name == "denied" && err != nil {
+				t.Fatalf("denial or vsock isolation check failed: %v", err)
 			}
 			var result []research.Result
 			if research.Read(bytes.NewReader(report), &result) == nil {
@@ -128,6 +135,33 @@ func TestLiveResearchTransport(t *testing.T) {
 			}
 		})
 	}
+}
+
+func rejectOfflineOperation(scratch string) error {
+	workers, err := filepath.Glob(filepath.Join(scratch, "basecamp-job-*"))
+	if err != nil || len(workers) != 1 {
+		return errors.New("could not identify the private Tart directory")
+	}
+	info, err := os.Stat(workers[0])
+	if err != nil || info.Mode().Perm() != 0o700 {
+		return errors.New("Tart control socket is outside a mode-0700 directory")
+	}
+	path := filepath.Join(workers[0], "tart", "vms", "basecamp-job", "control.sock")
+	conn, err := net.DialTimeout("unix", path, time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Write([]byte{'W'}); err != nil {
+		return err
+	}
+	var reply [1]byte
+	n, err := conn.Read(reply[:])
+	if n != 0 || !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		return errors.New("research vsock did not reject the offline executor operation")
+	}
+	return nil
 }
 
 func TestCheckResearchReport(t *testing.T) {

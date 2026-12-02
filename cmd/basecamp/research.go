@@ -95,17 +95,17 @@ func runResearch(ctx context.Context, args []string) error {
 		err = errors.Join(err, errors.New("Smokescreen exited during research"))
 	default:
 	}
+	var report []research.Result
 	err = errors.Join(err, context.Cause(jobCtx))
+	if err == nil {
+		err = research.Read(bytes.NewReader(results), &report)
+		if err == nil {
+			err = checkResearchReport(policy.Plan, report)
+		}
+	}
 	if err != nil {
 		log.Error("public research failed", "charged_bytes", gate.Bytes())
-		return err
-	}
-	var report []research.Result
-	if err := research.Read(bytes.NewReader(results), &report); err != nil {
-		return err
-	}
-	if err := checkResearchReport(policy.Plan, report); err != nil {
-		return err
+		return errors.Join(err, audit.Sync())
 	}
 	log.Info("public research completed", "charged_bytes", gate.Bytes(), "documents", len(policy.Plan.Documents),
 		"repositories", len(policy.Plan.Repositories))

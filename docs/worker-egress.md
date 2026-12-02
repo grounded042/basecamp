@@ -29,7 +29,7 @@ An ordinary CONNECT proxy checks the requested hostname and the socket it dials.
 - Use an owner-private, default-deny policy with finite, exact public hostnames, a job deadline, concurrent tunnel and total traffic limits, and TCP port 443 only. Keep the test mode explicitly synthetic. Reject malformed policy, wildcard hosts, raw IP authorities, unexpected ports, plaintext forwarding, and caller-selected upstream proxies.
 - Resolve only approved names on the host and dial a checked address. Deny loopback, link-local, private and shared ranges, tailnet, the host's own addresses, IPv6 transition and mapped forms as applicable, and any owner-defined private routes using globally numbered space. Do not allow a second unchecked lookup. A first trial can limit forwarding to IPv4 while the denial tests exercise IPv6 and mixed DNS answers.
 - Use a per-job proxy and private relay endpoint. Start the broker with a minimal environment and no access to credential files or host control sockets. Use no TLS client certificates or upstream authentication. Keep a record of policy decisions, address classes, bytes, and lifecycle outcomes. Omit request bodies, URL paths and queries, and authorization data. Keep policy, audit output, and fixture destinations outside the public repository when they contain private details.
-- Refuse job startup if policy, proxy, or relay startup fails. If the broker dies, close active streams, stop the job and suppress its patch. Enforce job cancellation, time, and byte bounds at the trusted boundary. Verify worker, proxy, and socket cleanup in each case. Keep the existing discard attachment even during failures.
+- Refuse job startup if policy, proxy, or relay startup fails. If the broker dies, close active streams, stop the job and suppress its report. Enforce job cancellation, time, and byte bounds at the trusted boundary. Verify worker, proxy, and socket cleanup in each case. Keep the existing discard attachment even during failures.
 
 ## Repeatable checks
 
@@ -68,7 +68,7 @@ Set up a mode-`0600` policy owned by the operator. The `private_routes` list mus
   "private_routes": [],
   "limits": {"connections": 2, "bytes": 4194304, "bytes_per_second": 524288},
   "plan": {
-    "documents": ["https://go.dev/doc/modules/managing-dependencies"],
+    "documents": ["https://go.dev/", "https://go.dev/doc/modules/managing-dependencies"],
     "repositories": ["https://github.com/octocat/Hello-World.git", "https://github.com/octocat/Spoon-Knife.git"]
   }
 }
@@ -84,9 +84,19 @@ BASECAMP_PUBLIC_CANARY_IP=1.1.1.1 BASECAMP_PUBLIC_CANARY_HOST=go.dev \
 BASECAMP_RESEARCH_IMAGE="$research_image" BASECAMP_RESEARCH_SHA256="$research_sha256" \
 BASECAMP_TART="$tart/bin/tart" go test -race -count=1 -v ./cmd/basecamp -run '^TestLiveResearchTransport$'
 
+go build -o "$basecamp" ./cmd/basecamp
+BASECAMP_RESEARCH_IMAGE="$research_image" BASECAMP_RESEARCH_SHA256="$research_sha256" \
+BASECAMP_TART="$tart/bin/tart" BASECAMP_RESEARCH_CLI="$basecamp" \
+BASECAMP_SMOKESCREEN="$smokescreen/bin/smokescreen" \
+  go test -race -count=1 -v ./cmd/basecamp -run '^TestLivePublicResearch$'
+
 PATH="$tart/bin:$PATH" "$basecamp" research -policy "$policy" -audit "$new_audit_log" \
   -smokescreen "$smokescreen/bin/smokescreen" -image "$research_image" -image-sha256 "$research_sha256" </dev/null
+
+printf '%s  %s\n' "$research_sha256" "$research_image" | shasum -a 256 -c -
 ```
+
+The transport test checks direct route denial at guest startup, reaches the synthetic proxy over vsock, checks the private socket directory, rejects the offline executor operation, and tests relay loss. The public-job suite runs with stdin closed. It exhausts a 1 KiB budget, stops the actual Smokescreen child after a permitted CONNECT, then retrieves a website, documentation, and two public Git repositories. It checks teardown, private JSONL audit records, charged bytes, and the configured pacing bound. All cases use the same reviewed research image and Tart version.
 
 The command prints a bounded JSON report with document hashes and sizes and the cloned repository tips. The downloaded bytes and bare repositories stay inside the disposable worker. Git clones without a checkout and the job never runs downloaded code.
 
@@ -95,3 +105,7 @@ The command prints a bounded JSON report with document hashes and sizes and the 
 On 2026-12-02, the Nix-built Smokescreen executable matched the release archive and passed the host-side proxy tests. The controlled DNS tests observed a reachable public address followed by denied host loopback, private, link-local, tailnet-range, operator-denied, and IPv6 addresses for the same name. Unapproved names were rejected before DNS. The host resolver also produced a working CONNECT to `go.dev`. Two concurrent tunnels succeeded, the third returned `429`, and stopping the broker closed an established tunnel and prevented new ones. The tests passed canonical CONNECT handling, aggregate byte and rate limits, rejection of reads of a synthetic credential outside the broker sandbox, and the synthetic shared-IP example.
 
 The full Go race suite, `go vet`, and both ARM64 guest binary cross-builds passed. The existing offline image passed a live, synthetic Codex job in Tart with the expected patch and teardown. The new research image evaluated, but the unprivileged build stopped on the Darwin/Linux platform mismatch. The staged build requires the existing trusted ARM64 builder. Guest direct IPv4, IPv6, and tailnet TCP probes must pass before the research service opens the relay. The research image, those live VM probes, the transport and cleanup tests, and unattended public retrieval still await the ARM64 build. Host-side policy tests and the prior offline VM regression do not establish the new worker's runtime boundary.
+
+The CLI preflight was rerun without an image. It returned no report, recorded a mode-0600 JSONL failure with zero charged bytes, and removed the broker's private directory. Smokescreen's unstructured metrics-disabled notice is kept out of the audit. The image-dependent tests skip until the reviewed image and its digest are supplied.
+
+A disposable control boot used Tart 2.40.1, the Ethernet discard attachment, and the existing diagnostic image with the reviewed vsock canary. A host-initiated connection echoed the exact canary token. Guest-initiated connections to host CID 2 port 8080 returned `ECONNRESET` before and after the echo. The stop wait needed a separate cleanup command, which deleted the VM, verified that its private inventory was empty, and rechecked the original image's SHA-256. This establishes the direction check for that tuple and Tart pin. The research image's direct probes and operation rejection still require its own boot. [Diagnostic probe](../tests/softnet/vsock-probe.c)

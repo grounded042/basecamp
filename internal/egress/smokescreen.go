@@ -121,7 +121,9 @@ func start(ctx context.Context, executable, dir string, hosts map[string]bool, d
 	cmd.Env = []string{"HOME=" + dir, "TMPDIR=" + dir, "GODEBUG=netdns=go",
 		"EINHORN_MASTER_PID=" + strconv.Itoa(os.Getpid()), "EINHORN_FD_COUNT=1", "EINHORN_FD_0=3", "EINHORN_SOCK_PATH=" + ack.Addr().String()}
 	cmd.ExtraFiles = []*os.File{fd}
-	cmd.Stdout, cmd.Stderr = audit, audit
+	// Structured decisions go to stderr. The CLI emits a plain-text
+	// metrics-disabled notice on stdout, separate from the job audit.
+	cmd.Stderr = audit
 	if err := cmd.Start(); err != nil {
 		stop()
 		return nil, err

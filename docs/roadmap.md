@@ -8,7 +8,7 @@ Run a secure software factory from the phone. The owner submits tasks, checks th
 
 ## Current position
 
-The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The owner approved the CONNECT-only Smokescreen trial for public research on 2026-12-02. Nix built the pinned proxy and the host policy tests passed. The separate ARM64 research image build, Tart runtime tests, and unattended public retrieval remain open. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress verification](worker-egress.md#verification-status)
+The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The owner approved the CONNECT-only Smokescreen trial for public research on 2026-12-02. Host policy tests and failure audit verification passed. A live diagnostic boot verified the vsock direction on Tart 2.40.1 with discarded Ethernet. The ARM64 research image build, exact-image bypass and failure tests, and unattended public retrieval remain open. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress verification](worker-egress.md#verification-status)
 
 ## Verified Rex pilot
 
