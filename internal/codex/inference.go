@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	maxInferenceRequests = 3
-	maxInferenceInput    = 256 << 10
-	maxInferenceOutput   = 1 << 20
-	inferencePath        = "/v1/responses"
+	// SubscriptionRequestLimit is the per-job inference attempt ceiling.
+	SubscriptionRequestLimit = 3
+	maxInferenceInput        = 256 << 10
+	maxInferenceOutput       = 1 << 20
+	inferencePath            = "/v1/responses"
 )
 
 type inference struct {
@@ -55,7 +56,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.mu.Lock()
-	if g.failure != nil || g.started >= maxInferenceRequests || g.active {
+	if g.failure != nil || g.started >= SubscriptionRequestLimit || g.active {
 		g.mu.Unlock()
 		g.fail(errors.New("subscription inference limit reached"))
 		http.Error(w, "inference unavailable", http.StatusTooManyRequests)
@@ -243,7 +244,7 @@ func (g *inference) result(audit io.Writer) error {
 	defer g.mu.Unlock()
 	if audit != nil {
 		if _, err := fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (limit %d).\n",
-			g.started, g.finished, maxInferenceRequests); err != nil {
+			g.started, g.finished, SubscriptionRequestLimit); err != nil {
 			return errors.New("cannot record subscription inference usage")
 		}
 	}

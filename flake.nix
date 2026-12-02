@@ -27,6 +27,20 @@
     workerResearch = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-research.nix];
     };
+    basecamp = pkgs.buildGoModule {
+      pname = "basecamp";
+      version = "0.1.0";
+      src = pkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = pkgs.lib.fileset.unions [./go.mod ./go.sum ./cmd ./internal];
+      };
+      vendorHash = "sha256-MUbmbjsM04D/rBF9ifcATLMLi4gVe/V8ei5KaxTv/Pw=";
+      subPackages = ["cmd/basecamp"];
+      env.CGO_ENABLED = "0";
+      # The standalone tests bind sockets and exercise macOS sandboxing.
+      doCheck = false;
+      meta.mainProgram = "basecamp";
+    };
     tartOffline = pkgs.tart.overrideAttrs (final: _: {
       version = "2.40.1";
       src = pkgs.fetchurl {
@@ -49,12 +63,14 @@
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;
     };
+    darwinModules.control = import ./nix/darwin-control.nix basecamp;
     darwinModules.softnet-isolation = import ./nix/darwin-softnet-isolation.nix {
       inherit (pkgs) tart;
       softnet = softnetIsolation;
     };
 
     packages.${system} = {
+      inherit basecamp;
       tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
       smokescreen = pkgs.stdenvNoCC.mkDerivation {

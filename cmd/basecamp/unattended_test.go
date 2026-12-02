@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,6 +139,7 @@ func TestLiveStandingDraft(t *testing.T) {
 	}
 	// This publisher fixture validates the host handoff. The internal/publish
 	// suite separately exercises real publisher policy against synthetic GitHub.
+	const jobID = "2798f69adf504223ac36a436"
 	publisher, received := filepath.Join(dir, "publisher"), filepath.Join(dir, "received.patch")
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
@@ -149,11 +151,14 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -base) test "$2" = %q ;;
     -repo) test "$2" = 'owner/repo' ;;
+    -job-id) test "$2" = %q ;;
     -patch) /bin/cat "$2" > %q ;;
     -patch-sha256) sum=$(/usr/bin/shasum -a 256 %q); test "${sum%%%% *}" = "$2" ;;
   esac
   shift 2
-done`, base, received, received)
+done
+printf 'Draft pull request https://github.com/owner/repo/pull/9\n'
+`, base, jobID, received, received)
 	if err := os.WriteFile(publisher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -163,8 +168,20 @@ done`, base, received, received)
 		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
 		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"}}
-	if err := p.execute(ctx, dir, "Exercise the offline synthetic model", nil, codex.Agent{Binary: native}); err != nil {
+	var output draftOutput
+	var progress []string
+	if err := p.executeJob(ctx, dir, "Exercise the offline synthetic model", nil, codex.Agent{Binary: native},
+		standingExecution{id: jobID, output: &output, audit: io.Discard, status: func(event string) error {
+			progress = append(progress, event)
+			return nil
+		}}); err != nil {
 		t.Fatal(err)
+	}
+	if receipt := output.review(p.Repository); receipt == nil || receipt.URL != "https://github.com/owner/repo/pull/9" || len(progress) != 2 {
+		t.Fatal("standing execution did not return the draft receipt and progress")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "attempt-"+jobID)); err != nil {
+		t.Fatal("standing execution did not charge the same job ID")
 	}
 	patch, err := os.ReadFile(received)
 	if err != nil || !bytes.Contains(patch, []byte("+BASECAMP_GUEST_SHELL_OK")) || !bytes.Contains(patch, []byte("+BASECAMP_GUEST_PATCH_OK")) {

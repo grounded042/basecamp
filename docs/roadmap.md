@@ -8,7 +8,7 @@ Run a secure software factory from the phone. The owner submits tasks, checks th
 
 ## Current position
 
-The offline runner, supervised publishing, and live unattended Rex pilot are verified. From Rex the owner launched two real ChatGPT jobs under one standing policy and one enrollment. The jobs opened protected draft PRs without a prompt between tasks. The separate public-research worker also passed its CONNECT-only trial on 2026-12-02. Tart verified direct-path denial, the private vsock transport, and teardown after broker loss and budget exhaustion. The unattended job retrieved a public website, documentation, and two Git repositories within its audited limits. [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress verification](worker-egress.md#verification-status)
+The offline runner, supervised publishing, live unattended Rex pilot, and separate public-only CONNECT worker are verified. The project control server is now implemented and demonstrated with mock jobs. Its optional Rex action uses the same local CLI. The nix-darwin service and live standing execution through the daemon remain subject to an owner-reviewed rollout. [Control server](control.md) · [Rex pilot evidence](unattended.md#live-rex-pilot) · [Egress verification](worker-egress.md#verification-status)
 
 ## Verified Rex pilot
 
@@ -79,8 +79,9 @@ Remove the exception once OpenAI confirms the header is restored and a separatel
 
 ## Current implementation priorities
 
-1. Create and enroll the official private Basecamp GitHub App for the first owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment) and reconcile the recorded pilot requests with account usage. Use Rex to launch a task, check status, cancel if needed, and open its draft on the phone. Start with the existing terminal and add a fixed-policy Rex action if that improves the workflow. Verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
-2. Resume the deferred orchestration research before selecting a workflow engine or building persistent orchestration. Keep the existing bounded batch workflow until there is evidence for new scheduling or recovery infrastructure.
+1. Review the opt-in nix-darwin control service and try the mock workflow from the owner's phone through Rex. Keep the daemon in mock-only mode until the first live standing job is separately approved. [Control runbook](control.md)
+2. Create and enroll the official private Basecamp GitHub App for the first owner-approved repository. Prepare the [GitHub App enrollment command](#github-app-enrollment), reconcile pilot usage, and verify live session renewal and Keychain recovery after logout or reboot before enabling standing production access.
+3. Resume the deferred Gas City, Symphony, Attractor, and OpenHands SDK evaluations before selecting a workflow engine or adding multi-step orchestration. Keep one job at a time in the control server until there is evidence for more scheduling or recovery infrastructure.
 
 Keep CONNECT egress limited to anonymous public research. A CONNECT allowlist permits a destination socket, including other origins served on a shared address. The offline profile remains the path for private source and credentials. Keep the Softnet tests, pin reconciliation, privilege review, and rollback requirements for any future guest IP network. [Egress trial runbook](worker-egress.md)
 
@@ -92,11 +93,11 @@ The Mac's dedicated Keychain holds the renewable SIWC session for this path. The
 
 The live Tart integration exercised the standing policy with a synthetic provider and local publisher fixture. It verified the digest and base handoff, clean teardown, the source canary, and refusal after the budget was spent. A separate standalone `basecamp run` with closed stdin returned a valid unapplied patch and removed its VM. The provider session and publisher each passed their synthetic tests. The later Rex pilot verified two live drafts from the intended remote account. [Verification commands and evidence](unattended.md#verification)
 
-## Future project control from Rex
+## Project control from Rex
 
-When the CLI and workflow evaluations justify durable jobs, design a persistent trusted-host Go daemon with a local Unix socket API. Manage approved projects and their repository, network, and budget policies. Submit and cancel jobs, see live activity and job history, review proposed changes in an inbox that links to draft PRs, and monitor job and provider usage. Record durable job state and recover or clean up interrupted workers after a restart. Owner approval continues to govern permission changes, merging, and deployments.
+The Go daemon and CLI manage persistent projects and jobs over an owner-only Unix socket. The first slice implements registration tied to owner-written profiles, pause and resume, submit, watch, logs, cancel, and a review inbox. Each job records its limits. Standing profiles show the existing attempt ledger and expiry. The daemon reuses the standing runner, patch checks, and enrolled publisher only with explicit startup and project approval. The default mock path exercises the control workflow without issuing provider or GitHub requests. [Control runbook](control.md)
 
-Keep the policy, job lifecycle, persistence, and auditing inside Basecamp. The Basecamp CLI should be able to use the same socket directly. Rex over Tailscale is an optional phone interface to that CLI or API. Use owner-scoped socket permissions, keep the socket outside worker VMs, and preserve an auditable policy boundary regardless of the client. The daemon, API schema, persistence, and Rex interface are future work.
+The mock demonstration registered two projects, rejected submission while paused, completed and canceled jobs, and preserved history and a pending review across restart. A disposable local Rex server ran the optional Lua action and opened project inspection in its session using the same CLI. The reused standing path passed an offline Tart test against a synthetic model and publisher, including the stable attempt and publishing job ID and draft receipt. The owner-facing phone prompt, LaunchAgent activation, live standing credentials under launchd, and automatic reconciliation after a hard stop remain open. A hard stop leaves in-flight jobs interrupted and their projects paused for review. Private-project networking remains deferred, with its existing gates intact. [Verification](control.md#verification)
 
 ## Trusted GitHub publishing milestone
 
@@ -152,7 +153,7 @@ The supervised trial still signs in and revokes each session. Before granting st
 
 ## Pending evaluations
 
-Orchestration research is deferred behind unattended operation and policy-controlled outbound networking. Pinned source and documentation snapshots were staged for a proposed offline research job. The pivot occurred before sign-in or inference, so there is no worker recommendation to review.
+Orchestration research remains deferred while the project control server is rolled out. Pinned source and documentation snapshots were staged for a proposed offline research job. The pivot occurred before sign-in or inference, so there is no worker recommendation to review.
 
 | Candidate | Questions to answer |
 | --- | --- |

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,14 @@ import (
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
+
+const standingWorkerTimeout = 2 * time.Minute
+
+type standingExecution struct {
+	id            string
+	status        func(string) error
+	output, audit io.Writer
+}
 
 type standingPolicy struct {
 	ExpiresAt         time.Time   `json:"expires_at"`
@@ -88,6 +97,11 @@ func runUnattended(ctx context.Context, args []string) error {
 // The optional agent is a test seam. The CLI always uses the enrolled account.
 func (p standingPolicy) execute(ctx context.Context, dir, task string,
 	session func(context.Context, string) (string, error), agent job.Agent) error {
+	return p.executeJob(ctx, dir, task, session, agent, standingExecution{audit: os.Stderr})
+}
+
+func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
+	session func(context.Context, string) (string, error), agent job.Agent, options standingExecution) error {
 	ctx, cancel := context.WithDeadline(ctx, p.ExpiresAt)
 	defer cancel()
 	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeychain, p.GitHubHome} {
@@ -113,11 +127,15 @@ func (p standingPolicy) execute(ctx context.Context, dir, task string,
 	if err != nil {
 		return errors.New("approved source has no committed main ref")
 	}
-	var nonce [12]byte
-	rand.Read(nonce[:])
+	if options.id == "" {
+		var nonce [12]byte
+		rand.Read(nonce[:])
+		options.id = hex.EncodeToString(nonce[:])
+	}
 	d := draftOptions{publisher: p.Publisher, publisherDigest: p.PublisherSHA256, home: p.GitHubHome,
+		stdout: options.output, stderr: options.audit,
 		request: publish.Request{Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
-			Base: strings.TrimSpace(string(base)), JobID: hex.EncodeToString(nonce[:]), AppID: p.AppID,
+			Base: strings.TrimSpace(string(base)), JobID: options.id, AppID: p.AppID,
 			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain, OwnerGH: p.OwnerGH}}
 	if err := d.validate(); err != nil {
 		return err
@@ -135,18 +153,24 @@ func (p standingPolicy) execute(ctx context.Context, dir, task string,
 	if err := reserveAttempt(dir, d.request.JobID, p.MaxAttempts); err != nil {
 		return err
 	}
-	fmt.Printf("Standing job %s against %s\n", d.request.JobID, d.request.Base)
+	if options.status != nil {
+		if err := options.status("Standing attempt charged. Preparing offline worker."); err != nil {
+			return err
+		}
+	} else {
+		fmt.Printf("Standing job %s against %s\n", d.request.JobID, d.request.Base)
+	}
 	if agent == nil {
 		access, err := session(ctx, "access")
 		if err != nil {
 			return err
 		}
-		agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), os.Stderr)
+		agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), options.audit)
 		if err != nil {
 			return err
 		}
 	}
-	jobCtx, stopJob := context.WithTimeout(ctx, 2*time.Minute)
+	jobCtx, stopJob := context.WithTimeout(ctx, standingWorkerTimeout)
 	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}, agent,
 		job.Request{Source: source, Task: task})
 	err = errors.Join(err, jobCtx.Err())
@@ -157,6 +181,9 @@ func (p standingPolicy) execute(ctx context.Context, dir, task string,
 	return d.publishPatch(ctx, patch, func(r publish.Request) error {
 		if err := publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths); err != nil {
 			return err
+		}
+		if options.status != nil {
+			return options.status("Offline worker removed. Patch validated for the enrolled publisher.")
 		}
 		fmt.Printf("Worker destroyed. Validated patch SHA-256 %s\n", r.PatchSHA256)
 		return nil
@@ -208,37 +235,60 @@ func (p standingPolicy) checkUsage(now time.Time) error {
 }
 
 func loadStandingPolicy(name string) (standingPolicy, string, *os.File, error) {
-	var p standingPolicy
+	return loadPinnedStandingPolicy(name, "")
+}
+
+func standingDir(name string) (string, error) {
 	if os.Geteuid() == 0 {
-		return p, "", nil, errors.New("standing authorization requires an unprivileged host user")
+		return "", errors.New("standing authorization requires an unprivileged host user")
 	}
 	if !filepath.IsAbs(name) || filepath.Clean(name) != name {
-		return p, "", nil, errors.New("expected an absolute standing policy path")
+		return "", errors.New("expected an absolute standing policy path")
 	}
 	dir := filepath.Dir(name)
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || !privateOwner(info) {
-		return p, "", nil, errors.New("standing policy directory must be owner-only")
+		return "", errors.New("standing policy directory must be owner-only")
+	}
+	return dir, nil
+}
+
+func loadPinnedStandingPolicy(name, pin string) (standingPolicy, string, *os.File, error) {
+	var p standingPolicy
+	dir, err := standingDir(name)
+	if err != nil {
+		return p, "", nil, err
 	}
 	lock, err := lockUnattended(dir)
 	if err != nil {
 		return p, "", nil, err
 	}
-	f, err := openPrivate(name, os.O_RDONLY)
+	p, err = readStandingPolicy(name, dir, pin)
 	if err != nil {
 		lock.Close()
-		return p, "", nil, errors.New("standing policy must be an owner-only regular file")
+		return p, "", nil, err
+	}
+	return p, dir, lock, nil
+}
+
+func readStandingPolicy(name, dir, pin string) (standingPolicy, error) {
+	var p standingPolicy
+	f, err := openPrivate(name, os.O_RDONLY)
+	if err != nil {
+		return p, errors.New("standing policy must be an owner-only regular file")
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 16<<10+1))
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err != nil || len(data) > 16<<10 || dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF {
-		lock.Close()
-		return p, "", nil, errors.New("invalid standing policy JSON")
+		return p, errors.New("invalid standing policy JSON")
+	}
+	if pin != "" && fmt.Sprintf("%x", sha256.Sum256(data)) != pin {
+		return p, errors.New("standing policy no longer matches the registered SHA-256")
 	}
 	p.Subscription.Keychain = filepath.Join(dir, "siwc.keychain-db")
-	return p, dir, lock, nil
+	return p, nil
 }
 
 func privateOwner(info os.FileInfo) bool {
@@ -271,16 +321,24 @@ func lockUnattended(dir string) (*os.File, error) {
 	return f, nil
 }
 
-func reserveAttempt(dir, jobID string, max int) error {
+func countAttempts(dir string) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	count := 0
 	for _, entry := range entries {
 		if strings.HasPrefix(entry.Name(), "attempt-") {
 			count++
 		}
+	}
+	return count, nil
+}
+
+func reserveAttempt(dir, jobID string, max int) error {
+	count, err := countAttempts(dir)
+	if err != nil {
+		return err
 	}
 	if count >= max {
 		return errors.New("standing job allowance exhausted")

@@ -84,16 +84,16 @@ func TestInferenceBudget(t *testing.T) {
 	gate := testInference(func(r *http.Request) (*http.Response, error) {
 		return inferenceResponse(http.StatusOK, "data: test\n\n"), nil
 	})
-	for i := range maxInferenceRequests {
+	for i := range SubscriptionRequestLimit {
 		if w := inferenceCall(gate); w.Code != http.StatusOK {
 			t.Fatalf("request %d returned %d", i+1, w.Code)
 		}
 	}
 	var audit strings.Builder
-	if err := gate.result(&audit); err != nil || !strings.Contains(audit.String(), fmt.Sprint(maxInferenceRequests, " attempts")) {
+	if err := gate.result(&audit); err != nil || !strings.Contains(audit.String(), fmt.Sprint(SubscriptionRequestLimit, " attempts")) {
 		t.Fatal("missing bounded, secret-free usage report")
 	}
-	if w := inferenceCall(gate); w.Code != http.StatusTooManyRequests || gate.started != maxInferenceRequests || gate.result(nil) == nil {
+	if w := inferenceCall(gate); w.Code != http.StatusTooManyRequests || gate.started != SubscriptionRequestLimit || gate.result(nil) == nil {
 		t.Fatal("request limit did not fail closed")
 	}
 }

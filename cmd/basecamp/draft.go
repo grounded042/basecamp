@@ -24,6 +24,7 @@ type draftOptions struct {
 	publisher       string
 	publisherDigest string
 	home            string
+	stdout, stderr  io.Writer
 }
 
 func (d draftOptions) validate() error {
@@ -141,7 +142,13 @@ func (d draftOptions) publish(ctx context.Context, r publish.Request) error {
 		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH)
 	cmd.Dir = "/"
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TMPDIR=" + filepath.Dir(filepath.Dir(r.PatchFile))}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = d.stdout, d.stderr
+	if d.stdout == nil {
+		cmd.Stdout = os.Stdout
+	}
+	if d.stderr == nil {
+		cmd.Stderr = os.Stderr
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 15 * time.Second // allow the publisher to revoke its token after cancellation
 	return cmd.Run()

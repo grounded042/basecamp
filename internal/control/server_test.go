@@ -1,0 +1,238 @@
+package control
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+type fixtureRunner struct {
+	started chan Job
+	finish  chan struct{}
+}
+
+func (f fixtureRunner) Profile(_, pin string) (Profile, error) {
+	if pin != "" && pin != "fixture" {
+		return Profile{}, errors.New("fixture changed")
+	}
+	return Profile{Pin: "fixture", Mode: "mock", Allowed: true, Budget: Budget{WorkerSeconds: 10}}, nil
+}
+
+func (f fixtureRunner) Run(ctx context.Context, _ Project, j Job, log func(string) error) (*Review, error) {
+	if err := log("Fixture running."); err != nil {
+		return nil, err
+	}
+	select {
+	case f.started <- j:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-f.finish:
+		return &Review{Kind: "mock"}, nil
+	}
+}
+
+func TestProjectLifecycle(t *testing.T) {
+	dir := shortTestDir(t)
+	fixture := fixtureRunner{started: make(chan Job), finish: make(chan struct{})}
+	stop := startControl(t, dir, fixture)
+	defer func() { stop() }()
+	if _, err := Request(t.Context(), dir, "POST", "/projects", map[string]string{"id": "demo", "mode": "standing"}); err == nil {
+		t.Fatal("registration accepted capability fields")
+	}
+	first := request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "other"})
+	if first.ID != "demo" || first.Profile == nil || first.Profile.Mode != "mock" || len(request[[]ProjectView](t, dir, "GET", "/projects", nil)) != 2 {
+		t.Fatal("registered projects are missing from registry")
+	}
+	if err := Serve(t.Context(), dir, fixture); err == nil {
+		t.Fatal("a second daemon opened the same state")
+	}
+	jobPath := "/projects/demo/jobs"
+	a := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "first"})
+	if j := waitStarted(t, fixture); j.ID != a.ID || j.Budget.WorkerSeconds != 10 {
+		t.Fatal("incorrect job or budget dispatched")
+	}
+	b := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "second"})
+	request[ProjectView](t, dir, "POST", "/projects/demo/pause", nil)
+	if _, err := Request(t.Context(), dir, "POST", jobPath, map[string]string{"task": "paused"}); err == nil {
+		t.Fatal("a paused project accepted a task")
+	}
+	if _, err := Request(t.Context(), dir, "GET", "/projects/other/jobs/"+a.ID, nil); err == nil {
+		t.Fatal("another project resolved this job ID")
+	}
+	request[Job](t, dir, "POST", jobPath+"/"+a.ID+"/cancel", nil)
+	waitStatus(t, dir, jobPath+"/"+a.ID, Canceled)
+	if j := request[Job](t, dir, "GET", jobPath+"/"+b.ID, nil); j.Status != Queued {
+		t.Fatal("pause did not hold the queued job")
+	}
+	stop()
+	for _, file := range []string{"state.json", "control.lock"} {
+		if info, err := os.Stat(filepath.Join(dir, file)); err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s is missing or exposed", file)
+		}
+	}
+	stop = startControl(t, dir, fixture)
+	if p := request[ProjectView](t, dir, "GET", "/projects/demo", nil); !p.Paused {
+		t.Fatal("project pause did not persist")
+	}
+	request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
+	if j := waitStarted(t, fixture); j.ID != b.ID {
+		t.Fatal("daemon did not resume the original queued job")
+	}
+	fixture.finish <- struct{}{}
+	waitStatus(t, dir, jobPath+"/"+b.ID, Succeeded)
+	if logs := request[[]Event](t, dir, "GET", jobPath+"/"+b.ID+"/logs", nil); len(logs) < 4 {
+		t.Fatal("missing job progress logs")
+	}
+	if reviews := request[[]Job](t, dir, "GET", "/reviews", nil); len(reviews) != 1 || reviews[0].ID != b.ID {
+		t.Fatal("completed mock review is missing")
+	}
+	request[Job](t, dir, "POST", jobPath+"/"+b.ID+"/ack", nil)
+	if reviews := request[[]Job](t, dir, "GET", "/reviews", nil); len(reviews) != 0 {
+		t.Fatal("acknowledged entry was still pending")
+	}
+}
+
+func TestCrashRecoveryPausesAndDoesNotReplay(t *testing.T) {
+	dir := shortTestDir(t)
+	state := snapshot{Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
+		Jobs: map[string]Job{"running": {ID: "running", Project: "demo", Status: Running},
+			"queued": {ID: "queued", Project: "demo", Status: Queued}}}
+	if err := save(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: Socket(dir), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.SetUnlinkOnClose(false)
+	if err := errors.Join(os.Chmod(Socket(dir), 0o600), listener.Close()); err != nil {
+		t.Fatal(err)
+	}
+	fixture := fixtureRunner{started: make(chan Job), finish: make(chan struct{})}
+	stop := startControl(t, dir, fixture)
+	defer stop()
+	if p := request[ProjectView](t, dir, "GET", "/projects/demo", nil); !p.Paused {
+		t.Fatal("in-flight job at restart did not pause its project")
+	}
+	if j := request[Job](t, dir, "GET", "/projects/demo/jobs/running", nil); j.Status != Interrupted {
+		t.Fatal("in-flight job at restart was not marked interrupted")
+	}
+	if j := request[Job](t, dir, "GET", "/projects/demo/jobs/queued", nil); j.Status != Queued {
+		t.Fatal("queued sibling was dispatched despite the pause")
+	}
+}
+
+func TestRefusesUnsafeEndpoint(t *testing.T) {
+	dir := shortTestDir(t)
+	fixture := fixtureRunner{}
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Serve(t.Context(), dir, fixture); err == nil {
+		t.Fatal("daemon accepted a state directory open to other users")
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canary := filepath.Join(dir, "canary")
+	if err := os.WriteFile(canary, []byte("outside the socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(canary, Socket(dir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := Serve(t.Context(), dir, fixture); err == nil {
+		t.Fatal("daemon accepted a symlink as its socket path")
+	}
+	if data, err := os.ReadFile(canary); err != nil || string(data) != "outside the socket" {
+		t.Fatal("unsafe socket path modified its target")
+	}
+}
+
+func shortTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bc-control-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func startControl(t *testing.T, dir string, runner Runner) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, dir, runner) }()
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
+		select {
+		case err := <-done:
+			t.Fatalf("start control daemon: %v", err)
+		default:
+		}
+		if _, err := Request(t.Context(), dir, "GET", "/projects", nil); err == nil {
+			stopped := false
+			return func() {
+				if stopped {
+					return
+				}
+				stopped = true
+				cancel()
+				if err := <-done; err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	t.Fatal("daemon socket did not become ready")
+	return nil
+}
+
+func request[T any](t *testing.T, dir, method, path string, body any) T {
+	t.Helper()
+	var value T
+	raw, err := Request(t.Context(), dir, method, path, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	return value
+}
+
+func waitStarted(t *testing.T, r fixtureRunner) Job {
+	t.Helper()
+	select {
+	case j := <-r.started:
+		return j
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued job did not start")
+		return Job{}
+	}
+}
+
+func waitStatus(t *testing.T, dir, path, want string) {
+	t.Helper()
+	until := time.Now().Add(5 * time.Second)
+	for time.Now().Before(until) {
+		if j := request[Job](t, dir, "GET", path, nil); j.Status == want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("job did not reach %s", want)
+}

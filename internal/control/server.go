@@ -1,0 +1,383 @@
+package control
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/grounded042/basecamp/internal/diskio"
+)
+
+var (
+	missing  = errors.New("project or job was not found")
+	conflict = errors.New("operation is unavailable in the current state")
+	invalid  = errors.New("invalid project ID or task")
+	storage  = errors.New("control state could not be persisted")
+)
+
+type server struct {
+	dir    string
+	runner Runner
+	wake   chan struct{}
+	fault  chan error
+	mu     sync.Mutex
+	state  snapshot
+	broken bool
+	active context.CancelFunc
+}
+
+func Serve(ctx context.Context, dir string, runner Runner) error {
+	lock, err := acquire(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	profiles := filepath.Join(dir, "profiles")
+	if err := os.Mkdir(profiles, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := PrivateDir(profiles); err != nil {
+		return err
+	}
+	state, err := load(dir)
+	if err != nil {
+		return err
+	}
+	if err := recoverJobs(dir, state); err != nil {
+		return err
+	}
+	listener, err := listen(dir)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	s := &server{dir: dir, runner: runner, state: state, wake: make(chan struct{}, 1), fault: make(chan error, 1)}
+	httpd := &http.Server{Handler: s.routes(), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
+		IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4 << 10}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); s.work(workCtx) }()
+	serving := make(chan error, 1)
+	go func() { serving <- httpd.Serve(listener) }()
+	select {
+	case <-ctx.Done():
+	case err = <-s.fault:
+	case err = <-serving:
+	}
+	cancel()
+	stopHTTP, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	shutdownErr := httpd.Shutdown(stopHTTP)
+	if shutdownErr != nil {
+		_ = httpd.Close()
+	}
+	<-done
+	return errors.Join(err, shutdownErr)
+}
+
+func listen(dir string) (*net.UnixListener, error) {
+	path := Socket(dir)
+	if _, err := os.Lstat(path); err == nil {
+		if err := SafeSocket(dir); err != nil {
+			return nil, err
+		}
+		conn, err := net.DialTimeout("unix", path, time.Second)
+		if err == nil {
+			conn.Close()
+			return nil, errors.New("control socket is already serving")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			return nil, err
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		l.Close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (s *server) commit(next snapshot) error {
+	if s.broken {
+		return storage
+	}
+	if err := save(s.dir, next); err != nil {
+		s.broken = true
+		s.fault <- errors.Join(storage, err)
+		return storage
+	}
+	s.state = next
+	return nil
+}
+
+func (s *server) schedule() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *server) view(p Project) ProjectView {
+	v := ProjectView{Project: p}
+	profile, err := s.runner.Profile(p.ID, p.Pin)
+	if err != nil {
+		v.Blocked = err.Error()
+	} else {
+		v.Profile = &profile
+	}
+	return v
+}
+
+func (s *server) register(id string) (ProjectView, error) {
+	if !ValidID(id) {
+		return ProjectView{}, invalid
+	}
+	profile, err := s.runner.Profile(id, "")
+	if err != nil {
+		return ProjectView{}, errors.Join(conflict, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, exists := s.state.Projects[id]
+	if exists {
+		if !p.Paused || slices.ContainsFunc(s.jobList(id), func(j Job) bool { return active(j.Status) }) {
+			return ProjectView{}, conflict
+		}
+	} else {
+		if len(s.state.Projects) >= maxProjects {
+			return ProjectView{}, conflict
+		}
+		p = Project{ID: id, Created: now()}
+	}
+	p.Pin = profile.Pin
+	next := s.state
+	next.Projects = maps.Clone(next.Projects)
+	next.Projects[id] = p
+	return ProjectView{Project: p, Profile: &profile}, s.commit(next)
+}
+
+func (s *server) pause(id string, paused bool) (ProjectView, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.state.Projects[id]
+	if !ok {
+		return ProjectView{}, missing
+	}
+	p.Paused = paused
+	next := s.state
+	next.Projects = maps.Clone(next.Projects)
+	next.Projects[id] = p
+	if err := s.commit(next); err != nil {
+		return ProjectView{}, err
+	}
+	s.schedule()
+	return s.view(p), nil
+}
+
+func (s *server) submit(id, task string) (Job, error) {
+	if len(task) > 4096 || diskio.ValidateTask(task) != nil {
+		return Job{}, invalid
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.state.Projects[id]
+	if !ok {
+		return Job{}, missing
+	}
+	if p.Paused || len(s.state.Jobs) >= maxJobs {
+		return Job{}, conflict
+	}
+	pending := 0
+	for _, job := range s.state.Jobs {
+		if active(job.Status) {
+			pending++
+		}
+	}
+	if pending >= maxPending {
+		return Job{}, conflict
+	}
+	profile, err := s.runner.Profile(id, p.Pin)
+	if err != nil || !profile.Allowed {
+		return Job{}, errors.Join(conflict, err)
+	}
+	var nonce [12]byte
+	rand.Read(nonce[:])
+	j := Job{ID: hex.EncodeToString(nonce[:]), Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget}
+	addEvent(&j, "Task queued.")
+	if err := s.setJob(j); err != nil {
+		return Job{}, err
+	}
+	s.schedule()
+	return j, nil
+}
+
+func (s *server) cancel(id, jobID string) (Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.state.Jobs[jobID]
+	if !ok || j.Project != id {
+		return Job{}, missing
+	}
+	switch j.Status {
+	case Queued:
+		j.Status, j.Ended = Canceled, now()
+		addEvent(&j, "Queued task canceled.")
+	case Running:
+		j.Status = Canceling
+		addEvent(&j, "Cancellation requested. Waiting for cleanup.")
+	case Canceling:
+		return j, nil
+	default:
+		return Job{}, conflict
+	}
+	if err := s.setJob(j); err != nil {
+		return Job{}, err
+	}
+	if j.Status == Canceling {
+		s.active()
+	}
+	return j, nil
+}
+
+func (s *server) acknowledge(id, jobID string) (Job, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.state.Jobs[jobID]
+	if !ok || j.Project != id || j.Review == nil {
+		return Job{}, missing
+	}
+	if j.Review.Acknowledged.IsZero() {
+		review := *j.Review
+		review.Acknowledged = now()
+		j.Review = &review
+		addEvent(&j, "Review inbox entry acknowledged.")
+		return j, s.setJob(j)
+	}
+	return j, nil
+}
+
+func (s *server) setJob(j Job) error {
+	next := s.state
+	next.Jobs = maps.Clone(next.Jobs)
+	next.Jobs[j.ID] = j
+	return s.commit(next)
+}
+
+func (s *server) jobList(id string) []Job {
+	list := make([]Job, 0)
+	for _, job := range s.state.Jobs {
+		if id == "" || job.Project == id {
+			job.Task, job.Events = "", nil
+			list = append(list, job)
+		}
+	}
+	slices.SortFunc(list, func(a, b Job) int { return a.Created.Compare(b.Created) })
+	return list
+}
+
+func (s *server) work(ctx context.Context) {
+	for ctx.Err() == nil {
+		if s.runNext(ctx) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+		case <-s.wake:
+		}
+	}
+}
+
+func (s *server) runNext(ctx context.Context) bool {
+	s.mu.Lock()
+	if ctx.Err() != nil || s.broken {
+		s.mu.Unlock()
+		return false
+	}
+	var j Job
+	for _, candidate := range s.state.Jobs {
+		if candidate.Status == Queued && !s.state.Projects[candidate.Project].Paused &&
+			(j.ID == "" || candidate.Created.Before(j.Created)) {
+			j = candidate
+		}
+	}
+	if j.ID == "" {
+		s.mu.Unlock()
+		return false
+	}
+	p := s.state.Projects[j.Project]
+	j.Status, j.Started = Running, now()
+	addEvent(&j, "Execution started.")
+	if err := s.setJob(j); err != nil {
+		s.mu.Unlock()
+		return false
+	}
+	jobCtx, cancel := context.WithCancel(ctx)
+	s.active = cancel
+	s.mu.Unlock()
+	defer cancel()
+	review, err := s.runner.Run(jobCtx, p, j, func(message string) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := s.state.Jobs[j.ID]
+		addEvent(&current, message)
+		return s.setJob(current)
+	})
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active = nil
+	j = s.state.Jobs[j.ID]
+	j.Ended, j.Review = now(), review
+	switch {
+	case j.Status == Canceling:
+		j.Status = Canceled
+		addEvent(&j, "Execution stopped after a cancellation request.")
+	case ctx.Err() != nil:
+		j.Status = Interrupted
+		addEvent(&j, "Execution interrupted by daemon shutdown.")
+	case err != nil:
+		j.Status = Failed
+		addEvent(&j, "Execution failed.")
+	default:
+		j.Status = Succeeded
+		addEvent(&j, "Execution completed.")
+	}
+	if j.Status != Interrupted {
+		return s.setJob(j) == nil
+	}
+	next := s.state
+	next.Jobs, next.Projects = maps.Clone(next.Jobs), maps.Clone(next.Projects)
+	p = next.Projects[j.Project]
+	p.Paused = true
+	next.Projects[p.ID], next.Jobs[j.ID] = p, j
+	return s.commit(next) == nil
+}
+
+func active(status string) bool { return status == Queued || status == Running || status == Canceling }
+
+func addEvent(j *Job, message string) {
+	if len(j.Events) < 16 && len(message) <= 240 {
+		j.Events = append(slices.Clone(j.Events), Event{now(), message})
+	}
+}
+
+func now() time.Time { return time.Now().UTC() }

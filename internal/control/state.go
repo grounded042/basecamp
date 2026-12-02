@@ -1,0 +1,251 @@
+// Package control persists project registration and dispatches one authorized job at a time.
+package control
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+const (
+	maxProjects = 64
+	maxJobs     = 1024
+	maxPending  = 32
+	maxState    = 32 << 20
+)
+
+const (
+	Queued      = "queued"
+	Running     = "running"
+	Canceling   = "canceling"
+	Succeeded   = "succeeded"
+	Failed      = "failed"
+	Canceled    = "canceled"
+	Interrupted = "interrupted"
+)
+
+type Profile struct {
+	Pin          string    `json:"-"`
+	Mode         string    `json:"mode"`
+	Repository   string    `json:"repository,omitempty"`
+	Allowed      bool      `json:"allowed"`
+	ExpiresAt    time.Time `json:"expires_at,omitzero"`
+	AttemptsUsed int       `json:"attempts_used"`
+	AttemptLimit int       `json:"attempt_limit"`
+	Budget
+}
+
+type Budget struct {
+	InferenceRequests int `json:"inference_requests_per_job"`
+	WorkerSeconds     int `json:"worker_seconds"`
+}
+
+type Project struct {
+	ID      string    `json:"id"`
+	Created time.Time `json:"created_at"`
+	Pin     string    `json:"profile_sha256"`
+	Paused  bool      `json:"paused"`
+}
+
+type ProjectView struct {
+	Project
+	Profile *Profile `json:"profile,omitempty"`
+	Blocked string   `json:"blocked,omitempty"`
+}
+
+type Event struct {
+	Time    time.Time `json:"time"`
+	Message string    `json:"message"`
+}
+
+type Review struct {
+	Kind         string    `json:"kind"`
+	URL          string    `json:"url,omitempty"`
+	Acknowledged time.Time `json:"acknowledged_at,omitzero"`
+}
+
+type Job struct {
+	ID      string    `json:"id"`
+	Project string    `json:"project"`
+	Task    string    `json:"task,omitempty"`
+	Status  string    `json:"status"`
+	Created time.Time `json:"created_at"`
+	Started time.Time `json:"started_at,omitzero"`
+	Ended   time.Time `json:"ended_at,omitzero"`
+	Events  []Event   `json:"events,omitempty"`
+	Review  *Review   `json:"review,omitempty"`
+	Budget  Budget    `json:"budget"`
+}
+
+type Runner interface {
+	Profile(id, pin string) (Profile, error)
+	Run(context.Context, Project, Job, func(string) error) (*Review, error)
+}
+
+type snapshot struct {
+	Version  int                `json:"version"`
+	Projects map[string]Project `json:"projects"`
+	Jobs     map[string]Job     `json:"jobs"`
+}
+
+func ValidID(id string) bool {
+	if len(id) == 0 || len(id) > 40 || id[0] == '-' || id[len(id)-1] == '-' {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// PrivateDir requires an owner-only directory and rejects a symlink at the path.
+func PrivateDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || !private(info) || info.Mode().Perm() != 0o700 {
+		return errors.New("expected an owner-owned mode-0700 directory")
+	}
+	return nil
+}
+
+func private(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Uid == uint32(os.Geteuid()) && info.Mode().Perm()&0o077 == 0
+}
+
+func openPrivate(path string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(path, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !private(info) {
+		f.Close()
+		return nil, errors.New("expected an owner-only regular file")
+	}
+	return f, nil
+}
+
+func acquire(dir string) (*os.File, error) {
+	if os.Geteuid() == 0 || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return nil, errors.New("control requires an unprivileged owner and a clean absolute state path")
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	if err := PrivateDir(dir); err != nil {
+		return nil, err
+	}
+	lock, err := openPrivate(filepath.Join(dir, "control.lock"), os.O_CREATE|os.O_RDWR)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return nil, errors.New("control state is already locked")
+	}
+	return lock, nil
+}
+
+func load(dir string) (snapshot, error) {
+	s := snapshot{Version: 1, Projects: make(map[string]Project), Jobs: make(map[string]Job)}
+	f, err := openPrivate(filepath.Join(dir, "state.json"), os.O_RDONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxState+1))
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err != nil || len(data) > maxState || d.Decode(&s) != nil || d.Decode(new(any)) != io.EOF ||
+		s.Version != 1 || s.Projects == nil || s.Jobs == nil || len(s.Projects) > maxProjects || len(s.Jobs) > maxJobs {
+		return s, errors.New("invalid control state")
+	}
+	for id, project := range s.Projects {
+		if !ValidID(id) || project.ID != id || project.Pin == "" {
+			return s, errors.New("invalid saved project")
+		}
+	}
+	for id, job := range s.Jobs {
+		if job.ID != id || s.Projects[job.Project].ID == "" {
+			return s, errors.New("invalid saved job")
+		}
+		switch job.Status {
+		case Queued, Running, Canceling, Succeeded, Failed, Canceled, Interrupted:
+		default:
+			return s, errors.New("invalid saved job status")
+		}
+	}
+	return s, nil
+}
+
+func save(dir string, state snapshot) error {
+	file, err := os.CreateTemp(dir, ".state-")
+	if err != nil {
+		return err
+	}
+	name := file.Name()
+	defer os.Remove(name)
+	writeErr := json.NewEncoder(file).Encode(state)
+	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(name, filepath.Join(dir, "state.json")); err != nil {
+		return err
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
+
+func recoverJobs(dir string, s snapshot) error {
+	changed := false
+	for id, j := range s.Jobs {
+		if j.Status != Running && j.Status != Canceling {
+			continue
+		}
+		changed = true
+		j.Status, j.Ended = Interrupted, time.Now().UTC()
+		j.Events = append(j.Events, Event{j.Ended, "Daemon restarted during execution. Verify worker cleanup and any draft before resuming."})
+		s.Jobs[id] = j
+		p := s.Projects[j.Project]
+		p.Paused = true
+		s.Projects[j.Project] = p
+	}
+	if changed {
+		return save(dir, s)
+	}
+	return nil
+}
+
+func Socket(dir string) string { return filepath.Join(dir, "control.sock") }
+
+func SafeSocket(dir string) error {
+	if err := PrivateDir(dir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(Socket(dir))
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != os.ModeSocket || !private(info) || info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("expected an owner-owned mode-0600 control socket")
+	}
+	return nil
+}

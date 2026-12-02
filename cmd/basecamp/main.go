@@ -48,10 +48,14 @@ func run(ctx context.Context, args []string) error {
 			return runSubscription(ctx, args[1:])
 		case "research":
 			return runResearch(ctx, args[1:])
+		case "serve":
+			return runControlServer(ctx, args[1:])
+		case "project", "job", "reviews":
+			return runControlClient(ctx, args[0], args[1:])
 		}
 	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
-		return errors.New("usage: basecamp {run|publish|draft-pr|unattended|subscription|research} -help")
+		return errors.New("usage: basecamp {serve|project|job|reviews|run|publish|draft-pr|unattended|subscription|research} -help")
 	}
 	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
 	var draft *draftOptions

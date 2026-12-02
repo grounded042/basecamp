@@ -9,10 +9,10 @@ A personal software factory for Jon Carl that continuously discovers useful work
 ## Architecture
 
 ```text
-Operator (Rex over Tailscale; optional web UI later)
+Operator (Basecamp CLI; optionally through Rex over Tailscale)
     |
-Trusted Basecamp CLI / Go orchestrator
-    |-- policy, job queue, budgets, audit records
+Owner-local Unix socket and Go control daemon
+    |-- project registry, job queue, budgets, review inbox
     |-- GitHub integration / credential broker (trusted side)
     |
 Tart VM lifecycle + Softnet network enforcement
@@ -31,8 +31,8 @@ The orchestrator applies deterministic policy and uses narrow adapters to invoke
 ### Trusted host
 
 - Headless Apple Silicon Mac mini, managed with nix-darwin and Determinate Nix.
-- Basecamp's public flake owns pinned factory tooling. The owner's nix-darwin configuration may later import a Basecamp Darwin module for host services and narrowly scoped privileged networking.
-- Operator access via Rex and Tailscale; neither is a worker credential or a worker network entitlement. CLI first; no dashboard required for milestone 1.
+- Basecamp's public flake owns pinned factory tooling and an opt-in nix-darwin user LaunchAgent for the [project control server](control.md). The CLI remains the operator interface, with Rex as an optional client through the owner's existing connection.
+- The daemon stores project registration and jobs in a private, bounded local snapshot. Owner-written profiles and the standing policy ledger determine execution permission. Keep the socket, provider credentials, and GitHub signing on the trusted host.
 - Secrets managed separately with age/agenix. No secrets or identifying infrastructure configuration in the public repo.
 
 ### Workers and networking
@@ -53,7 +53,7 @@ The orchestrator applies deterministic policy and uses narrow adapters to invoke
 
 ### Future orchestration
 
-- Go standard library first. PostgreSQL and sqlc for durable jobs and state once needed. No separate queue, Kubernetes, Redis or agent framework by default.
+- Go standard library first. Revisit PostgreSQL and sqlc if future workflow state outgrows the local control snapshot. Keep separate schedulers and agent frameworks deferred pending evaluation.
 - Explicit job lifecycle: queued -> policy/plan approval (if required) -> running -> verification -> PR ready -> human decision, with failed/cancelled states. Bound concurrency, retries, job duration and spending; support recovery and auditability. Never let an agent approve its own policy exception.
 - Agents may discover issues and implement small fixes within approved scope. New features, architectural changes, dependencies and permissions require owner approval before implementation. Agents never merge or ship. Production Colmena and Apple release/signing remain outside the factory's authority.
 - Independent reviewer and deterministic tests run in isolated environments; a reviewer agent is advisory, not a substitute for human approval. Treat generated patches, logs, test evidence and PR text as untrusted. A trusted verifier must not blindly accept worker claims or execute generated code on the host.
