@@ -50,5 +50,6 @@ func addPublishFlags(flags *flag.FlagSet, req *publish.Request) {
 	flags.StringVar(&req.Keychain, "app-keychain", "", "absolute path to a dedicated macOS Keychain holding the App signing key")
 	flags.StringVar(&req.Check, "ci-check", "", "expected required CI check context")
 	flags.Int64Var(&req.CIAppID, "ci-app-id", 0, "reviewed independent CI GitHub App ID")
+	flags.Int64Var(&req.OwnerReviewRulesetID, "owner-review-ruleset-id", 0, "reviewed main ruleset granting the repository owner a PR-only approval exception")
 	flags.StringVar(&req.OwnerGH, "owner-gh", "", "absolute path to trusted gh for supervised, read-only ruleset checks")
 }

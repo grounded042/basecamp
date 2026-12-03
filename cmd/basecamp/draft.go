@@ -133,13 +133,17 @@ func (d draftOptions) publish(ctx context.Context, r publish.Request) error {
 	}
 	// Use the enrolled publisher's CLI so only that executable uses the App key.
 	// It independently validates the patch and rechecks GitHub before writing.
-	cmd := exec.CommandContext(ctx, d.publisher, "publish", "-confirm-publish",
+	args := []string{"publish", "-confirm-publish",
 		"-repo", r.Repository, "-repo-id", strconv.FormatInt(r.RepositoryID, 10),
 		"-source", r.Source, "-base", r.Base, "-job-id", r.JobID,
 		"-patch", r.PatchFile, "-patch-sha256", r.PatchSHA256,
 		"-app-id", strconv.FormatInt(r.AppID, 10), "-installation-id", strconv.FormatInt(r.InstallationID, 10),
 		"-app-key", r.KeyFile, "-app-keychain", r.Keychain,
-		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH)
+		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH}
+	if r.OwnerReviewRulesetID != 0 {
+		args = append(args, "-owner-review-ruleset-id", strconv.FormatInt(r.OwnerReviewRulesetID, 10))
+	}
+	cmd := exec.CommandContext(ctx, d.publisher, args...)
 	cmd.Dir = "/"
 	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TMPDIR=" + filepath.Dir(filepath.Dir(r.PatchFile))}
 	cmd.Stdout, cmd.Stderr = d.stdout, d.stderr

@@ -20,6 +20,7 @@ type Request struct {
 	Repository, Source, Base, JobID, Check, PatchFile, PatchSHA256, KeyFile string
 	RepositoryID, AppID, InstallationID, CIAppID                            int64
 	Keychain, OwnerGH                                                       string
+	OwnerReviewRulesetID                                                    int64
 	VerifyOnly                                                              bool
 }
 
@@ -39,6 +40,9 @@ func Publish(ctx context.Context, r Request) (Result, error) {
 
 // ValidateTarget rejects an incomplete publishing target before worker admission.
 func ValidateTarget(r Request) error {
+	if r.OwnerReviewRulesetID < 0 {
+		return errors.New("expected a positive ruleset ID for the optional owner review exception")
+	}
 	if !repositoryPattern.MatchString(r.Repository) ||
 		r.AppID <= 0 || r.InstallationID <= 0 || r.RepositoryID <= 0 || r.CIAppID <= 0 || r.CIAppID == r.AppID ||
 		strings.TrimSpace(r.Check) == "" || strings.IndexFunc(r.Check, unicode.IsControl) >= 0 {
