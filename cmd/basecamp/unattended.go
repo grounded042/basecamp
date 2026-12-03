@@ -56,6 +56,8 @@ type standingPolicy struct {
 	PublisherSHA256   string      `json:"publisher_sha256"`
 	AllowedPaths      []string    `json:"allowed_paths"`
 	Subscription      siwc.Config `json:"subscription"`
+
+	OwnerReviewRulesetID int64 `json:"owner_review_ruleset_id,omitempty"`
 }
 
 func runUnattended(ctx context.Context, args []string) error {
@@ -136,7 +138,8 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		stdout: options.output, stderr: options.audit,
 		request: publish.Request{Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
 			Base: strings.TrimSpace(string(base)), JobID: options.id, AppID: p.AppID,
-			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain, OwnerGH: p.OwnerGH}}
+			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain,
+			OwnerGH: p.OwnerGH, OwnerReviewRulesetID: p.OwnerReviewRulesetID}}
 	if err := d.validate(); err != nil {
 		return err
 	}

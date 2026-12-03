@@ -132,6 +132,10 @@ Start by scripting the [existing Keychain enrollment](github-publishing.md#keych
 
 If registration needs to be repeated, evaluate a manifest to prefill the App settings and exchange the one-time code on the Mac. Pass the returned key directly to local enrollment and keep GitHub's browser confirmations for creation and installation. [GitHub App manifest flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 
+### Solo-maintainer review
+
+The owner approved an opt-in for personal repositories where the repository owner sometimes authors PRs. The verifier pins a separate approval ruleset and accepts only a PR-only bypass for the verified repository owner. Other main rulesets must have empty bypass lists and enforce the reviewed CI check and signed commits. The normal publisher path retains its existing policy when the option is absent. The GitHub setup, official App enrollment, and live preflight remain owner gates. [Solo-maintainer setup](github-publishing.md#solo-maintainers)
+
 ## Deferred security work and credential gates
 
 Each gate requires evidence and owner review before introducing real provider or repository credentials. Keep credentials synthetic while a gate is open. If a trustworthy boundary cannot be established, stop and record the blocker.

@@ -70,6 +70,12 @@ The private trial repository preflight confirmed an eligible human repository ad
 
 Get owner approval before creating real GitHub App credentials and again before opening a real PR.
 
+### Solo maintainers
+
+Use a separate active ruleset for the required human review and set one approving review. Give only the personal repository owner a **For pull requests only** bypass on that ruleset. Give the Basecamp App no bypass. Keep required CI, signed commits, and other branch protections in rulesets with empty bypass lists. GitHub allows the owner to explicitly bypass the review requirement for any PR. Use GitHub's normal approval flow for Basecamp drafts. [Ruleset bypass and enforcement](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+
+Opt in by passing `-owner-review-ruleset-id` with the reviewed approval ruleset's numeric ID to `publish` or `draft-pr`. Basecamp confirms the pinned repository is personal, obtains its owner ID from GitHub, and accepts only that user's PR-only exception on the pinned approval ruleset. It requires the signed-commit rule and the independent CI check outside that ruleset. Any additional bypass or a policy change during publishing stops the job.
+
 ## App preflight
 
 Run the signed publisher in verification mode after importing the App key. This mode checks the App and selected-repository installation, mints a token for the pinned repository, reads the live protections, revokes the token, and checks that GitHub refuses further use of it. It accepts only App and policy inputs. Branches and PRs are handled by the separate `-confirm-publish` mode.

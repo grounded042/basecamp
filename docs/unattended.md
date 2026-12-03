@@ -56,6 +56,8 @@ Example policy with placeholder paths and IDs.
 }
 ```
 
+For a [solo-maintainer review exception](github-publishing.md#solo-maintainers), put the reviewed approval ruleset's numeric ID in `owner_review_ruleset_id`. Omit this field to use the existing approval policy. The enrolled publisher must support the option when it is set.
+
 ## What the policy permits
 
 - One job at a time per policy directory. Basecamp records and syncs an attempt before it asks for a subscription token or boots a VM. Every admitted attempt counts, including failures and interrupted runs. The ledger survives process restart and has no automatic refill. Only the owner renews the policy by reviewing usage and changing its allowance or expiry.

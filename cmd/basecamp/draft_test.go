@@ -21,14 +21,16 @@ func TestDraftPatchApproval(t *testing.T) {
 	base := strings.Repeat("a", 40)
 
 	for _, tc := range []struct {
-		name, reply string
-		approved    bool
+		name, reply          string
+		approved             bool
+		ownerReviewRulesetID int64
 	}{
-		{"exact digest", "publish " + digest + "\n", true},
-		{"different digest", "publish " + strings.Repeat("b", 64) + "\n", false},
-		{"declined", "\n", false},
-		{"truncated", "publish " + digest, false},
-		{"oversized", strings.Repeat("a", 128) + "\n", false},
+		{"exact digest", "publish " + digest + "\n", true, 0},
+		{"owner review ruleset", "publish " + digest + "\n", true, 12},
+		{"different digest", "publish " + strings.Repeat("b", 64) + "\n", false, 0},
+		{"declined", "\n", false, 0},
+		{"truncated", "publish " + digest, false, 0},
+		{"oversized", strings.Repeat("a", 128) + "\n", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
@@ -55,7 +57,8 @@ exit 1`, log, received)
 			}
 			draft := draftOptions{
 				publisher: bin, publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
-				request: publish.Request{Repository: "owner/repo", Source: tmp, Base: base, JobID: "fixture"},
+				request: publish.Request{Repository: "owner/repo", Source: tmp, Base: base, JobID: "fixture",
+					OwnerReviewRulesetID: tc.ownerReviewRulesetID},
 			}
 			var prompt bytes.Buffer
 			terminal := struct {
@@ -86,10 +89,14 @@ exit 1`, log, received)
 			if got, err := os.ReadFile(received); err != nil || !bytes.Equal(got, patch) {
 				t.Fatalf("publisher did not receive the exact worker bytes: %v", err)
 			}
-			for _, pair := range []string{
-				"publish\n-confirm-publish\n", "-base\n" + base + "\n",
-				"-patch-sha256\n" + digest + "\n", "-source\n" + tmp + "\n",
-			} {
+			pairs := []string{"publish\n-confirm-publish\n", "-base\n" + base + "\n",
+				"-patch-sha256\n" + digest + "\n", "-source\n" + tmp + "\n"}
+			if tc.ownerReviewRulesetID != 0 {
+				pairs = append(pairs, fmt.Sprintf("-owner-review-ruleset-id\n%d\n", tc.ownerReviewRulesetID))
+			} else if bytes.Contains(args, []byte("-owner-review-ruleset-id\n")) {
+				t.Fatal("ordinary drafts must remain compatible with publishers that lack the optional flag")
+			}
+			for _, pair := range pairs {
 				if !bytes.Contains(args, []byte(pair)) {
 					t.Fatalf("publisher missed %q: %q", pair, args)
 				}
