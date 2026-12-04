@@ -1,6 +1,6 @@
 # Basecamp architecture
 
-Status: product and architecture direction. This is not an authorization to implement or deploy changes. See [UX](ux.md) for the required experience and [roadmap](roadmap.md) for implementation status, runtime evidence, and unresolved decisions.
+Status: product and architecture direction. This is not an authorization to implement or deploy changes. See [UX](ux.md) and [design](design.md) for the required experience and [roadmap](roadmap.md) for implementation status, runtime evidence, and unresolved decisions.
 
 ## Goal
 
@@ -36,7 +36,7 @@ Outpost (native SwiftUI for iOS and macOS)       Rex (native terminal client)
 ```
 
 - **Basecamp** is the authoritative backend. It owns project state, conversations, task lifecycle, policies, usage accounting, credentials, artifacts, and publishing. It remains usable through its CLI without Outpost or Rex.
-- **Outpost** is the primary native SwiftUI client for iPhone and Mac. It displays and changes state through Basecamp's API; it does not orchestrate workers or hold provider or repository credentials. Both platforms are first-class. No web frontend is planned.
+- **Outpost** is the primary native SwiftUI client for iPhone and Mac. It displays and changes state through Basecamp's API; it does not orchestrate workers or hold provider or repository credentials. Both platforms are first-class. Both project and task conversations are terminal-first in v1, using the actual agent interface inside the native shell. Native chat rendering is deferred. No web frontend is planned.
 - **Rex** is the preferred candidate for terminal and interactive session infrastructure, not the primary product UI. It provides an independent way to observe and interact with factory activity. Keep it replaceable because its server is proprietary and its integration contract is not yet fully validated.
 - **Tart** provides VM isolation. A terminal session is not a security boundary.
 - **Tailscale** is the preferred private connectivity layer, using the owner's existing installation initially. Do not embed Tailscale in Outpost or Basecamp initially.
@@ -47,7 +47,7 @@ These are architectural decisions and preferences, not claims of implemented int
 
 - The trusted host is a headless Apple Silicon Mac mini configured with nix-darwin and Determinate Nix. The public flake pins tooling and provides opt-in host modules, including the existing Go user LaunchAgent. Keep owner configuration and secrets (age/agenix where applicable) outside the public repository.
 - Preserve the existing restrictive owner-local Unix socket and CLI. The [control server](control.md) currently maintains bounded private snapshots of projects and jobs, with owner-defined profiles and a standing authorization ledger. Retain these until real requirements justify a different persistence implementation.
-- Proposed remote API: versioned HTTP/JSON for queries and commands, Server-Sent Events for live conversation and task events, and native Swift `URLSession` in Outpost. Keep Go `net/http` as the initial server choice. Terminal streaming is a separate concern and may use WebSockets later.
+- Proposed remote API: versioned HTTP/JSON for queries and commands, Server-Sent Events for live conversation and task events, and native Swift `URLSession` in Outpost. Keep Go `net/http` as the initial server choice. Terminal streaming is a separate concern: prefer the existing authenticated Rex terminal stream contract for the intended libghostty integration, subject to validation. Do not expose unrestricted Rex control or app-server APIs to clients. The exact scoped session access and routing contract is undecided.
 - Prefer a loopback-only HTTP listener exposed through Tailscale Serve, with explicit tailnet access policy and verified client/owner authentication. The exact authentication and pairing scheme requires design and negative tests before exposure. Do not rely on network membership alone, accept spoofable identity headers, expose a public listener, or grant arbitrary shell execution through the API. Keep worker access to the API and Rex control socket denied. Evaluate embedded `tsnet` only if the external Tailscale arrangement proves insufficient.
 - Clients can disconnect and reconnect without changing task lifetime. Basecamp owns durable event IDs, ordering, history, and reconnection semantics; Outpost renders that state. Design idempotent task submission and cancellation so reconnects and duplicate requests do not start additional jobs or consume unapproved inference.
 - Server events, transcripts, usage and PR receipts are sensitive owner data. Authenticate and authorize access, bound storage and retention, and never return tokens or raw authentication traffic. The exact API contract, identity scheme, event replay protocol and data migration plan require review before implementation.
@@ -72,7 +72,7 @@ Prefer a small replaceable session adapter for Rex. It can associate Basecamp ta
 
 Before committing to the Rex implementation, verify the installed version's documented CLI/API, terminal attachment and cross-device continuity. In particular, test that a client attaches to the same running task and cannot access unrelated sessions, host filesystem tools, credentials, or unrestricted RPC methods. No untrusted worker receives a Rex socket or general host shell. The [Codex executor contract](codex-executor-contract.md) remains the starting point for that adapter.
 
-Initially the owner may open Rex directly for interactive access. Embedding a terminal in Outpost using libghostty is deferred. The availability and stability of the complete Rex terminal stream protocol, a suitable libghostty renderer on both Apple platforms, and a supported task-specific handoff have not been established. Do not introduce a new terminal transport, terminal renderer, or dependency until the actual need and integration are validated.
+Outpost v1 uses terminal-first project and task conversations; Rex-managed sessions rendered through libghostty are the intended primary interaction path. Direct Rex access is an independent fallback. Basecamp retains durable state and transcripts regardless of Rex availability. The availability and stability of the complete Rex terminal stream protocol, a suitable libghostty renderer on both Apple platforms, scoped client access, and a supported task-specific handoff (especially on iOS) have not been established. First validate a disposable deterministic terminal fixture with zero inference on Mac and iPhone; separately prove safe attachment to the existing isolated agent architecture with synthetic inference. See [UX spike gates](ux.md#disposable-terminal-rendering-spike-zero-inference). Do not introduce an unreviewed dependency, new terminal transport, unrestricted session access or production changes. A native chat renderer is deferred.
 
 ## Workers and networking
 

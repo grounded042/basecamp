@@ -1,21 +1,21 @@
 # Basecamp and Outpost — Product and UX design
 
-Status: Agreed product direction. Outpost is the chosen primary interface; Rex is the preferred candidate for interactive terminal infrastructure. Visual design and technical integration remain unverified. This document does not authorize implementation.
+Status: Agreed product direction. Outpost is the chosen primary interface; Rex is the preferred candidate for interactive terminal infrastructure. The owner approved the visual direction and terminal-first conversations on 2026-12-03; technical integration remains unverified. See [design](design.md). This document does not authorize implementation.
 
 ## Product goal
 
 Manage software projects from an iPhone or Mac, direct work through conversation, and return to reviewable pull requests rather than supervise agents. Both devices are first-class. Switching devices must preserve task state and conversation history.
 
-Outpost is a native SwiftUI application for iPhone and Mac. The experience must be polished, restrained, and project-centric, with platform-appropriate navigation, typography, accessibility, touch interactions and keyboard support. Both devices are first-class, not a primary app and a reduced companion. No web frontend, terminal-based imitation of the primary UI, or pixel-streamed substitute for native screens. Design and review high-fidelity iPhone and Mac screens before implementation.
+Outpost is a native SwiftUI application for iPhone and Mac. The experience must be polished, restrained, and project-centric, with platform-appropriate navigation, typography, accessibility, touch interactions and keyboard support. Both devices are first-class, not a primary app and a reduced companion. No web frontend, terminal-based imitation of the primary UI, or pixel-streamed substitute for native screens. The approved visual concepts establish direction; refine native controls and adaptive layouts on actual devices, including the owner’s expanded Duo, after the feasibility spike. No further speculative mockups are required.
 
-Basecamp is the backend and source of truth. Rex is a separate, preferred candidate for persistent terminal sessions and transparent access to work in progress. The owner may open Rex directly to inspect or interact with a task. Do not duplicate terminal infrastructure if Rex can supply it securely. The native app remains useful without Rex, and embedded terminals using libghostty are deferred pending a concrete need and verified integration.
+Basecamp is the backend and source of truth. Rex is a separate, preferred candidate for persistent terminal sessions and transparent access to work in progress. The owner may open Rex directly to inspect or interact with a task. Do not duplicate terminal infrastructure if Rex can supply it securely. Outpost v1 is terminal-first for both project planning and task conversations. Embedded terminals using libghostty with Rex-managed sessions are the intended primary conversation interface, subject to the feasibility and security gates. Native chat rendering is deferred. Keep Basecamp state and transcript inspection independent of Rex; if the live terminal is unavailable, surface the failure and retain authorized history. Direct Rex access is an independent fallback, not the primary daily workflow. A task-specific iOS handoff is not verified.
 
 ## Information architecture
 
 - **Projects:** A clean list of projects with relevant activity and items needing attention.
 - **Project conversation:** A persistent conversation with an engineering lead that can retrieve relevant project documentation, task conversations, decisions, GitHub information, and job history. It plans, answers questions, and delegates; it does not directly edit code. Retrieve relevant context rather than indiscriminately loading all history.
 - **Task list:** Individual tasks with meaningful status, including queued, working, blocked, ready for review, failed, and completed.
-- **Task conversation:** One primary conversation per task. Delegated agents are implementation details, not separate conversations the owner must manage. Initially, entering the existing agent session (Codex first) through Rex is sufficient for task-level interaction; a unified native task conversation renderer is deferred. The project-level conversation is a primary Outpost experience and delegates rather than directly editing code.
+- **Task conversation:** One primary conversation per task. Delegated agents are implementation details, not separate conversations the owner must manage. Use the existing agent terminal (Codex first) for both project and task conversations, embedded in native Outpost navigation if the integration passes its gates. The project-level conversation delegates rather than directly editing code. A unified native chat renderer is deferred for both conversation types.
 
 Future areas of responsibility (engineering, product, marketing, operations) may supply reusable context, instructions and permissions to agents spun up as needed. Permanent specialized agents and non-engineering workflows are out of scope for the first version.
 
@@ -56,25 +56,40 @@ Transcript visibility is a backend capability independent of the client.
 
 Development consumes inference too. Keep development and operational usage distinct. Approve the UX, implementation scope, acceptance criteria, development inference allowance and stopping conditions before using coding agents. Exact token caps may not be available; use enforceable limits where supported, otherwise bound the work and require a new decision before expanding it. Prefer deterministic scripts and CI that run directly, without a model supervising every command. Do not repeat completed tests or make speculative live inference retries. A technical test is not a substitute for a user-facing acceptance test.
 
-## Primary screens to design
+## Primary screens
 
-These are design requirements, not approved layouts. Create and review high-fidelity designs for both Apple platforms before authorizing implementation.
+The visual direction is approved in [design](design.md). These are functional requirements, not pixel-perfect layouts. Use actual SwiftUI controls and iterate on compact iPhone, expanded Duo and Mac after the integration proof.
 
 | Screen | Required experience |
 | --- | --- |
 | Projects | A clean list with project names, meaningful activity and items needing attention. |
 | Project | Prominent entry to its project conversation; a list of individual tasks with clear status and results. |
-| Project conversation | Brainstorm naturally, retrieve relevant context, delegate research, and authorize an agreed plan by saying “go ahead.” |
-| Task | Show status, useful summary, transcript access, and the ability to open the existing agent session in Rex. Allow steering, interrupt and cancellation where appropriate. |
-| Ready for review | Concise summary, verification status and GitHub PR link. No code diff viewer or merge controls. |
+| Project conversation | Actual interactive planning-agent terminal. Brainstorm naturally, retrieve relevant context, delegate research, and authorize an agreed plan by saying “go ahead.” No native chat renderer in v1. |
+| Task | Open directly into the actual live agent terminal, with native title/status toolbar and minimal actions. Provide terminal keyboard support, steering, interrupt, cancellation and direct Rex access where verified. Keep history available when the session ends. |
+| Ready for review | Keep the task view and history accessible; show a native banner or action leading to a concise summary, verification status and GitHub PR link. No code diff viewer or merge controls. |
 | Failure or blocked task | Plain-language reason, last known activity, available usage, and an appropriate next action. Never silently restart or consume more inference. |
 | Attention and settings | Actionable items across projects; connection, authorization and usage status. Keep normal operation free of repeated login or Keychain prompts. |
 
 Design offline/disconnected, reconnecting, loading, empty, running, failed, canceled and budget-paused states. Preserve drafts and conversation continuity across devices where feasible. Do not promise background notifications or automatic agent recovery until their mechanisms are verified.
 
-## Next design and feasibility work
+## Next feasibility work
 
-The owner has chosen Outpost as the intended primary client. The Rex spike now answers whether Rex can be reused as an interactive session backend, not whether Rex should replace Outpost. Product visual design and technical feasibility can be reviewed independently. Neither requires a production implementation at this point.
+The owner has chosen Outpost as the primary client and embedded terminals as the v1 direction. First validate Rex + libghostty + SwiftUI in a disposable, deterministic prototype; separately verify actual Basecamp-managed task attachment and transcript persistence. The approved design is not proof of either integration. No production implementation, host activation or model inference is needed for the first prototype.
+
+### Disposable terminal rendering spike (zero inference)
+
+Use a disposable local Rex session running a deterministic harmless terminal fixture, not a real agent, shell with unrestricted commands, or production session. First review the exact Rex API/stream contract, libghostty renderer vs. emulation scope, build support on iOS/macOS, dependency versions and licenses. Obtain separate approval before fetching/building any new dependency. Use existing Tailscale only if needed and separately approved for testing; no production API exposure. The prototype has no project management, model credentials, GitHub publisher or real jobs.
+
+| Scenario | Pass condition |
+| --- | --- |
+| Stream | Render the same fixture session in Rex and native SwiftUI on Mac and iPhone; use scoped authenticated access, not unrestricted Rex control credentials. |
+| Input | Send deterministic fixture input with keyboard, touch, special keys and hardware keyboard where available; verify the expected bytes and response. |
+| Display | Correct ANSI colors, Unicode, cursor, alternate screen, scrollback and resize behavior on compact and expanded layouts. Validate the renderer, not only a VT parser. |
+| Continuity | Disconnect/reconnect and switch clients without restarting the fixture; observe consistent session identity and current output. Define resize ownership and concurrent input behavior. |
+| Experience | Owner evaluates scrolling, typing, latency, selection and keyboard behavior on real devices, including expanded Duo; record measurable findings and limitations rather than asserting fluidity. |
+| Failure | Missing or revoked access, server loss and unrelated session access are refused or clearly reported; no new Keychain prompts, host privilege changes or fallback host shell. |
+
+Stop on unsupported protocols, missing rendering support, unsafe access or exhausted development allowance. Keep results per platform; do not assume a Mac success establishes iOS feasibility. No production changes, real inference, package installation scripts or automatic retries. The next slice requires a new owner decision. A failure may justify a smaller supported alternative, not a silent return to native chat or a new custom terminal stack.
 
 ### Disposable interaction and transcript spike
 
@@ -95,4 +110,4 @@ Use synthetic inference only, no production changes or new privileges or depende
 
 A real owner-directed task must be submitted from the intended native interface, continue when the app is closed, and produce a reviewable PR without routine owner involvement. The owner must be able to understand a failed task without an AI troubleshooting session. Verify the exact deployed service, credential environment and both client platforms, not only a terminal or mock demo. Use synthetic and direct deterministic checks before approving one bounded real trial. No recurring Keychain prompts; no new permissions or automatic merge/deploy. Do not equate backend component tests with this end-to-end acceptance.
 
-The owner reviews high-fidelity designs, technical spike scope and evidence, and the implementation budget before further work is authorized. See [architecture](architecture.md) for component boundaries and [roadmap](roadmap.md) for sequencing and outstanding security gates.
+The owner reviews the technical spike scope and evidence and the implementation budget before further work is authorized. Refine the approved visual direction with live SwiftUI iteration, not additional speculative mockups. See [architecture](architecture.md) for component boundaries and [roadmap](roadmap.md) for sequencing and outstanding security gates.
