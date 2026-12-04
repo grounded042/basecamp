@@ -129,7 +129,7 @@ test("access denies removed, expired, blocked and mismatched grants without sign
     async listModels() { return []; },
   };
   const emit = () => assert.fail("unexpected access handoff");
-  await assert.rejects(useSession({ registration, record: expired }, "access", sdk, emit, signal, now), /revoked/);
+  await assert.rejects(useSession({ registration, record: expired }, "access", sdk, emit, signal, now), (error) => error.code === 5 && error.cause?.message === "revoked");
   await assert.rejects(useSession({ registration, record: future }, "access", sdk, emit, signal, now), /not ready/);
   await assert.rejects(useSession({ registration: store, record: connection }, "access", sdk, emit, signal, now), /enrolled/);
   await assert.rejects(useSession({ registration }, "access", sdk, emit, signal, now), /enrolled/);

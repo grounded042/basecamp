@@ -88,6 +88,10 @@ basecamp run -agent codex-synthetic -repo "$fixture" \
   -out "$patch" -timeout 2m </dev/null
 ```
 
+## Standing admission and failure evidence
+
+The standalone runner and daemon check policy and allowance, the exact pinned publisher and the SIWC session before reserving an attempt. The publisher preflight checks GitHub App scope, protection and the pinned base, then revokes its scoped installation token. Credential refusal before reservation consumes no attempt. A charged attempt remains charged after later failure. The daemon exposes the saved stage and safe reason through job history and watch. [Standing reliability](standing-reliability.md#approved-architecture-and-implementation)
+
 ## Live Rex pilot
 
 On 2026-12-01 the owner launched one `basecamp unattended` batch from a regular Rex terminal after one private-window ChatGPT enrollment. Both offline Tart workers completed. The second job used the same Keychain-backed session without another sign-in or approval. The host recorded two inference requests and two completed streams per job, four total of six permitted. The policy required included-only use. The request counts do not measure the fraction of the ChatGPT plan consumed or verify billing.

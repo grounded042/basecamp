@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/codex"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
@@ -145,7 +148,8 @@ func TestLiveStandingDraft(t *testing.T) {
 set -eu
 test ! -t 0
 test -z "${ACCESS_TOKEN-}${GH_TOKEN-}"
-test "$1 $2" = 'publish -confirm-publish'
+test "$1" = publish
+mode=$2
 shift 2
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -155,30 +159,41 @@ while [ "$#" -gt 0 ]; do
     -patch) /bin/cat "$2" > %q ;;
     -patch-sha256) sum=$(/usr/bin/shasum -a 256 %q); test "${sum%%%% *}" = "$2" ;;
   esac
-  shift 2
+  if [ "$1" = -execution-events ]; then shift; else shift 2; fi
 done
-printf 'Draft pull request https://github.com/owner/repo/pull/9\n'
+for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup; do
+  printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
+done
+if [ "$mode" = -confirm-publish ]; then
+  printf '{"stage":"github_branch","outcome":"passed"}\n'
+  printf '{"stage":"github_draft","outcome":"passed","pull_request":9}\n'
+fi
+printf '{"stage":"publisher","outcome":"passed"}\n'
 `, base, jobID, received, received)
 	if err := os.WriteFile(publisher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	p := standingPolicy{ExpiresAt: time.Now().Add(3 * time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
+	p := standingPolicy{
+		ExpiresAt: time.Now().Add(3 * time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 		Tart: tartBin, Image: image, ImageSHA256: digest, Codex: native, Source: source, Repository: "owner/repo",
 		RepositoryID: 1, AppID: 2, InstallationID: 3, CIAppID: 4, Check: "fixture-check", GitHubHome: dir,
 		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
-		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"}}
-	var output draftOutput
-	var progress []string
+		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"},
+	}
+	var draft int64
+	ctx = execution.WithObserver(ctx, func(event execution.Event) error {
+		if event.Stage == execution.Draft {
+			draft = event.PullRequest
+		}
+		return nil
+	})
 	if err := p.executeJob(ctx, dir, "Exercise the offline synthetic model", nil, codex.Agent{Binary: native},
-		standingExecution{id: jobID, output: &output, audit: io.Discard, status: func(event string) error {
-			progress = append(progress, event)
-			return nil
-		}}); err != nil {
+		standingExecution{id: jobID}); err != nil {
 		t.Fatal(err)
 	}
-	if receipt := output.review(p.Repository); receipt == nil || receipt.URL != "https://github.com/owner/repo/pull/9" || len(progress) != 2 {
-		t.Fatal("standing execution did not return the draft receipt and progress")
+	if draft != 9 {
+		t.Fatal("standing execution did not report the draft receipt")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "attempt-"+jobID)); err != nil {
 		t.Fatal("standing execution did not charge the same job ID")
@@ -193,7 +208,134 @@ printf 'Draft pull request https://github.com/owner/repo/pull/9\n'
 	if got, err := os.ReadFile(canary); err != nil || string(got) != "host working copy\n" {
 		t.Fatal("host canary changed")
 	}
-	if err := p.execute(ctx, dir, "A second job", nil, codex.Agent{Binary: native}); err == nil || !strings.Contains(err.Error(), "allowance exhausted") {
+	if err := p.execute(ctx, dir, "A second job", nil, codex.Agent{Binary: native}, nil); err == nil || !strings.Contains(err.Error(), "allowance exhausted") {
 		t.Fatalf("subsequent job exceeded the approved budget: %v", err)
+	}
+}
+
+func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
+	for _, tc := range []struct {
+		name                                                  string
+		publisherFailure                                      bool
+		sessionErr                                            error
+		invalidToken, expire, exhausted, changePolicy, cancel bool
+		wantStage                                             execution.Stage
+		wantReason                                            execution.Reason
+		wantAttempts, wantPublisher, wantSession              int
+	}{
+		{name: "expired", expire: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
+		{name: "exhausted", exhausted: true, wantStage: execution.Policy, wantReason: execution.AllowanceExhausted, wantAttempts: 1},
+		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
+		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
+		{name: "Keychain refuses subscription", sessionErr: execution.OSStatus(-25308), wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
+		{name: "renewal write refused and revoked", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevokedAfterStorageFailure), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
+		{name: "invalid access token", invalidToken: true, wantStage: execution.Subscription, wantReason: execution.SessionInvalid, wantPublisher: 1, wantSession: 1},
+		{name: "policy changed during preflight", changePolicy: true, wantStage: execution.Admission, wantReason: execution.PolicyUnavailable, wantPublisher: 1, wantSession: 1},
+		{name: "cancel before reservation", cancel: true, wantStage: execution.Admission, wantReason: execution.Canceled, wantPublisher: 1, wantSession: 1},
+		{name: "attempt charged before provisioning", wantStage: execution.Provision, wantReason: execution.ProvisionFailed, wantAttempts: 1, wantPublisher: 1, wantSession: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			git := func(args ...string) {
+				t.Helper()
+				if data, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput(); err != nil {
+					t.Fatalf("fixture git: %v %s", err, data)
+				}
+			}
+			git("init", "--quiet", "--template=", "--initial-branch=main")
+			git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base")
+			path, seen := filepath.Join(dir, "publisher"), filepath.Join(dir, "publisher.calls")
+			script := fmt.Sprintf("#!/bin/sh\nset -eu\n[ \"$1 $2\" = 'publish -verify-app' ]\nprintf 'verify\n' >> %q\n", seen)
+			if tc.publisherFailure {
+				script += `printf '%s
+' '{"stage":"app_signing","outcome":"failed","reason":"check_app_key_and_signing_authorization","os_status":-25308}' '{"stage":"publisher","outcome":"failed","reason":"check_publisher_pin_or_child_protocol"}'
+printf 'synthetic-publisher-secret' >&2
+exit 1
+`
+			} else {
+				script += `for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup publisher; do
+  printf '{"stage":"%s","outcome":"passed"}
+' "$stage"
+done
+`
+			}
+			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := standingPolicy{
+				ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
+				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
+				Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
+				InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
+				AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: path,
+				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))), AllowedPaths: []string{"README.md"},
+			}
+			if tc.expire {
+				p.ExpiresAt = time.Now().Add(-time.Minute)
+			}
+			if tc.exhausted {
+				if err := reserveAttempt(dir, "previous", 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var events []execution.Event
+			ctx = execution.WithObserver(ctx, func(e execution.Event) error {
+				events = append(events, e)
+				return nil
+			})
+			sessionCalls := 0
+			session := func(ctx context.Context, action string) (string, error) {
+				sessionCalls++
+				n, _ := countAttempts(dir)
+				if action != "access" || n != 0 {
+					t.Fatalf("credential checked after reservation or wrong action: %s %d", action, n)
+				}
+				if tc.sessionErr != nil {
+					return "", errors.Join(tc.sessionErr, errors.New("synthetic-token-canary"))
+				}
+				if tc.invalidToken {
+					return "invalid-fixture-token", nil
+				}
+				payload := fmt.Sprintf(`{"iss":"https://auth.openai.com","aud":"https://api.openai.com/v1","client_id":"oaiapp_fixture","scope":"chatgpt.tokens.use.direct resource.invoke","exp":%d}`, time.Now().Add(time.Hour).Unix())
+				return "e30." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".eA", nil
+			}
+			err := p.executeJob(ctx, dir, "Check fixture admission", session, nil, standingExecution{
+				id: "fixture-admission", recheck: func() error {
+					if tc.cancel {
+						cancel()
+					}
+					if tc.changePolicy {
+						return errors.New("synthetic policy pin changed")
+					}
+					return nil
+				},
+			})
+			if err == nil {
+				t.Fatal("fixture should fail before publishing or inference")
+			}
+			var firstFailure execution.Event
+			for _, event := range events {
+				if strings.Contains(event.String(), "canary") || strings.Contains(event.String(), "synthetic-publisher-secret") ||
+					event.Stage == execution.Provider || event.Stage == execution.Branch || event.Stage == execution.Draft {
+					t.Fatalf("unexpected durable evidence: %+v", event)
+				}
+				if firstFailure.Stage == "" && event.Outcome == execution.Failed {
+					firstFailure = event
+				}
+			}
+			n, _ := countAttempts(dir)
+			calls, _ := os.ReadFile(seen)
+			if firstFailure.Stage != tc.wantStage || firstFailure.Reason != tc.wantReason || n != tc.wantAttempts ||
+				strings.Count(string(calls), "verify") != tc.wantPublisher || sessionCalls != tc.wantSession {
+				t.Fatalf("stage or side effects: events %v, attempts %d, publisher %q, SIWC %d", events, n, calls, sessionCalls)
+			}
+			if tc.sessionErr != nil && errors.Is(tc.sessionErr, siwc.ErrRevokedAfterStorageFailure) {
+				if got := events[len(events)-1]; got.Stage != execution.SIWCRevocation || got.Outcome != execution.Passed {
+					t.Fatalf("missing confirmed revocation after rotation failure: %v", events)
+				}
+			}
+		})
 	}
 }

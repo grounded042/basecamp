@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 type fixtureTransport func(*http.Request) (*http.Response, error)
@@ -77,9 +79,11 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 	if err := os.WriteFile(patchPath, []byte(textPatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	r := Request{Repository: "owner/repo", Source: source, Base: base, JobID: "test-job", Check: "checks/test",
+	r := Request{
+		Repository: "owner/repo", Source: source, Base: base, JobID: "test-job", Check: "checks/test",
 		PatchFile: patchPath, PatchSHA256: patchDigest(textPatch), KeyFile: keyPath,
-		RepositoryID: 7, AppID: 5, InstallationID: 6, CIAppID: 42}
+		RepositoryID: 7, AppID: 5, InstallationID: 6, CIAppID: 42,
+	}
 	prepared, err := preparePatch(context.Background(), git, source, base, []byte(textPatch), r.PatchSHA256)
 	if err != nil {
 		t.Fatal(err)
@@ -109,6 +113,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		{name: "ambiguous signing key"},
 		{name: "unavailable keychain"},
 		{name: "verify app only", mint: 1, revoke: 1, useOwnerGH: true},
+		{name: "verify app with pinned base", mint: 1, revoke: 1, useOwnerGH: true},
+		{name: "verify app with stale base", mint: 1, revoke: 1},
+		{name: "verify app with denied owner lookup", mint: 1, revoke: 1, useOwnerGH: true, ownerChanges: 1},
+		{name: "verify app with missing protection evidence", mint: 1, revoke: 1},
 		{name: "verify app token remains usable", mint: 1, revoke: 1},
 		{name: "extra app permission"},
 		{name: "wrong token scope", mint: 1, revoke: 1},
@@ -138,6 +146,9 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 			case "verify app only", "verify app token remains usable":
 				r.VerifyOnly = true
 				r.Source, r.Base, r.JobID, r.PatchFile, r.PatchSHA256 = "", "", "", "", ""
+			case "verify app with pinned base", "verify app with stale base", "verify app with denied owner lookup", "verify app with missing protection evidence":
+				r.VerifyOnly = true
+				r.JobID, r.PatchFile, r.PatchSHA256 = "", "", ""
 			}
 			if tc.useOwnerGH {
 				r.OwnerGH = ownerGHFixture(t, `
@@ -193,7 +204,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "GET /installation/repositories":
 					if revoke > 0 {
 						revocationChecks++
-						if tc.name == "verify app only" {
+						if tc.name != "verify app token remains usable" {
 							return jsonReply(401, `{}`), nil
 						}
 					}
@@ -207,7 +218,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 						revision := "2026-11-28T00:00:00Z"
 						if tc.ownerChanges > 0 && rulesReads >= tc.ownerChanges {
 							revision = "2026-11-29T00:00:00Z"
-							if tc.name == "owner login lost" {
+							if tc.name == "owner login lost" || tc.name == "verify app with denied owner lookup" {
 								revision = "denied"
 							}
 						}
@@ -229,7 +240,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					if tc.useOwnerGH {
 						t.Fatal("supervised verification used the App token to read ruleset details")
 					}
-					if tc.name == "hidden bypass" {
+					if tc.name == "hidden bypass" || tc.name == "verify app with missing protection evidence" {
 						return jsonReply(200, `{"id":1,"target":"branch","enforcement":"active"}`), nil
 					}
 					return jsonReply(200, `{"id":1,"target":"branch","enforcement":"active","bypass_actors":[]}`), nil
@@ -240,7 +251,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					return jsonReply(200, `{"id":2,"target":"branch","enforcement":"active","bypass_actors":[]}`), nil
 				case "GET " + repo + "/git/ref/heads/main":
 					sha := base
-					if tc.name == "stale revision" {
+					if tc.name == "stale revision" || tc.name == "verify app with stale base" {
 						sha = newCommit
 					}
 					return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/main","object":{"type":"commit","sha":%q}}`, sha)), nil
@@ -274,8 +285,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					return jsonReply(201, fmt.Sprintf(`{"sha":%q}`, tree)), nil
 				case "POST " + repo + "/git/commits":
 					writes = append(writes, "commits")
-					jsonFixture(t, req, map[string]any{"message": "chore(basecamp): publish approved job test-job",
-						"tree": prepared.resultTree, "parents": []string{base}})
+					jsonFixture(t, req, map[string]any{
+						"message": "chore(basecamp): publish approved job test-job",
+						"tree":    prepared.resultTree, "parents": []string{base},
+					})
 					return jsonReply(201, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q},"parents":[{"sha":%q}]}`, newCommit, prepared.resultTree, base)), nil
 				case "POST " + repo + "/git/refs":
 					writes = append(writes, "refs")
@@ -287,8 +300,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					return jsonReply(201, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, newCommit)), nil
 				case "POST " + repo + "/pulls":
 					writes = append(writes, "pulls")
-					jsonFixture(t, req, map[string]any{"title": "Basecamp job test-job",
-						"body": "Patch validated against `" + base + "`. Review the changes before merging.", "head": branch, "base": "main", "draft": true})
+					jsonFixture(t, req, map[string]any{
+						"title": "Basecamp job test-job",
+						"body":  "Patch validated against `" + base + "`. Review the changes before merging.", "head": branch, "base": "main", "draft": true,
+					})
 					if tc.name == "PR failed" {
 						return jsonReply(422, `{"message":"synthetic-installation-token"}`), nil
 					}
@@ -304,13 +319,60 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					return nil, nil
 				}
 			})
-			result, err := api.publish(context.Background(), git, r)
-			if (err == nil) != (tc.name == "published" || tc.name == "published with owner lookup" || tc.name == "verify app only") ||
+			var events []execution.Event
+			ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+				events = append(events, e)
+				return nil
+			})
+			result, err := api.publish(ctx, git, r)
+			if (err == nil) != (tc.name == "published" || tc.name == "published with owner lookup" || tc.name == "verify app only" || tc.name == "verify app with pinned base") ||
 				(err != nil && strings.Contains(err.Error(), token)) {
 				t.Fatalf("unexpected result error: %v", err)
 			}
 			if r.VerifyOnly && (revocationChecks != 1 || rulesReads != 1) {
 				t.Fatalf("app verification ran %d rules checks and %d revocation checks", rulesReads, revocationChecks)
+			}
+			branch, draft, basePassed := false, int64(0), false
+			var failure execution.Event
+			for _, event := range events {
+				if strings.Contains(event.String(), token) {
+					t.Fatal("token made it into durable evidence")
+				}
+				if event.Outcome == execution.Passed {
+					branch = branch || event.Stage == execution.Branch
+					basePassed = basePassed || event.Stage == execution.Base
+					if event.Stage == execution.Draft {
+						draft = event.PullRequest
+					}
+				}
+				if event.Outcome == execution.Failed && failure.Stage == "" {
+					failure = event
+				}
+			}
+			if branch != (tc.result.Branch != "") || draft != tc.result.PullRequest {
+				t.Fatalf("missing confirmed publishing evidence: %v", events)
+			}
+			switch tc.name {
+			case "verify app with pinned base":
+				if !basePassed {
+					t.Fatal("preflight skipped the pinned base check")
+				}
+			case "verify app with stale base":
+				if failure.Stage != execution.Base || failure.Reason != execution.BaseFailed {
+					t.Fatalf("unexpected base refusal: %v", events)
+				}
+			case "verify app with denied owner lookup", "verify app with missing protection evidence":
+				if failure.Stage != execution.Protection || failure.Reason != execution.ProtectionFailed {
+					t.Fatalf("unexpected ruleset refusal: %v", events)
+				}
+			case "PR failed":
+				if failure.Stage != execution.Draft || failure.HTTPStatus != 422 {
+					t.Fatalf("missing publish failure evidence: %v", events)
+				}
+			case "token revocation failed":
+				if failure.Stage != execution.TokenCleanup || failure.HTTPStatus != 503 {
+					t.Fatalf("missing cleanup failure evidence: %v", events)
+				}
 			}
 			if result != tc.result || mint != tc.mint || revoke != tc.revoke || !reflect.DeepEqual(writes, tc.writes) {
 				t.Fatalf("result=%+v mint=%d revoke=%d writes=%v", result, mint, revoke, writes)

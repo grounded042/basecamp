@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 )
 
@@ -55,8 +56,9 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	if err := ValidateTarget(r); err != nil {
 		return Result{}, err
 	}
-	if r.VerifyOnly && (r.Source != "" || r.Base != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "") {
-		return Result{}, errors.New("App verification does not accept source, patch, base, or job inputs")
+	if r.VerifyOnly && (r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "" ||
+		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1"))) {
+		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no job or patch")
 	}
 	if (r.KeyFile != "" && r.Keychain != "") || (!filepath.IsAbs(r.KeyFile) && !filepath.IsAbs(r.Keychain)) {
 		return Result{}, errors.New("select exactly one absolute signing source with -app-keychain or -app-key")
@@ -66,100 +68,139 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 	var prepared preparedPatch
 	if !r.VerifyOnly {
+		if err := execution.Mark(ctx, execution.PublisherPatch, execution.Started); err != nil {
+			return Result{}, err
+		}
 		if !jobIDPattern.MatchString(r.JobID) || !filepath.IsAbs(r.Source) || !filepath.IsAbs(r.PatchFile) {
-			return Result{}, errors.New("expected a unique job ID and absolute source and patch paths")
+			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("expected a unique job ID and absolute source and patch paths"))
 		}
 		patch, err := readRegular(r.PatchFile, diskio.MaxPatch, false)
 		if err != nil {
-			return Result{}, errors.New("could not read a bounded, regular patch artifact")
+			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("could not read a bounded, regular patch artifact"))
 		}
 		prepared, err = preparePatch(ctx, git, r.Source, r.Base, patch, r.PatchSHA256)
-		if err != nil {
+		if err := execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, err); err != nil {
 			return Result{}, err
 		}
 	}
-	jwt, err := appJWT(r, time.Now())
-	if err != nil {
+	var jwt string
+	if err := githubCheck(ctx, execution.AppSigning, execution.SigningFailed, func() error {
+		var err error
+		jwt, err = appJWT(r, time.Now())
+		return err
+	}); err != nil {
 		return Result{}, err
 	}
 	repo := "/repos/" + r.Repository
-	if err := g.verifyApp(ctx, r, repo, jwt); err != nil {
+	if err := githubCheck(ctx, execution.AppScope, execution.ScopeFailed, func() error { return g.verifyApp(ctx, r, repo, jwt) }); err != nil {
 		return Result{}, err
 	}
-	token, err := g.installationToken(ctx, r, jwt)
+	if err := execution.Mark(ctx, execution.AppScope, execution.Started); err != nil {
+		return Result{}, err
+	}
+	token, tokenErr := g.installationToken(ctx, r, jwt)
 	if token != "" {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			if revokeErr := g.call(cleanup, http.MethodDelete, "/installation/token", token, 204, nil, nil); revokeErr != nil {
-				err = errors.Join(err, errors.New("could not confirm GitHub installation token revocation"))
-				return
+			_ = execution.Mark(cleanup, execution.TokenCleanup, execution.Started)
+			revokeErr := g.call(cleanup, http.MethodDelete, "/installation/token", token, 204, nil, nil)
+			if revokeErr == nil && r.VerifyOnly {
+				revokeErr = g.call(cleanup, http.MethodGet, tokenReposPath, token, http.StatusUnauthorized, nil, nil)
 			}
-			if r.VerifyOnly && err == nil {
-				if probeErr := g.call(cleanup, http.MethodGet, tokenReposPath, token, http.StatusUnauthorized, nil, nil); probeErr != nil {
-					err = errors.New("GitHub did not confirm that the revoked installation token is unusable")
-				}
+			if revokeErr != nil {
+				revokeErr = errors.Join(errors.New("could not confirm GitHub installation token revocation"), revokeErr)
 			}
+			// Always attempt revocation, even if the parent's evidence stream failed.
+			err = errors.Join(err, githubFinish(cleanup, execution.TokenCleanup, execution.CleanupFailed, revokeErr))
 		}()
 	}
-	if err != nil {
+	if err := githubFinish(ctx, execution.AppScope, execution.ScopeFailed, tokenErr); err != nil {
 		return Result{}, err
 	}
 	var protection protectionCheck
-	if err := protection.verify(ctx, g, repo, token, r); err != nil {
+	verifyProtection := func() error {
+		return githubCheck(ctx, execution.Protection, execution.ProtectionFailed, func() error {
+			return protection.verify(ctx, g, repo, token, r)
+		})
+	}
+	verifyBase := func() error {
+		return githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
+			if r.VerifyOnly {
+				out, err := gitinput.Command(ctx, git, r.Source, "rev-parse", "--verify", r.Base+"^{tree}").Output()
+				prepared.baseTree = strings.TrimSpace(string(out))
+				if err != nil || gitinput.ObjectFormat(prepared.baseTree) != "sha1" {
+					return errors.New("pinned local base tree is unavailable")
+				}
+			}
+			return g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree)
+		})
+	}
+	if err := verifyProtection(); err != nil {
 		return Result{}, err
+	}
+	if !r.VerifyOnly || r.Base != "" {
+		if err := verifyBase(); err != nil {
+			return Result{}, err
+		}
 	}
 	if r.VerifyOnly {
 		return Result{}, nil
-	}
-	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
-		return Result{}, err
 	}
 	branch := "basecamp/" + r.JobID
 	var existing gitRef
 	err = g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+branch, token, 200, nil, &existing)
 	var status githubStatus
 	if err == nil {
-		return Result{}, errors.New("the job branch already exists")
+		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, errors.New("the job branch already exists"))
 	}
 	if !errors.As(err, &status) || status.code != http.StatusNotFound {
-		return Result{}, err
+		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
-	commit, err := g.createCommit(ctx, repo, token, r, prepared)
-	if err != nil {
+	var commit string
+	if err := githubCheck(ctx, execution.Commit, execution.CommitFailed, func() error {
+		var err error
+		commit, err = g.createCommit(ctx, repo, token, r, prepared)
+		return err
+	}); err != nil {
 		return Result{}, err
 	}
 	// Confirm approval and CI rules and the pinned base immediately before
 	// exposing the new commit as a repository branch.
-	if err := protection.verify(ctx, g, repo, token, r); err != nil {
+	if err := verifyProtection(); err != nil {
 		return Result{}, err
 	}
-	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
+	if err := verifyBase(); err != nil {
 		return Result{}, err
 	}
 	ref := "refs/heads/" + branch
 	var created gitRef
-	if err := g.call(ctx, http.MethodPost, repo+"/git/refs", token, 201,
-		map[string]string{"ref": ref, "sha": commit}, &created); err != nil {
-		return Result{}, err
-	}
-	if !created.matches(ref, commit) {
-		return Result{}, errors.New("GitHub returned an unexpected branch after creation")
-	}
-
-	result := Result{Branch: branch}
-	if err := protection.verify(ctx, g, repo, token, r); err != nil {
+	var result Result
+	if err := githubCheck(ctx, execution.Branch, execution.BranchFailed, func() error {
+		if err := g.call(ctx, http.MethodPost, repo+"/git/refs", token, 201,
+			map[string]string{"ref": ref, "sha": commit}, &created); err != nil {
+			return err
+		}
+		if !created.matches(ref, commit) {
+			return errors.New("GitHub returned an unexpected branch after creation")
+		}
+		result.Branch = branch
+		return nil
+	}); err != nil {
 		return result, err
 	}
-	if err := g.verifyBase(ctx, repo, token, r.Base, prepared.baseTree); err != nil {
+	if err := verifyProtection(); err != nil {
+		return result, err
+	}
+	if err := verifyBase(); err != nil {
 		return result, err
 	}
 	var published gitRef
 	if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+branch, token, 200, nil, &published); err != nil {
-		return result, err
+		return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
 	if !published.matches(ref, commit) {
-		return result, errors.New("job branch changed before pull request creation")
+		return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, errors.New("job branch changed before pull request creation"))
 	}
 	body := map[string]any{
 		"title": "Basecamp job " + r.JobID,
@@ -180,14 +221,36 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 			SHA string `json:"sha"`
 		} `json:"base"`
 	}
-	if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, 201, body, &pr); err != nil {
+	if err := execution.Mark(ctx, execution.Draft, execution.Started); err != nil {
 		return result, err
 	}
+	if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, 201, body, &pr); err != nil {
+		return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
+	}
 	if pr.Number <= 0 || !pr.Draft || pr.Head.Ref != branch || pr.Head.SHA != commit || pr.Base.Ref != "main" || pr.Base.SHA != r.Base {
-		return result, errors.New("GitHub returned an unexpected draft pull request")
+		return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, errors.New("GitHub returned an unexpected draft pull request"))
 	}
 	result.PullRequest = pr.Number
-	return result, nil
+	return result, execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: pr.Number})
+}
+
+func githubCheck(ctx context.Context, stage execution.Stage, reason execution.Reason, fn func() error) error {
+	if err := execution.Mark(ctx, stage, execution.Started); err != nil {
+		return err
+	}
+	return githubFinish(ctx, stage, reason, fn())
+}
+
+func githubFinish(ctx context.Context, stage execution.Stage, reason execution.Reason, err error) error {
+	if err == nil {
+		return execution.Mark(ctx, stage, execution.Passed)
+	}
+	e := execution.Failure(stage, reason, err)
+	var status githubStatus
+	if errors.As(err, &status) {
+		e.HTTPStatus = status.code
+	}
+	return errors.Join(err, execution.Record(ctx, e))
 }
 
 type gitRef struct {

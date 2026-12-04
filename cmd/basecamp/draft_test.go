@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/publish"
 )
 
@@ -57,8 +58,10 @@ exit 1`, log, received)
 			}
 			draft := draftOptions{
 				publisher: bin, publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
-				request: publish.Request{Repository: "owner/repo", Source: tmp, Base: base, JobID: "fixture",
-					OwnerReviewRulesetID: tc.ownerReviewRulesetID},
+				request: publish.Request{
+					Repository: "owner/repo", Source: tmp, Base: base, JobID: "fixture",
+					OwnerReviewRulesetID: tc.ownerReviewRulesetID,
+				},
 			}
 			var prompt bytes.Buffer
 			terminal := struct {
@@ -89,8 +92,10 @@ exit 1`, log, received)
 			if got, err := os.ReadFile(received); err != nil || !bytes.Equal(got, patch) {
 				t.Fatalf("publisher did not receive the exact worker bytes: %v", err)
 			}
-			pairs := []string{"publish\n-confirm-publish\n", "-base\n" + base + "\n",
-				"-patch-sha256\n" + digest + "\n", "-source\n" + tmp + "\n"}
+			pairs := []string{
+				"publish\n-confirm-publish\n", "-base\n" + base + "\n",
+				"-patch-sha256\n" + digest + "\n", "-source\n" + tmp + "\n",
+			}
 			if tc.ownerReviewRulesetID != 0 {
 				pairs = append(pairs, fmt.Sprintf("-owner-review-ruleset-id\n%d\n", tc.ownerReviewRulesetID))
 			} else if bytes.Contains(args, []byte("-owner-review-ruleset-id\n")) {
@@ -113,5 +118,27 @@ func TestReadApprovalCancellation(t *testing.T) {
 	defer cancel()
 	if err := readApproval(ctx, input, strings.Repeat("a", 64)); err != context.DeadlineExceeded {
 		t.Fatalf("approval deadline: got %v, want %v", err, context.DeadlineExceeded)
+	}
+}
+
+func TestStandingPatchRejectionRecordsCleanupBeforePublisher(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	t.Setenv("TMPDIR", t.TempDir())
+	draft := draftOptions{structured: true}
+	patch := []byte("synthetic invalid patch")
+	err := draft.publishPatch(ctx, patch, func(r publish.Request) error {
+		return publish.ValidateStandingPatch(ctx, r, patch, []string{"docs/control.md"})
+	})
+	if err == nil || len(events) != 3 || events[1].Stage != execution.Patch ||
+		events[1].Reason != execution.PatchRejected || events[2].Stage != execution.DraftCleanup ||
+		events[2].Outcome != execution.Passed {
+		t.Fatalf("unexpected patch rejection evidence: %v", events)
+	}
+	if entries, err := os.ReadDir(os.TempDir()); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected patch left disposable files: %v", err)
 	}
 }

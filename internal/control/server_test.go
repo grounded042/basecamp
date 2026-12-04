@@ -7,8 +7,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 type fixtureRunner struct {
@@ -104,9 +107,13 @@ func TestProjectLifecycle(t *testing.T) {
 
 func TestCrashRecoveryPausesAndDoesNotReplay(t *testing.T) {
 	dir := shortTestDir(t)
-	state := snapshot{Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
-		Jobs: map[string]Job{"running": {ID: "running", Project: "demo", Status: Running},
-			"queued": {ID: "queued", Project: "demo", Status: Queued}}}
+	state := snapshot{
+		Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
+		Jobs: map[string]Job{
+			"running": {ID: "running", Project: "demo", Status: Running},
+			"queued":  {ID: "queued", Project: "demo", Status: Queued},
+		},
+	}
 	if err := save(dir, state); err != nil {
 		t.Fatal(err)
 	}
@@ -235,4 +242,111 @@ func waitStatus(t *testing.T, dir, path, want string) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("job did not reach %s", want)
+}
+
+type standingFixture struct {
+	run func(context.Context) error
+}
+
+func (r standingFixture) Profile(_, _ string) (Profile, error) {
+	return Profile{Pin: "fixture", Mode: "standing", Repository: "owner/repo", Allowed: true}, nil
+}
+
+func (r standingFixture) Run(ctx context.Context, _ Project, _ Job, _ func(string) error) (*Review, error) {
+	return nil, r.run(ctx)
+}
+
+func TestStandingEvidenceSurvivesRestart(t *testing.T) {
+	dir := shortTestDir(t)
+	init := snapshot{
+		Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
+		Jobs: map[string]Job{"fixture": {ID: "fixture", Project: "demo", Status: Queued}},
+	}
+	r := standingFixture{run: func(ctx context.Context) error {
+		if err := execution.Admit(ctx, func() error { return nil }); err != nil {
+			return err
+		}
+		for _, e := range []execution.Event{
+			{Stage: execution.Admission, Outcome: execution.Passed},
+			{Stage: execution.Provider, Outcome: execution.Dispatched},
+			{Stage: execution.Provider, Outcome: execution.Forwarded},
+			{Stage: execution.Branch, Outcome: execution.Passed},
+			{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: 123},
+			{Stage: execution.TokenCleanup, Outcome: execution.Failed, Reason: execution.CleanupFailed, HTTPStatus: 503},
+		} {
+			if err := execution.Record(ctx, e); err != nil {
+				return err
+			}
+		}
+		return errors.New("synthetic-credential-canary")
+	}}
+	s := &server{dir: dir, runner: r, state: init, fault: make(chan error, 1)}
+	if !s.runNext(t.Context()) {
+		t.Fatal("fixture did not run")
+	}
+	state, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := state.Jobs["fixture"]
+	if j.Status != Failed || j.Failure == nil || j.Failure.Stage != execution.TokenCleanup ||
+		j.Review == nil || j.Review.URL != "https://github.com/owner/repo/pull/123" || len(j.Events) != 8 {
+		t.Fatalf("unexpected persisted result: %+v", j)
+	}
+	j.Status = Running
+	state.Jobs[j.ID] = j
+	if err := recoverJobs(dir, state); err != nil {
+		t.Fatal(err)
+	}
+	state, err = load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := state.Jobs[j.ID]; got.Status != Interrupted || got.Review == nil ||
+		got.Review.URL != j.Review.URL || len(got.Events) != 9 || !state.Projects["demo"].Paused {
+		t.Fatalf("interruption discarded evidence: %+v", got)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil || strings.Contains(string(raw), "synthetic-credential-canary") {
+		t.Fatalf("persisted unsanitized error, or could not read state: %v", err)
+	}
+}
+
+func TestStandingCancellationPrecedesReservation(t *testing.T) {
+	dir := shortTestDir(t)
+	init := snapshot{
+		Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
+		Jobs: map[string]Job{"fixture": {ID: "fixture", Project: "demo", Status: Queued, Standing: true}},
+	}
+	checking, tryReserve := make(chan struct{}), make(chan struct{})
+	r := standingFixture{run: func(ctx context.Context) error {
+		close(checking)
+		<-tryReserve
+		return execution.Admit(ctx, func() error {
+			t.Error("canceled preflight reserved an attempt")
+			return nil
+		})
+	}}
+	s := &server{dir: dir, runner: r, state: init, fault: make(chan error, 1)}
+	done := make(chan bool, 1)
+	go func() { done <- s.runNext(t.Context()) }()
+	select {
+	case <-checking:
+	case <-time.After(time.Second):
+		t.Fatal("preflight did not start")
+	}
+	s.mu.Lock()
+	status := s.state.Jobs["fixture"].Status
+	s.mu.Unlock()
+	canceled, err := s.cancel("demo", "fixture")
+	close(tryReserve)
+	if status != Checking || err != nil || canceled.Status != Canceling {
+		t.Fatalf("could not cancel checking job: %s, %+v, %v", status, canceled, err)
+	}
+	if !<-done {
+		t.Fatal("could not persist canceled job")
+	}
+	if s.state.Jobs["fixture"].Status != Canceled {
+		t.Fatal("job did not finish canceled")
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 var (
@@ -62,8 +64,10 @@ func Serve(ctx context.Context, dir string, runner Runner) error {
 	}
 	defer listener.Close()
 	s := &server{dir: dir, runner: runner, state: state, wake: make(chan struct{}, 1), fault: make(chan error, 1)}
-	httpd := &http.Server{Handler: s.routes(), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
-		IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4 << 10}
+	httpd := &http.Server{
+		Handler: s.routes(), ReadTimeout: 5 * time.Second, WriteTimeout: 10 * time.Second,
+		IdleTimeout: 5 * time.Second, MaxHeaderBytes: 4 << 10,
+	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan struct{})
@@ -222,7 +226,10 @@ func (s *server) submit(id, task string) (Job, error) {
 	}
 	var nonce [12]byte
 	rand.Read(nonce[:])
-	j := Job{ID: hex.EncodeToString(nonce[:]), Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget}
+	j := Job{
+		ID: hex.EncodeToString(nonce[:]), Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget,
+		Standing: profile.Mode == "standing", Repository: profile.Repository,
+	}
 	addEvent(&j, "Task queued.")
 	if err := s.setJob(j); err != nil {
 		return Job{}, err
@@ -242,7 +249,7 @@ func (s *server) cancel(id, jobID string) (Job, error) {
 	case Queued:
 		j.Status, j.Ended = Canceled, now()
 		addEvent(&j, "Queued task canceled.")
-	case Running:
+	case Checking, Running:
 		j.Status = Canceling
 		addEvent(&j, "Cancellation requested. Waiting for cleanup.")
 	case Canceling:
@@ -325,8 +332,20 @@ func (s *server) runNext(ctx context.Context) bool {
 		return false
 	}
 	p := s.state.Projects[j.Project]
+	if !j.Standing {
+		// Version 1 snapshots may contain standing submissions from before the
+		// job stored its execution mode and repository.
+		if profile, err := s.runner.Profile(p.ID, p.Pin); err == nil && profile.Mode == "standing" {
+			j.Standing, j.Repository = true, profile.Repository
+		}
+	}
 	j.Status, j.Started = Running, now()
-	addEvent(&j, "Execution started.")
+	if j.Standing {
+		j.Status = Checking
+		addEvent(&j, "Checking standing prerequisites before attempt admission.")
+	} else {
+		addEvent(&j, "Execution started.")
+	}
 	if err := s.setJob(j); err != nil {
 		s.mu.Unlock()
 		return false
@@ -335,6 +354,40 @@ func (s *server) runNext(ctx context.Context) bool {
 	s.active = cancel
 	s.mu.Unlock()
 	defer cancel()
+	jobCtx = execution.WithAdmission(jobCtx, func(reservationCtx context.Context, reserve func() error) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := reservationCtx.Err(); err != nil {
+			return err
+		}
+		current := s.state.Jobs[j.ID]
+		if s.broken {
+			return storage
+		}
+		if current.Status != Checking || s.state.Projects[j.Project].Paused {
+			return execution.ErrAdmissionBlocked
+		}
+		return reserve()
+	})
+	jobCtx = execution.WithObserver(jobCtx, func(report execution.Event) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := s.state.Jobs[j.ID]
+		if len(current.Events) >= maxExecutionEvents {
+			return errors.New("standing evidence budget exhausted")
+		}
+		if current.Failure == nil && report.Outcome == execution.Failed {
+			current.Failure = &report
+		}
+		if report.Stage == execution.Admission && report.Outcome == execution.Passed && current.Status == Checking {
+			current.Status = Running
+		}
+		if report.Stage == execution.Draft && report.Outcome == execution.Passed && current.Repository != "" {
+			current.Review = &Review{Kind: "draft", URL: fmt.Sprintf("https://github.com/%s/pull/%d", current.Repository, report.PullRequest)}
+		}
+		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: report.String(), Execution: &report})
+		return s.setJob(current)
+	})
 	review, err := s.runner.Run(jobCtx, p, j, func(message string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -346,7 +399,10 @@ func (s *server) runNext(ctx context.Context) bool {
 	defer s.mu.Unlock()
 	s.active = nil
 	j = s.state.Jobs[j.ID]
-	j.Ended, j.Review = now(), review
+	j.Ended = now()
+	if j.Review == nil {
+		j.Review = review
+	}
 	switch {
 	case j.Status == Canceling:
 		j.Status = Canceled
@@ -372,11 +428,17 @@ func (s *server) runNext(ctx context.Context) bool {
 	return s.commit(next) == nil
 }
 
-func active(status string) bool { return status == Queued || status == Running || status == Canceling }
+func active(status string) bool {
+	return status == Queued || status == Checking || status == Running || status == Canceling
+}
+
+// Three provider request pairs and repeated GitHub protection and base checks
+// fit within this limit, with space for failure and cleanup events.
+const maxExecutionEvents = 88
 
 func addEvent(j *Job, message string) {
-	if len(j.Events) < 16 && len(message) <= 240 {
-		j.Events = append(slices.Clone(j.Events), Event{now(), message})
+	if len(j.Events) < maxExecutionEvents+4 && len(message) <= 240 {
+		j.Events = append(slices.Clone(j.Events), Event{Time: now(), Message: message})
 	}
 }
 

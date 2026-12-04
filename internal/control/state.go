@@ -12,17 +12,20 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const (
 	maxProjects = 64
 	maxJobs     = 1024
 	maxPending  = 32
-	maxState    = 32 << 20
+	maxState    = 64 << 20
 )
 
 const (
 	Queued      = "queued"
+	Checking    = "checking"
 	Running     = "running"
 	Canceling   = "canceling"
 	Succeeded   = "succeeded"
@@ -61,8 +64,9 @@ type ProjectView struct {
 }
 
 type Event struct {
-	Time    time.Time `json:"time"`
-	Message string    `json:"message"`
+	Time      time.Time        `json:"time"`
+	Message   string           `json:"message"`
+	Execution *execution.Event `json:"execution,omitempty"`
 }
 
 type Review struct {
@@ -72,16 +76,19 @@ type Review struct {
 }
 
 type Job struct {
-	ID      string    `json:"id"`
-	Project string    `json:"project"`
-	Task    string    `json:"task,omitempty"`
-	Status  string    `json:"status"`
-	Created time.Time `json:"created_at"`
-	Started time.Time `json:"started_at,omitzero"`
-	Ended   time.Time `json:"ended_at,omitzero"`
-	Events  []Event   `json:"events,omitempty"`
-	Review  *Review   `json:"review,omitempty"`
-	Budget  Budget    `json:"budget"`
+	ID         string           `json:"id"`
+	Project    string           `json:"project"`
+	Task       string           `json:"task,omitempty"`
+	Status     string           `json:"status"`
+	Standing   bool             `json:"standing,omitempty"`
+	Repository string           `json:"repository,omitempty"`
+	Created    time.Time        `json:"created_at"`
+	Started    time.Time        `json:"started_at,omitzero"`
+	Ended      time.Time        `json:"ended_at,omitzero"`
+	Events     []Event          `json:"events,omitempty"`
+	Failure    *execution.Event `json:"failure,omitempty"`
+	Review     *Review          `json:"review,omitempty"`
+	Budget     Budget           `json:"budget"`
 }
 
 type Runner interface {
@@ -184,8 +191,17 @@ func load(dir string) (snapshot, error) {
 		if job.ID != id || s.Projects[job.Project].ID == "" {
 			return s, errors.New("invalid saved job")
 		}
+		if len(job.Events) > maxExecutionEvents+4 || (job.Failure != nil &&
+			(!job.Failure.Valid() || job.Failure.Outcome != execution.Failed)) {
+			return s, errors.New("invalid saved job evidence")
+		}
+		for _, event := range job.Events {
+			if event.Execution != nil && !event.Execution.Valid() {
+				return s, errors.New("invalid saved execution event")
+			}
+		}
 		switch job.Status {
-		case Queued, Running, Canceling, Succeeded, Failed, Canceled, Interrupted:
+		case Queued, Checking, Running, Canceling, Succeeded, Failed, Canceled, Interrupted:
 		default:
 			return s, errors.New("invalid saved job status")
 		}
@@ -217,12 +233,12 @@ func save(dir string, state snapshot) error {
 func recoverJobs(dir string, s snapshot) error {
 	changed := false
 	for id, j := range s.Jobs {
-		if j.Status != Running && j.Status != Canceling {
+		if j.Status != Checking && j.Status != Running && j.Status != Canceling {
 			continue
 		}
 		changed = true
 		j.Status, j.Ended = Interrupted, time.Now().UTC()
-		j.Events = append(j.Events, Event{j.Ended, "Daemon restarted during execution. Verify worker cleanup and any draft before resuming."})
+		addEvent(&j, "Daemon restarted during execution. Verify attempt ledger, worker cleanup and publishing before resuming.")
 		s.Jobs[id] = j
 		p := s.Projects[j.Project]
 		p.Paused = true

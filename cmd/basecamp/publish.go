@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/publish"
 )
 
@@ -18,6 +20,7 @@ func runPublish(ctx context.Context, args []string) error {
 	flags.StringVar(&req.PatchFile, "patch", "", "absolute path to the reviewed patch artifact")
 	flags.StringVar(&req.PatchSHA256, "patch-sha256", "", "approved SHA-256 of the patch artifact")
 	flags.BoolVar(&req.VerifyOnly, "verify-app", false, "verify App installation, current protections, and revocation before publishing")
+	events := flags.Bool("execution-events", false, "emit structured execution evidence for the standing parent")
 	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch and GitHub repository")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -27,6 +30,12 @@ func runPublish(ctx context.Context, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	if *events {
+		encoder := json.NewEncoder(os.Stdout)
+		ctx = execution.WithObserver(ctx, func(e execution.Event) error { return encoder.Encode(e) })
+		_, err := publish.Publish(ctx, req)
+		return execution.Finish(ctx, execution.Publisher, execution.PublisherUnavailable, err)
+	}
 	result, err := publish.Publish(ctx, req)
 	if req.VerifyOnly && err == nil {
 		fmt.Println("GitHub App scope, main protections, and token revocation verified.")

@@ -18,6 +18,17 @@ import (
 )
 
 const maxRecord = 64 << 10
+
+var (
+	ErrSessionMissing             = errors.New("no standing subscription session is enrolled")
+	ErrRotationStorage            = errors.New("could not persist subscription rotation")
+	ErrRevokedAfterStorageFailure = errors.New("OpenAI confirmed revocation after Keychain rejected the session")
+	ErrSessionInvalid             = errors.New("subscription session is invalid or expiring")
+	ErrRenewalNotReady            = errors.New("subscription renewal is not yet eligible")
+	ErrRenewalFailed              = errors.New("subscription renewal failed; check authorization and enrollment")
+	ErrEligibility                = errors.New("could not verify subscription model eligibility")
+)
+
 const enrollmentProbe = `{"basecamp_keychain_preflight":true}`
 
 type Config struct {
@@ -88,7 +99,7 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 		}
 		record = nil
 	} else if len(record) == 0 || string(record) == enrollmentProbe {
-		return "", errors.New("no standing subscription session is enrolled")
+		return "", ErrSessionMissing
 	}
 	input, err := json.Marshal(struct {
 		Registration json.RawMessage `json:"registration"`
@@ -140,17 +151,34 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 			rejected = true
 		}
 		_, ackErr := io.WriteString(stdin, ack)
-		return errors.Join(storeErr, ackErr)
+		if storeErr != nil {
+			return errors.Join(ErrRotationStorage, storeErr, ackErr)
+		}
+		return ackErr
 	})
 	_ = stdin.Close()
 	// Let the helper revoke rejected credentials before its bounded exit.
 	_ = stdout.Close()
 	if err := cmd.Wait(); err != nil || outputErr != nil {
 		var exit *exec.ExitError
-		if rejected && errors.As(err, &exit) && exit.ExitCode() == 2 {
-			return "", errors.Join(errors.New("OpenAI confirmed revocation after Keychain rejected the session"), outputErr)
+		safeErr := errors.New("standing SIWC operation failed; check enrollment or disconnect Basecamp in ChatGPT Settings")
+		if errors.As(err, &exit) {
+			switch exit.ExitCode() {
+			case 2:
+				if rejected {
+					safeErr = ErrRevokedAfterStorageFailure
+				}
+			case 3, 6:
+				safeErr = ErrSessionInvalid
+			case 4:
+				safeErr = ErrRenewalNotReady
+			case 5:
+				safeErr = ErrRenewalFailed
+			case 7:
+				safeErr = ErrEligibility
+			}
 		}
-		return "", errors.Join(errors.New("standing SIWC operation failed; check enrollment or disconnect Basecamp in ChatGPT Settings"), outputErr)
+		return "", errors.Join(safeErr, outputErr, ctx.Err())
 	}
 	if action == "revoke" {
 		return "", store.remove()

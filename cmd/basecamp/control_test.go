@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 func TestControlStandingGrantAndLedger(t *testing.T) {
@@ -66,17 +68,36 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 }
 
-func TestControlDraftReceipt(t *testing.T) {
-	var output draftOutput
-	_, _ = output.Write([]byte("Draft pull request https://github.com/elsewhere/repo/pull/8\n" +
-		"Draft pull request https://github.com/owner/repo/pull/012\n" +
-		"Draft pull request https://github.com/owner/repo/pull/12?token=synthetic\n" +
-		"Draft pull request https://github.com/owner/repo/pull/3"))
-	if output.review("owner/repo") != nil {
-		t.Fatal("accepted an unrelated or incomplete draft receipt")
+func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	stream := publisherEvents{ctx: ctx}
+	for _, fragment := range []string{
+		"{\"stage\":\"github_branch\",",
+		"\"outcome\":\"passed\"}\n",
+		"{\"stage\":\"github_draft\",\"outcome\":\"failed\",\"reason\":\"reconcile_draft_before_retrying\",\"http_status\":422}\n",
+		"{\"stage\":\"publisher\",\"outcome\":\"failed\",\"reason\":\"check_publisher_pin_or_child_protocol\"}\n",
+	} {
+		if _, err := stream.Write([]byte(fragment)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, _ = output.Write([]byte("\n" + strings.Repeat("x", 8192)))
-	if receipt := output.review("owner/repo"); receipt == nil || receipt.URL != "https://github.com/owner/repo/pull/3" || output.data.Len() != 4096 {
-		t.Fatal("bounded exact draft receipt was not preserved")
+	if !stream.complete || !stream.failed || !stream.branch || len(events) != 2 ||
+		events[0].Stage != execution.Branch || events[1].HTTPStatus != 422 {
+		t.Fatalf("unexpected branch reconciliation evidence: %v", events)
+	}
+	for _, text := range []string{
+		"Draft pull request https://github.com/owner/repo/pull/7\n",
+		`{"stage":"github_draft","outcome":"passed","pull_request":8,"token":"canary"}` + "\n",
+		strings.Repeat("x", 513),
+		`{"stage":"publisher","outcome":"passed"}` + "\n",
+	} {
+		stream = publisherEvents{ctx: ctx}
+		if _, err := stream.Write([]byte(text)); err == nil {
+			t.Fatalf("accepted malformed, oversized or incomplete evidence: %q", text)
+		}
 	}
 }

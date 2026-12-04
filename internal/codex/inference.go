@@ -11,6 +11,8 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const (
@@ -30,6 +32,7 @@ type inference struct {
 	started, finished int
 	active            bool
 	failure           error
+	observe           context.Context
 }
 
 func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,21 +48,27 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
 	if err != nil || r.Header.Get("Content-Encoding") != "" {
-		g.fail(errors.New("subscription request exceeded size or encoding policy"))
+		g.failWith(execution.RequestDenied, 0, errors.New("subscription request exceeded size or encoding policy"))
 		http.Error(w, "request denied", http.StatusBadRequest)
 		return
 	}
 	body, err := g.prepareRequest(payload)
 	if err != nil {
-		g.fail(err)
+		g.failWith(execution.RequestDenied, 0, err)
 		http.Error(w, "request denied", http.StatusBadRequest)
 		return
 	}
 	g.mu.Lock()
 	if g.failure != nil || g.started >= SubscriptionRequestLimit || g.active {
 		g.mu.Unlock()
-		g.fail(errors.New("subscription inference limit reached"))
+		g.failWith(execution.RequestDenied, 0, errors.New("subscription inference limit reached"))
 		http.Error(w, "inference unavailable", http.StatusTooManyRequests)
+		return
+	}
+	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
+		g.failure = err
+		g.mu.Unlock()
+		http.Error(w, "inference unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	g.started++
@@ -75,7 +84,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.target, bytes.NewReader(body))
 	if err != nil {
-		g.fail(errors.New("invalid subscription destination"))
+		g.failWith(execution.ProviderUnavailable, 0, errors.New("invalid subscription destination"))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -88,13 +97,17 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// RoundTrip issues a single HTTP request. A redirect is a provider error.
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
-		g.fail(errors.New("subscription provider unavailable"))
+		g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider unavailable"))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		g.fail(fmt.Errorf("subscription provider rejected inference (HTTP %d)", resp.StatusCode))
+		reason := execution.ProviderRejected
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			reason = execution.ProviderCredential
+		}
+		g.failWith(reason, resp.StatusCode, fmt.Errorf("subscription provider rejected inference (HTTP %d)", resp.StatusCode))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -113,7 +126,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		responseErr = errors.New("provider response is not an event stream")
 	}
 	if responseErr != nil {
-		g.fail(responseErr)
+		g.failWith(execution.StreamInvalid, 0, responseErr)
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -124,11 +137,14 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		responseErr = streamInferenceResponse(flushingWriter{w}, resp.Body)
 	}
 	if responseErr != nil {
-		g.fail(responseErr)
+		g.failWith(execution.StreamInvalid, 0, responseErr)
 		return
 	}
 	g.mu.Lock()
 	g.finished++
+	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}); err != nil && g.failure == nil {
+		g.failure = err
+	}
 	g.mu.Unlock()
 }
 
@@ -231,12 +247,21 @@ func validateWorkerToolInput(value any) error {
 	return nil
 }
 
-func (g *inference) fail(err error) {
+func (g *inference) failWith(reason execution.Reason, status int, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.failure == nil {
-		g.failure = err
+		e := execution.Failure(execution.Provider, reason, err)
+		e.HTTPStatus = status
+		g.failure = errors.Join(err, g.record(e))
 	}
+}
+
+func (g *inference) record(e execution.Event) error {
+	if g.observe == nil {
+		return nil
+	}
+	return execution.Record(g.observe, e)
 }
 
 func (g *inference) result(audit io.Writer) error {
@@ -252,7 +277,8 @@ func (g *inference) result(audit io.Writer) error {
 		return g.failure
 	}
 	if g.started == 0 || g.started != g.finished {
-		return errors.New("subscription inference did not complete")
+		err := errors.New("subscription inference did not complete")
+		return errors.Join(err, g.record(execution.Failure(execution.Provider, execution.UsageIncomplete, err)))
 	}
 	return nil
 }

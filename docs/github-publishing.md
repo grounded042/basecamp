@@ -78,7 +78,7 @@ Opt in by passing `-owner-review-ruleset-id` with the reviewed approval ruleset'
 
 ## App preflight
 
-Run the signed publisher in verification mode after importing the App key. This mode checks the App and selected-repository installation, mints a token for the pinned repository, reads the live protections, revokes the token, and checks that GitHub refuses further use of it. It accepts only App and policy inputs. Branches and PRs are handled by the separate `-confirm-publish` mode.
+Run the signed publisher in verification mode after importing the App key. This mode checks the App and selected-repository installation, mints a token for the pinned repository, reads the live protections, revokes the token, and checks that GitHub refuses further use of it. Verification can also accept `-source` and `-base` together to compare the trusted local commit and tree against GitHub. The standing runner supplies both before attempt admission. Branches and PRs are handled by the separate `-confirm-publish` mode.
 
 ```sh
 "$publisher" publish -verify-app \

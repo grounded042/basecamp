@@ -71,7 +71,11 @@ The daemon starts in mock-only mode. A future owner-approved standing trial requ
 }
 ```
 
-Standing jobs use the same policy lock and attempt ledger as `basecamp unattended`. The daemon job ID carries through to the existing `basecamp/<job-id>` publishing branch. The existing runner pins the source base, bounds inference, runs the offline worker, validates the patch, and hands it to the enrolled, hash-verified publisher. The publisher rechecks branch protections before creating a draft. The daemon shows the policy expiry, used and allowed standing attempts, and per-job worker and inference ceilings. Account allowance and billing still need verification in ChatGPT Settings. The daemon never enrolls credentials or changes repository permissions.
+Standing jobs use the same policy lock and attempt ledger as `basecamp unattended`. A queued standing submission enters `checking` while the daemon checks the pinned publisher, GitHub repository scope and protections, and the SIWC session. It enters `running` after durable attempt admission. A pause or cancellation before reservation blocks admission. A failed prerequisite during `checking` uses no attempt.
+
+Job history includes the first recorded failure. Job inspection and logs include the full bounded execution evidence and watch prints each event. A provider dispatch event records local admission and a stream event records a fully forwarded response. Job receipts and branch events can survive a later failure. On an interrupted admission or publishing write, reconcile the ledger and remote branch or draft using the job ID before resuming. [Evidence and recovery](standing-reliability.md#approved-architecture-and-implementation)
+
+The daemon job ID carries through to the existing `basecamp/<job-id>` publishing branch. The existing runner pins the source base, bounds inference, runs the offline worker, validates the patch, and hands it to the enrolled, hash-verified publisher. The publisher rechecks branch protections before creating a draft. The daemon shows the policy expiry, used and allowed standing attempts, and per-job worker and inference ceilings. Account allowance and billing still need verification in ChatGPT Settings. The daemon never enrolls credentials or changes repository permissions.
 
 ## Opt-in nix-darwin service
 

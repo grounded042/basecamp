@@ -122,13 +122,14 @@ func watchJob(ctx context.Context, dir, path string) error {
 			fmt.Printf("%s %s\n", e.Time.Format(time.RFC3339), e.Message)
 		}
 		switch j.Status {
-		case control.Queued, control.Running, control.Canceling:
-		case control.Succeeded:
+		case control.Queued, control.Checking, control.Running, control.Canceling:
+		default:
 			if j.Review != nil && j.Review.URL != "" {
 				fmt.Println(j.Review.URL)
 			}
-			return nil
-		default:
+			if j.Status == control.Succeeded {
+				return nil
+			}
 			return fmt.Errorf("job ended with status %s", j.Status)
 		}
 		select {

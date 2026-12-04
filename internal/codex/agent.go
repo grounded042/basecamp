@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/remotewire"
 )
@@ -32,6 +33,19 @@ type Agent struct {
 }
 
 func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ []byte, err error) {
+	if err := execution.Mark(ctx, execution.Executor, execution.Started); err != nil {
+		return nil, err
+	}
+	stage, reason := execution.Executor, execution.ExecutorFailed
+	var home string
+	defer func() {
+		if err != nil {
+			err = execution.Finish(ctx, stage, reason, err)
+		}
+		if home != "" {
+			err = errors.Join(err, execution.Finish(ctx, execution.AgentCleanup, execution.CleanupFailed, os.RemoveAll(home)))
+		}
+	}()
 	remote, ok := worker.(job.RemoteWorker)
 	if !ok {
 		return nil, errors.New("Codex requires a worker with a private remote executor")
@@ -40,11 +54,10 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	if err != nil {
 		return nil, err
 	}
-	home, err := os.MkdirTemp(temp, "basecamp-codex-")
+	home, err = os.MkdirTemp(temp, "basecamp-codex-")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(home)) }()
 	var strictBinary string
 	if a.subscription != nil {
 		strictBinary, err = filepath.EvalSymlinks(a.Binary)
@@ -132,7 +145,13 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	if a.subscription != nil {
 		turnTimeout = subscriptionTurnTimeout
 	}
-	err = runTurn(safeCtx, app, req.Task, model, provider, turnTimeout)
+	err = runTurn(safeCtx, app, req.Task, model, provider, turnTimeout, func() error {
+		if err := execution.Mark(ctx, execution.Executor, execution.Passed); err != nil {
+			return err
+		}
+		stage, reason = execution.Turn, execution.TurnFailed
+		return execution.Mark(ctx, stage, execution.Started)
+	})
 	if ctx.Err() == nil {
 		select {
 		case <-session.Done():
@@ -147,10 +166,25 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	if contents, readErr := os.ReadFile(canary); readErr != nil || string(contents) != canaryContent {
 		err = errors.Join(err, errors.New("host canary changed"))
 	}
-	if err := errors.Join(err, checkResult()); err != nil {
+	var resultErr error
+	if stage == execution.Turn {
+		resultErr = checkResult()
+	}
+	if err := errors.Join(err, resultErr); err != nil {
 		return nil, err
 	}
-	return session.Finish(ctx)
+	if err := execution.Mark(ctx, stage, execution.Passed); err != nil {
+		return nil, err
+	}
+	stage, reason = execution.Export, execution.ExportFailed
+	if err := execution.Mark(ctx, stage, execution.Started); err != nil {
+		return nil, err
+	}
+	patch, err := session.Finish(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return patch, execution.Mark(ctx, stage, execution.Passed)
 }
 
 func randomHex() string {
@@ -178,7 +212,7 @@ func watchTransport(ctx context.Context, vm, link <-chan struct{}) (context.Cont
 	}
 }
 
-func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeout time.Duration) error {
+func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeout time.Duration, ready func() error) error {
 	setup, cancelSetup := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelSetup()
 	if err := initialize(setup, app); err != nil {
@@ -231,6 +265,9 @@ func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeou
 		return errors.New("selected worker executor is not ready")
 	}
 
+	if err := ready(); err != nil {
+		return err
+	}
 	running, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	params := map[string]any{

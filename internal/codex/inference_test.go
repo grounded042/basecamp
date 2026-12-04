@@ -6,8 +6,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const requestBody = `{"model":"reviewed","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,
@@ -184,8 +187,10 @@ func TestInferenceWithoutContentType(t *testing.T) {
 		accepted                                bool
 	}{
 		{name: "valid", body: valid, forwarded: valid, accepted: true},
-		{name: "comments and CRLF", body: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"),
-			forwarded: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"), accepted: true},
+		{
+			name: "comments and CRLF", body: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"),
+			forwarded: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"), accepted: true,
+		},
 		{name: "exact prefix limit", body: prefixAtLimit, forwarded: prefixAtLimit, accepted: true},
 		{name: "exact response limit", body: streamAtLimit, forwarded: streamAtLimit, accepted: true},
 		{name: "other origin", target: "https://fixed.test/v1/responses", body: valid},
@@ -273,3 +278,62 @@ func inferenceResponse(code int, body string) *http.Response {
 		Body: io.NopCloser(strings.NewReader(body)), ContentLength: -1,
 	}
 }
+
+func TestInferenceEvidencePrecedesDispatchAndDistinguishesOutcomes(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		status                    int
+		truncated, refuseEvidence bool
+		want                      execution.Outcome
+		reason                    execution.Reason
+	}{
+		{name: "forwarded", status: 200, want: execution.Forwarded},
+		{name: "credential refused", status: 401, want: execution.Failed, reason: execution.ProviderCredential},
+		{name: "stream interrupted", status: 200, truncated: true, want: execution.Failed, reason: execution.StreamInvalid},
+		{name: "evidence unavailable", status: 200, refuseEvidence: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []execution.Event
+			var hits int
+			gate := testInference(func(r *http.Request) (*http.Response, error) {
+				hits++
+				if len(events) != 1 || events[0].Outcome != execution.Dispatched {
+					t.Error("upstream called before durable dispatch evidence")
+				}
+				reply := inferenceResponse(tc.status, "data: synthetic-stream\n\n")
+				if tc.truncated {
+					reply.Body = io.NopCloser(io.MultiReader(reply.Body, errorReader{}))
+				}
+				return reply, nil
+			})
+			gate.observe = execution.WithObserver(t.Context(), func(e execution.Event) error {
+				if tc.refuseEvidence {
+					return errors.New("synthetic storage failure")
+				}
+				events = append(events, e)
+				return nil
+			})
+			inferenceCall(gate)
+			if tc.refuseEvidence {
+				if hits != 0 || gate.result(nil) == nil {
+					t.Fatalf("lack of durable evidence allowed upstream: %d", hits)
+				}
+				return
+			}
+			want := []execution.Event{
+				{Stage: execution.Provider, Outcome: execution.Dispatched},
+				{Stage: execution.Provider, Outcome: tc.want, Reason: tc.reason},
+			}
+			if tc.status != 200 {
+				want[1].HTTPStatus = tc.status
+			}
+			if hits != 1 || !slices.Equal(events, want) {
+				t.Fatalf("unexpected inference evidence: %v (%d upstream hits)", events, hits)
+			}
+		})
+	}
+}
+
+type errorReader struct{}
+
+func (errorReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }

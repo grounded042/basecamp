@@ -8,11 +8,17 @@ const model = "gpt-6.1-sol";
 const scopes = ["chatgpt.tokens.use.direct", "resource.invoke"];
 const minimumLifetime = 4 * 60_000; // leaves room for the Go adapter's 3m preflight
 
-class RejectedGrantRevoked extends Error {}
+// Exit codes are the only failure detail sent to the Go parent.
+class SessionFailure extends Error {
+  constructor(code, message, options) {
+    super(message, options);
+    this.code = code;
+  }
+}
 
 async function revokeRejectedGrant(sdk, record, cause) {
   await sdk.revokeConnection(record);
-  throw new RejectedGrantRevoked("rejected grant revoked", { cause });
+  throw new SessionFailure(2, "rejected grant revoked", { cause });
 }
 
 function usable(record, registration) {
@@ -40,7 +46,7 @@ export async function useSession({ record, registration }, action, sdk, emit, si
     return;
   }
 
-  if (!usable(record, registration)) throw new Error("enrolled subscription required");
+  if (!usable(record, registration)) throw new SessionFailure(3, "enrolled subscription required");
   if (action === "revoke") {
     await sdk.revokeConnection(record);
     return;
@@ -50,7 +56,7 @@ export async function useSession({ record, registration }, action, sdk, emit, si
   if (record.pendingRefresh || !(record.credentials.expiresAt > now() + minimumLifetime)) {
     const earliest = record.credentials.earliestRefreshAt;
     const eligible = typeof earliest === "number" ? earliest * 1000 : Date.parse(earliest);
-    if (!record.pendingRefresh && Number.isFinite(eligible) && eligible > now()) throw new Error("renewal not ready");
+    if (!record.pendingRefresh && Number.isFinite(eligible) && eligible > now()) throw new SessionFailure(4, "renewal not ready");
     const save = async (replacement) => {
       try {
         await emit({ record: replacement });
@@ -58,16 +64,26 @@ export async function useSession({ record, registration }, action, sdk, emit, si
         await revokeRejectedGrant(sdk, replacement, err);
       }
     };
-    record = await sdk.refreshConnection(record, signal, (pendingRefresh) => save({ ...record, pendingRefresh }));
-    if (!usable(record, registration) || record.pendingRefresh) throw new Error("unexpected renewed subscription grant");
+    try {
+      record = await sdk.refreshConnection(record, signal, (pendingRefresh) => save({ ...record, pendingRefresh }));
+    } catch (cause) {
+      if (cause instanceof SessionFailure) throw cause;
+      throw new SessionFailure(5, "subscription renewal failed", { cause });
+    }
+    if (!usable(record, registration) || record.pendingRefresh) throw new SessionFailure(5, "unexpected renewed subscription grant");
     await save(record);
   }
   const { accessToken, expiresAt } = record.credentials;
   if (typeof accessToken !== "string" || !accessToken || !(expiresAt > now() + minimumLifetime)) {
-    throw new Error("fresh subscription access token required");
+    throw new SessionFailure(6, "fresh subscription access token required");
   }
-  const models = await sdk.listModels(accessToken, signal);
-  if (!models.some(({ slug }) => slug === model)) throw new Error("configured model is unavailable");
+  let models;
+  try {
+    models = await sdk.listModels(accessToken, signal);
+  } catch (cause) {
+    throw new SessionFailure(7, "subscription eligibility check failed", { cause });
+  }
+  if (!models.some(({ slug }) => slug === model)) throw new SessionFailure(7, "configured model is unavailable");
   await emit({ access: accessToken });
 }
 
@@ -89,7 +105,7 @@ if (import.meta.main) {
       if (message.record && (await lines.next()).value !== "stored") throw new Error("Keychain rejected the record");
     }, AbortSignal.timeout(action === "enroll" ? 4.5 * 60_000 : 50_000));
   } catch (error) {
-    process.exitCode = error instanceof RejectedGrantRevoked ? 2 : 1;
+    process.exitCode = error instanceof SessionFailure ? error.code : 1;
   } finally {
     input?.close();
     process.stdin.pause();

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/publish"
 )
@@ -24,7 +27,7 @@ type draftOptions struct {
 	publisher       string
 	publisherDigest string
 	home            string
-	stdout, stderr  io.Writer
+	structured      bool
 }
 
 func (d draftOptions) validate() error {
@@ -73,28 +76,32 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 }
 
 func (d draftOptions) publishPatch(ctx context.Context, patch []byte, authorize func(publish.Request) error) (err error) {
-	if err := ctx.Err(); err != nil {
+	if err := execution.Mark(ctx, execution.Patch, execution.Started); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
+	}
 	if len(patch) == 0 {
-		return errors.New("worker returned an empty patch")
+		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, errors.New("worker returned an empty patch"))
 	}
 	dir, err := os.MkdirTemp("", "basecamp-draft-")
 	if err != nil {
-		return err
+		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
+	defer func() {
+		err = errors.Join(err, execution.Finish(ctx, execution.DraftCleanup, execution.CleanupFailed, os.RemoveAll(dir)))
+	}()
 	req := d.request
 	req.PatchFile = filepath.Join(dir, "result.patch")
 	req.PatchSHA256 = fmt.Sprintf("%x", sha256.Sum256(patch))
 	if err := writePatch(req.PatchFile, patch); err != nil {
+		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
+	}
+	if err := execution.Finish(ctx, execution.Patch, execution.PatchRejected, authorize(req)); err != nil {
 		return err
 	}
-
-	if err := authorize(req); err != nil {
-		return err
-	}
-	return d.publish(ctx, req)
+	return d.runPublisher(ctx, req, false)
 }
 
 func readApproval(ctx context.Context, terminal io.Reader, digest string) error {
@@ -120,40 +127,149 @@ func readApproval(ctx context.Context, terminal io.Reader, digest string) error 
 	return nil
 }
 
-func (d draftOptions) publish(ctx context.Context, r publish.Request) error {
-	if err := d.verifyPublisher(); err != nil {
+func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, preflight bool) error {
+	stage := execution.Publisher
+	mode := "-confirm-publish"
+	if preflight {
+		stage, mode = execution.PublishingPreflight, "-verify-app"
+	}
+	if err := execution.Mark(ctx, stage, execution.Started); err != nil {
 		return err
+	}
+	failed := func(err error) error { return execution.Finish(ctx, stage, execution.PublisherUnavailable, err) }
+	if err := d.verifyPublisher(); err != nil {
+		return failed(err)
 	}
 	home := d.home
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
 	if !filepath.IsAbs(home) {
-		return errors.New("publishing requires an absolute host home directory")
+		return failed(errors.New("publishing requires an absolute host home directory"))
 	}
-	// Use the enrolled publisher's CLI so only that executable uses the App key.
-	// It independently validates the patch and rechecks GitHub before writing.
-	args := []string{"publish", "-confirm-publish",
+	// Use the same pinned executable and reduced environment at both handoffs.
+	args := []string{
+		"publish", mode,
 		"-repo", r.Repository, "-repo-id", strconv.FormatInt(r.RepositoryID, 10),
-		"-source", r.Source, "-base", r.Base, "-job-id", r.JobID,
-		"-patch", r.PatchFile, "-patch-sha256", r.PatchSHA256,
+		"-source", r.Source, "-base", r.Base,
 		"-app-id", strconv.FormatInt(r.AppID, 10), "-installation-id", strconv.FormatInt(r.InstallationID, 10),
 		"-app-key", r.KeyFile, "-app-keychain", r.Keychain,
-		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH}
+		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH,
+	}
+	if !preflight {
+		args = append(args, "-job-id", r.JobID, "-patch", r.PatchFile, "-patch-sha256", r.PatchSHA256)
+	}
 	if r.OwnerReviewRulesetID != 0 {
 		args = append(args, "-owner-review-ruleset-id", strconv.FormatInt(r.OwnerReviewRulesetID, 10))
 	}
+	if d.structured {
+		args = append(args, "-execution-events")
+	}
 	cmd := exec.CommandContext(ctx, d.publisher, args...)
 	cmd.Dir = "/"
-	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TMPDIR=" + filepath.Dir(filepath.Dir(r.PatchFile))}
-	cmd.Stdout, cmd.Stderr = d.stdout, d.stderr
-	if d.stdout == nil {
-		cmd.Stdout = os.Stdout
-	}
-	if d.stderr == nil {
-		cmd.Stderr = os.Stderr
-	}
+	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "TMPDIR=" + os.TempDir()}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 15 * time.Second // allow the publisher to revoke its token after cancellation
-	return cmd.Run()
+	if !d.structured {
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run()
+	}
+	stream := publisherEvents{ctx: ctx, preflight: preflight}
+	cmd.Stdout = &stream
+	err := cmd.Run()
+	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
+		// The child already reported the specific failure.
+		return err
+	}
+	if err != nil || !stream.complete || stream.failed || len(stream.line) != 0 {
+		return failed(errors.Join(err, ctx.Err(), errors.New("pinned publisher did not complete its evidence protocol")))
+	}
+	if preflight {
+		return execution.Mark(ctx, stage, execution.Passed)
+	}
+	return nil
+}
+
+// A bounded, private stdout pipe carries allowlisted events. Record branch
+// and draft evidence as it arrives, including when the child later fails.
+type publisherEvents struct {
+	ctx                                                      context.Context
+	line                                                     []byte
+	preflight, complete, failed, detailedFailure             bool
+	signing, scope, base, protection, revoked, branch, draft bool
+	count                                                    int
+}
+
+func (s *publisherEvents) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) != 0 {
+		line, rest, end := bytes.Cut(p, []byte{'\n'})
+		if s.complete || len(s.line)+len(line) > 512 || s.count >= 36 {
+			return 0, errors.New("publisher evidence exceeded its bounds")
+		}
+		s.line = append(s.line, line...)
+		if !end {
+			break
+		}
+		if err := s.record(); err != nil {
+			return 0, err
+		}
+		s.line = s.line[:0]
+		p = rest
+	}
+	return n, nil
+}
+
+func (s *publisherEvents) record() error {
+	s.count++
+	dec := json.NewDecoder(bytes.NewReader(s.line))
+	dec.DisallowUnknownFields()
+	var e execution.Event
+	if dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || !e.Valid() {
+		return errors.New("invalid publisher evidence")
+	}
+	switch e.Stage {
+	case execution.AppSigning:
+		s.signing = s.signing || e.Outcome == execution.Passed
+	case execution.AppScope:
+		s.scope = s.scope || e.Outcome == execution.Passed
+	case execution.Protection:
+		s.protection = s.protection || e.Outcome == execution.Passed
+	case execution.Base:
+		s.base = s.base || e.Outcome == execution.Passed
+	case execution.TokenCleanup:
+		s.revoked = s.revoked || e.Outcome == execution.Passed
+	case execution.PublisherPatch, execution.Commit, execution.Branch, execution.Draft:
+		if s.preflight {
+			return errors.New("unexpected publication evidence in preflight")
+		}
+		s.branch = s.branch || (e.Stage == execution.Branch && e.Outcome == execution.Passed)
+		s.draft = s.draft || (e.Stage == execution.Draft && e.Outcome == execution.Passed)
+	case execution.Publisher:
+		switch e.Outcome {
+		case execution.Failed:
+			s.complete, s.failed = true, true
+			if s.detailedFailure {
+				return nil
+			}
+			if s.preflight {
+				e.Stage = execution.PublishingPreflight
+			}
+		case execution.Passed:
+			if s.detailedFailure || !s.signing || !s.scope || !s.protection || !s.base || !s.revoked ||
+				(!s.preflight && (!s.branch || !s.draft)) {
+				return errors.New("publisher omitted required evidence")
+			}
+			s.complete = true
+			if s.preflight {
+				return nil
+			}
+		default:
+			return errors.New("unexpected publisher completion event")
+		}
+	default:
+		return errors.New("unexpected publisher evidence stage")
+	}
+	s.detailedFailure = s.detailedFailure || e.Outcome == execution.Failed
+	return execution.Record(s.ctx, e)
 }

@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/job"
 )
 
 func TestTransportFailureAndCancellation(t *testing.T) {
@@ -81,5 +84,22 @@ func TestFixtureRejectsOtherPathsAndCredentials(t *testing.T) {
 		if w.Code != tc.status {
 			t.Fatalf("%s: got HTTP %d, want %d", tc.path, w.Code, tc.status)
 		}
+	}
+}
+
+type workerWithoutExecutor struct{}
+
+func (workerWithoutExecutor) Destroy(context.Context) error { return nil }
+
+func TestExecutorReadinessFailureIsRecorded(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	_, err := (Agent{}).Run(ctx, workerWithoutExecutor{}, job.Request{})
+	if err == nil || len(events) != 2 || events[1].Stage != execution.Executor ||
+		events[1].Reason != execution.ExecutorFailed {
+		t.Fatalf("unexpected executor evidence: %v", events)
 	}
 }
