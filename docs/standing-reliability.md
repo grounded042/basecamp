@@ -1,5 +1,7 @@
 # Standing execution reliability
 
+The owner superseded the login-Keychain proposal with a dedicated non-admin service account and owner-only credential files. The Keychain findings, fixture results, and prior acceptance matrix below are historical. The active work is the [synthetic service environment and acceptance matrix](service-environment.md). The admission and failure-evidence implementation remains relevant to that work.
+
 Read-only review of the original generation 20 phone pilot, recorded 2026-12-04. The source baseline is the merged checkpoint `3d0275ff8d816bd76f629d8522ab8ad369f8f917`. Its Git tree matched the local `outpost-setup` checkout byte for byte before editing. The deployed runner predates that checkpoint. No jobs, model requests, credential operations beyond metadata reads, service restarts, or deployments were performed. The expired two-attempt policy and its ledger were left in place.
 
 ## Job findings
@@ -96,4 +98,4 @@ go vet ./...
 node --test tests/siwc/session.test.mjs
 ```
 
-Use the [owner-operated login Keychain runbook](../experiments/login-keychain/README.md) for enrollment, denial, screen lock, sleep/wake, logout, reboot, normal login and cleanup. Stop at any unexpected Keychain dialog or failed positive access check. The next gates are exact per-item synthetic enrollment, role separation and non-exportability, lifecycle on the owner host, and a combined synthetic standing run with the pinned offline worker artifacts. Actual installed-executable and account checks, credential migration, and a new standing allowance each require a subsequent owner decision.
+The historical [login Keychain fixture procedure](../experiments/login-keychain/README.md) records the proposed enrollment, denial, lifecycle and cleanup checks. The remaining Keychain rows document where the experiment stopped. Use the dedicated service matrix for current acceptance. Credential migration and a new standing allowance each require a subsequent owner decision.

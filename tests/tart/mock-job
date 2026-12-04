@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 umask 077
-if [[ $# != 2 ]]; then
-  echo "usage: tests/tart/mock-job JOB_RAW REVIEWED_SHA256" >&2
+if [[ $# != 2 && $# != 3 ]]; then
+  echo "usage: tests/tart/mock-job JOB_RAW REVIEWED_SHA256 [BASECAMP_BIN]" >&2
   exit 2
 fi
 
@@ -25,8 +25,11 @@ fixture_git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invali
 printf '%s\n' 'uncommitted canary' > "$repo/README.md"
 printf '%s\n' 'host-only fixture' > "$repo/BASECAMP_TASK.md"
 
-go build -o "$scratch/basecamp" ./cmd/basecamp
-job=("$scratch/basecamp" run -repo "$repo" -task 'Review the synthetic fixture'
+basecamp=${3:-"$scratch/basecamp"}
+if [[ $# == 2 ]]; then
+  go build -o "$basecamp" ./cmd/basecamp
+fi
+job=("$basecamp" run -repo "$repo" -task 'Review the synthetic fixture'
   -image "$image" -image-sha256 "$digest")
 run() { "${job[@]}" "$@"; }
 verify_cleanup() {

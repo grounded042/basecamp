@@ -79,6 +79,8 @@ The daemon job ID carries through to the existing `basecamp/<job-id>` publishing
 
 ## Opt-in nix-darwin service
 
+The [dedicated service environment candidate](service-environment.md) uses distinct system LaunchDaemons and a fresh synthetic state directory. The personal LaunchAgent below describes the deployed pilot path.
+
 Import `basecamp.darwinModules.control` into the owner's configuration. The user LaunchAgent runs as the nix-darwin primary user. It starts in that user's login session and uses the same local CLI and owner-private state directory. Confirm `system.primaryUser` and the state path before activating an owner-reviewed host configuration. [nix-darwin LaunchAgent options](https://nix-darwin.github.io/nix-darwin/manual/#opt-launchd.user.agents)
 
 ```nix
