@@ -1,0 +1,109 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		AA0000000000000000000001 = {
+			isa = PBXProject;
+			buildConfigurationList = AA0000000000000000000010;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			knownRegions = (en, Base);
+			mainGroup = AA0000000000000000000003;
+			packageReferences = (AA000000000000000000000E);
+			productRefGroup = AA0000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA0000000000000000000002);
+		};
+		AA0000000000000000000002 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA0000000000000000000011;
+			buildPhases = (AA000000000000000000000B, AA000000000000000000000C);
+			buildRules = ();
+			dependencies = ();
+			name = OutpostTerminal;
+			packageProductDependencies = (AA000000000000000000000D);
+			productName = OutpostTerminal;
+			productReference = AA0000000000000000000007;
+			productType = "com.apple.product-type.application";
+		};
+		AA0000000000000000000003 = {
+			isa = PBXGroup;
+			children = (AA0000000000000000000005, AA0000000000000000000006, AA0000000000000000000004);
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000004 = {
+			isa = PBXGroup;
+			children = (AA0000000000000000000007);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		AA0000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutpostTerminalApp.swift; sourceTree = "<group>"; };
+		AA0000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalFixture.swift; sourceTree = "<group>"; };
+		AA0000000000000000000007 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = OutpostTerminal.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AA0000000000000000000008 = {isa = PBXBuildFile; fileRef = AA0000000000000000000005; };
+		AA0000000000000000000009 = {isa = PBXBuildFile; fileRef = AA0000000000000000000006; };
+		AA000000000000000000000A = {isa = PBXBuildFile; productRef = AA000000000000000000000D; };
+		AA000000000000000000000B = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA0000000000000000000008, AA0000000000000000000009);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA000000000000000000000C = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (AA000000000000000000000A);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		AA000000000000000000000D = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA000000000000000000000E;
+			productName = GhosttyTerminal;
+		};
+		AA000000000000000000000E = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/Lakr233/libghostty-spm.git";
+			requirement = {kind = exactVersion; version = 2.2.2026113001; };
+		};
+		AA0000000000000000000010 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA0000000000000000000012);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AA0000000000000000000011 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA0000000000000000000013);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		AA0000000000000000000012 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {};
+			name = Debug;
+		};
+		AA0000000000000000000013 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGNING_ALLOWED = NO;
+				GENERATE_INFOPLIST_FILE = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.basecamp.outpost-terminal-fixture;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = auto;
+				SUPPORTED_PLATFORMS = "macosx iphoneos iphonesimulator";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+	};
+	rootObject = AA0000000000000000000001;
+}

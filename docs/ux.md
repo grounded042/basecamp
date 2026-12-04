@@ -8,7 +8,7 @@ Manage software projects from an iPhone or Mac, direct work through conversation
 
 Outpost is a native SwiftUI application for iPhone and Mac. The experience must be polished, restrained, and project-centric, with platform-appropriate navigation, typography, accessibility, touch interactions and keyboard support. Both devices are first-class, not a primary app and a reduced companion. No web frontend, terminal-based imitation of the primary UI, or pixel-streamed substitute for native screens. The approved visual concepts establish direction; refine native controls and adaptive layouts on actual devices, including the owner’s expanded Duo, after the feasibility spike. No further speculative mockups are required.
 
-Basecamp is the backend and source of truth. Rex is a separate, preferred candidate for persistent terminal sessions and transparent access to work in progress. The owner may open Rex directly to inspect or interact with a task. Do not duplicate terminal infrastructure if Rex can supply it securely. Outpost v1 is terminal-first for both project planning and task conversations. Embedded terminals using libghostty with Rex-managed sessions are the intended primary conversation interface, subject to the feasibility and security gates. Native chat rendering is deferred. Keep Basecamp state and transcript inspection independent of Rex; if the live terminal is unavailable, surface the failure and retain authorized history. Direct Rex access is an independent fallback, not the primary daily workflow. A task-specific iOS handoff is not verified.
+Basecamp is the backend and source of truth. Outpost communicates exclusively with Basecamp. Basecamp authenticates and authorizes terminal access, maps tasks to sessions, and relays authorized terminal traffic to and from Rex. Outpost receives no Rex credentials or direct control API access. The owner may open the separate Rex client to inspect or interact with a task. Outpost v1 is terminal-first for both project planning and task conversations. Embedded libghostty terminals backed by Basecamp-mediated Rex sessions are the intended primary conversation interface, subject to the feasibility and security gates. Native chat rendering is deferred. If the live terminal is unavailable, surface the failure and retain authorized Basecamp history. A task-specific iOS handoff to the separate Rex app remains unverified.
 
 ## Information architecture
 
@@ -74,22 +74,22 @@ Design offline/disconnected, reconnecting, loading, empty, running, failed, canc
 
 ## Next feasibility work
 
-The owner has chosen Outpost as the primary client and embedded terminals as the v1 direction. First validate Rex + libghostty + SwiftUI in a disposable, deterministic prototype; separately verify actual Basecamp-managed task attachment and transcript persistence. The approved design is not proof of either integration. No production implementation, host activation or model inference is needed for the first prototype.
+The owner has chosen Outpost as the primary client and embedded terminals as the v1 direction. First evaluate libghostty and SwiftUI with a disposable, deterministic prototype. Basecamp-mediated task attachment and transcript persistence require their own verification. The renderer prototype requires no Rex integration, production implementation, host activation or operational model inference.
 
 ### Disposable terminal rendering spike (zero inference)
 
-Use a disposable local Rex session running a deterministic harmless terminal fixture, not a real agent, shell with unrestricted commands, or production session. First review the exact Rex API/stream contract, libghostty renderer vs. emulation scope, build support on iOS/macOS, dependency versions and licenses. Obtain separate approval before fetching/building any new dependency. Use existing Tailscale only if needed and separately approved for testing; no production API exposure. The prototype has no project management, model credentials, GitHub publisher or real jobs.
+Use the native terminal view with host-managed I/O and an in-process fixture. The owner approved the exact renderer package and its binary and DisplayLink dependencies for review and local use in this spike. The [spike report](outpost-terminal-spike.md) records the pins and build evidence.
 
 | Scenario | Pass condition |
 | --- | --- |
-| Stream | Render the same fixture session in Rex and native SwiftUI on Mac and iPhone; use scoped authenticated access, not unrestricted Rex control credentials. |
+| Render | Display deterministic fixture bytes through the same native SwiftUI terminal on Mac and iOS. |
 | Input | Send deterministic fixture input with keyboard, touch, special keys and hardware keyboard where available; verify the expected bytes and response. |
 | Display | Correct ANSI colors, Unicode, cursor, alternate screen, scrollback and resize behavior on compact and expanded layouts. Validate the renderer, not only a VT parser. |
-| Continuity | Disconnect/reconnect and switch clients without restarting the fixture; observe consistent session identity and current output. Define resize ownership and concurrent input behavior. |
+| Replay | Replay numbered fixture history through the renderer's replay API and scroll back to earlier lines. Confirm the main screen is restored after exiting the alternate screen. |
 | Experience | Owner evaluates scrolling, typing, latency, selection and keyboard behavior on real devices, including expanded Duo; record measurable findings and limitations rather than asserting fluidity. |
-| Failure | Missing or revoked access, server loss and unrelated session access are refused or clearly reported; no new Keychain prompts, host privilege changes or fallback host shell. |
+| Presentation | Check a compact and expanded layout, light and dark system appearance, and native Liquid Glass toolbar controls around an opaque terminal. |
 
-Stop on unsupported protocols, missing rendering support, unsafe access or exhausted development allowance. Keep results per platform; do not assume a Mac success establishes iOS feasibility. No production changes, real inference, package installation scripts or automatic retries. The next slice requires a new owner decision. A failure may justify a smaller supported alternative, not a silent return to native chat or a new custom terminal stack.
+Stop on a material dependency or renderer blocker. Record builds and runtime observations by platform, with real-device behavior subject to device evidence. The next slice requires a new owner decision.
 
 ### Disposable interaction and transcript spike
 
@@ -97,11 +97,11 @@ Stop on unsupported protocols, missing rendering support, unsafe access or exhau
 | --- | --- |
 | Transcript | Inspect running, completed, canceled and failed task conversations and exposed execution events. History survives VM cleanup. |
 | Follow | Watch existing task activity without a new model request or interruption. |
-| Attach | Open the existing Basecamp-managed agent conversation in Rex, not a new unrelated host agent session. |
+| Attach | Through Basecamp, open the same isolated running task mapped to a Rex terminal. Confirm identity across authorized clients and the independent Rex view where supported. |
 | Steer | Send a message to the same active task with synthetic inference, under its existing permissions and limits. |
-| Disconnect | Close Rex and reconnect from Mac or iPhone without interrupting the job; observe the same task and history. |
+| Disconnect | Close Outpost and reconnect from Mac or iPhone without interrupting the job. Observe the same task and history and verify replay, resize ownership and concurrent input behavior. |
 | Session failure | Rex failure does not silently grant host execution or restart a model turn; Basecamp reports state and retains its transcript. |
-| Security | No host execution, unrestricted app-server exposure, unrelated session access or credential disclosure. Existing isolation remains intact. |
+| Security | Deny missing and revoked grants, unauthorized clients and unrelated sessions. Verify server loss behavior and retain the existing isolation and credential gates. Outpost gets no Rex credentials or control API access. |
 | Authentication | No new or recurring Keychain prompts during the demonstration. |
 
 Use synthetic inference only, no production changes or new privileges or dependencies, and no automatic retries. Prefer manually observing the experience and running deterministic tests directly. Stop and report unsupported or unsafe interfaces rather than inventing a workaround. Record development inference if a coding agent is needed, and obtain owner approval for that bounded work first. A transcript-only result is useful even if live Rex attachment is unsupported.
