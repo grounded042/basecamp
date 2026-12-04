@@ -1,88 +1,111 @@
 # Basecamp architecture
 
-This document describes the intended design. See the [roadmap](roadmap.md) for current status, runtime evidence, and pending decisions.
+Status: product and architecture direction. This is not an authorization to implement or deploy changes. See [UX](ux.md) and [design](design.md) for the required experience and [roadmap](roadmap.md) for implementation status, runtime evidence, and unresolved decisions.
 
 ## Goal
 
-A personal software factory for Jon Carl that continuously discovers useful work, implements small approved changes and presents evidence-backed pull requests. The owner approves larger plans, technology changes, merges and releases. Production deployment and App Store submission remain human-controlled. Optimize for simplicity, security, correctness and an initial USD 100/month AI/services budget.
+Basecamp is a personal, self-hosted software factory. Initially the owner directs all work: discuss an idea, authorize an agreed plan, and receive a reviewable GitHub pull request without supervising routine execution. The owner approves significant changes to scope, technology, dependencies, permissions, merges, and releases. Continuous self-initiated work is a later capability, not the first release.
 
-## Architecture
+Optimize for security, correctness, simplicity, and a polished experience on iPhone and Mac. The initial AI/services budget remains USD 100/month. Development inference and factory inference are separate costs to account for.
+
+## System boundaries
 
 ```text
-Operator (Basecamp CLI; optionally through Rex over Tailscale)
-    |
-Owner-local Unix socket and Go control daemon
-    |-- project registry, job queue, budgets, review inbox
-    |-- GitHub integration / credential broker (trusted side)
-    |
-Tart VM lifecycle + Softnet network enforcement
-    |
-Disposable, untrusted workers
-    |-- ARM64 NixOS: Go, web, database development
-    |-- macOS: Swift / Xcode (later)
-    |
-Untrusted patch + test evidence
-    |
-Independent review / isolated verification -> GitHub PR -> human approval
+Outpost (native SwiftUI for iOS and macOS)       Rex (native terminal client)
+                  |                                      |
+          Private authenticated API               Existing Rex transport
+                  |                                      |
+                  v                                      v
+          Basecamp (Go daemon) <--- session adapter ---> Rex server
+                  |
+          Policy, scheduling, agent adapters,
+          credentials, conversations, job state,
+          transcript and artifact storage, GitHub publishing
+                  |
+          Scoped worker control and artifact channels
+                  |
+          Disposable Tart workers
+          |-- ARM64 NixOS (Go, web, databases)
+          |-- macOS (Swift, Xcode; future)
+                  |
+          Untrusted changes and evidence
+                  |
+          Isolated verification -> trusted publisher -> GitHub PR
+                                                        |
+                                                   Human review
 ```
 
-The orchestrator applies deterministic policy and uses narrow adapters to invoke coding agents. Codex is the first evaluated provider. The synthetic trial used a trusted app-server and a disposable executor. Keep the experimental Codex protocol behind the adapter, and keep the job model provider-independent so Claude Code, OpenCode, or other providers can be assessed later. [Codex adapter contract](codex-executor-contract.md)
+- **Basecamp** is the authoritative backend. It owns project state, conversations, task lifecycle, policies, usage accounting, credentials, artifacts, and publishing. It remains usable through its CLI without Outpost or Rex.
+- **Outpost** is the primary native SwiftUI client for iPhone and Mac. It displays and changes state through Basecamp's API; it does not orchestrate workers or hold provider or repository credentials. Both platforms are first-class. Both project and task conversations are terminal-first in v1, using the actual agent interface inside the native shell. Native chat rendering is deferred. No web frontend is planned.
+- **Rex** is the preferred candidate for terminal and interactive session infrastructure, not the primary product UI. It provides an independent way to observe and interact with factory activity. Keep it replaceable because its server is proprietary and its integration contract is not yet fully validated.
+- **Tart** provides VM isolation. A terminal session is not a security boundary.
+- **Tailscale** is the preferred private connectivity layer, using the owner's existing installation initially. Do not embed Tailscale in Outpost or Basecamp initially.
 
-### Trusted host
+These are architectural decisions and preferences, not claims of implemented integration. In particular, attaching to a live Basecamp-managed agent through Rex, session restoration, the remote API and Outpost itself remain unverified or unimplemented at the baseline in the roadmap.
 
-- Headless Apple Silicon Mac mini, managed with nix-darwin and Determinate Nix.
-- Basecamp's public flake owns pinned factory tooling and an opt-in nix-darwin user LaunchAgent for the [project control server](control.md). The CLI remains the operator interface, with Rex as an optional client through the owner's existing connection.
-- The daemon stores project registration and jobs in a private, bounded local snapshot. Owner-written profiles and the standing policy ledger determine execution permission. Keep the socket, provider credentials, and GitHub signing on the trusted host.
-- Secrets managed separately with age/agenix. No secrets or identifying infrastructure configuration in the public repo.
+## Trusted host and client API
 
-### Workers and networking
+- The trusted host is a headless Apple Silicon Mac mini configured with nix-darwin and Determinate Nix. The public flake pins tooling and provides opt-in host modules, including the existing Go user LaunchAgent. Keep owner configuration and secrets (age/agenix where applicable) outside the public repository.
+- Preserve the existing restrictive owner-local Unix socket and CLI. The [control server](control.md) currently maintains bounded private snapshots of projects and jobs, with owner-defined profiles and a standing authorization ledger. Retain these until real requirements justify a different persistence implementation.
+- Proposed remote API: versioned HTTP/JSON for queries and commands, Server-Sent Events for live conversation and task events, and native Swift `URLSession` in Outpost. Keep Go `net/http` as the initial server choice. Terminal streaming is a separate concern: prefer the existing authenticated Rex terminal stream contract for the intended libghostty integration, subject to validation. Do not expose unrestricted Rex control or app-server APIs to clients. The exact scoped session access and routing contract is undecided.
+- Prefer a loopback-only HTTP listener exposed through Tailscale Serve, with explicit tailnet access policy and verified client/owner authentication. The exact authentication and pairing scheme requires design and negative tests before exposure. Do not rely on network membership alone, accept spoofable identity headers, expose a public listener, or grant arbitrary shell execution through the API. Keep worker access to the API and Rex control socket denied. Evaluate embedded `tsnet` only if the external Tailscale arrangement proves insufficient.
+- Clients can disconnect and reconnect without changing task lifetime. Basecamp owns durable event IDs, ordering, history, and reconnection semantics; Outpost renders that state. Design idempotent task submission and cancellation so reconnects and duplicate requests do not start additional jobs or consume unapproved inference.
+- Server events, transcripts, usage and PR receipts are sensitive owner data. Authenticate and authorize access, bound storage and retention, and never return tokens or raw authentication traffic. The exact API contract, identity scheme, event replay protocol and data migration plan require review before implementation.
 
-- Tart is the initial virtualization backend and Softnet is the candidate for network enforcement. The [scoped isolation trial](softnet-isolation.md) records the tested policy and package versions. Tart is source-available under its own license. Limit the flake's unfree allowance to the packages it uses.
-- Start with one disposable ARM64 NixOS guest: target 4 vCPU, 8 GiB RAM and a 40 GiB virtual disk (adjust if necessary). Later cap concurrency initially at two. macOS workers are a future milestone, with separate validation of build and signing workflows.
-- Build or obtain a reproducible, pinned guest image through a reviewed process; document image provenance and lifecycle. Never include credentials in the image. Destroy per-job state when done; retain only explicitly selected artifacts outside the VM.
-- Default-deny guest egress is the target. Deny host, LAN, tailnet, other workers and direct public egress, except narrowly authorized paths to a trusted broker or test endpoint. Verify IPv4/IPv6, DNS and relevant bypass routes. Do not treat NAT alone as isolation. Privileged Softnet setup is an explicit owner decision.
-- Avoid shared host folders, SSH-agent forwarding, host sockets, personal accounts and host credential files. Any control or artifact channel must be explicit and scoped; management access must not imply arbitrary guest access to the host.
+## Projects, conversations and orchestration
 
-### Credential boundary
+- A project has goals, policies, shared context, a primary project conversation, tasks and review history. Its lead conversation may retrieve relevant documentation, task summaries and GitHub information, plan, and delegate. It cannot directly edit code. Avoid injecting every historical conversation into every turn.
+- A task has one primary conversation, an agreed scope and acceptance criteria, a stable identity, status, usage and result artifacts. Child agents and independent reviewers are execution details and expose their findings through that task.
+- The owner can authorize implementation by saying “go ahead” in the project conversation. Record the agreed scope and enforce standing policy before delegation. Ambiguous or out-of-policy requests need clarification or approval; conversation text cannot itself override security policy.
+- Aim for the smallest explicit workflow: plan (when needed), implement, run deterministic checks, independently review, make bounded revisions, and publish a draft. Ordinary implementation decisions do not require human interaction. Only meaningful blockers, scope or permission changes, and exhausted limits interrupt autonomous execution.
+- Basecamp uses deterministic state transitions and policy checks, with bounded concurrency, retries, time and inference usage. Keep a durable record of attempts and outcome, and define crash recovery before enabling unattended production use. A reviewer is advisory; test evidence must be independently validated. Do not merge or deploy automatically.
+- Keep agent and worker abstractions separate. Codex is the first verified provider, not a requirement of the job or project model. Claude Code, OpenCode and additional providers must be evaluated with their own authentication, execution, event and interactive-session boundaries. Provider-specific capabilities may differ; do not pretend every adapter supports every operation.
+- Go standard library first. Preserve the existing one-job-at-a-time control implementation until concurrency is justified. Revisit PostgreSQL/sqlc or a workflow framework only if evidence warrants it. Evaluate existing orchestration approaches before adding a generic workflow engine. Future specialized areas such as marketing, product and operations provide reusable context and scoped capabilities, not permanently running agents.
 
-- Keep long-lived credentials in trusted infrastructure, not worker files, environment, auth caches or images. A credential-injecting proxy or narrowly scoped broker may grant specific authenticated operations without disclosing upstream secrets.
-- Prefer existing implementations for proxying and credential brokerage. Validate each authentication mode and the destination and usage policies on the chosen production transport before introducing credentials.
-- The [Codex credential boundary review](codex-credential-broker.md) records the synthetic tests and the candidate trusted app-server and disposable executor split.
-- A network allowlist alone does not prevent misuse of allowed services. Constrain repository, request method/operation, destination, identity, expiry and usage where applicable; audit without logging secrets. Fail closed when policy or authentication is unavailable.
-- Prefer trusted GitHub operations for reading inputs and publishing reviewed artifacts; do not grant arbitrary agent writes or merges. A restricted GitHub App is a later candidate. GitHub is the source of truth for issues, PRs, reviews and approvals. Configure branch protections and CI with the appropriate plan and independent identities; verify effective enforcement before enabling automation.
+## Transcripts and interactive sessions
 
-### Future orchestration
+Transcript inspection is part of Basecamp, not a feature that depends on Rex or a provider. Preserve task and project conversations, exposed agent events, and relevant execution evidence outside disposable workers. Prefer bounded append-only JSONL events and a readable text transcript initially. Retain completed, failed and canceled task history. Do not persist authorization headers, credentials, raw authentication exchanges or hidden model reasoning. Treat transcript text and command output as untrusted data; do not interpret worker output as a trusted permission or state change.
 
-- Go standard library first. Revisit PostgreSQL and sqlc if future workflow state outgrows the local control snapshot. Keep separate schedulers and agent frameworks deferred pending evaluation.
-- Explicit job lifecycle: queued -> policy/plan approval (if required) -> running -> verification -> PR ready -> human decision, with failed/cancelled states. Bound concurrency, retries, job duration and spending; support recovery and auditability. Never let an agent approve its own policy exception.
-- Agents may discover issues and implement small fixes within approved scope. New features, architectural changes, dependencies and permissions require owner approval before implementation. Agents never merge or ship. Production Colmena and Apple release/signing remain outside the factory's authority.
-- Independent reviewer and deterministic tests run in isolated environments; a reviewer agent is advisory, not a substitute for human approval. Treat generated patches, logs, test evidence and PR text as untrusted. A trusted verifier must not blindly accept worker claims or execute generated code on the host.
-- Track actual billed usage where available; subscription quotas and metered API costs are different. Enforce API budgets where possible; otherwise require explicit allowances and stop on unaccounted usage. No automatic paid overage.
+Reading or following an existing transcript must not invoke a model. The owner may observe, steer, interrupt or cancel active work; observing or disconnecting must not interrupt execution. Steering is an explicit, authorized operation associated with the same task and its remaining budget. Define behavior for races between steering, cancellation, verification and publication. Do not equate reconnecting to a terminal with restoring an agent's execution state.
 
-## Repository direction
+Prefer a small replaceable session adapter for Rex. It can associate Basecamp task IDs with Rex session/window/block IDs, create or attach to authorized sessions, report status, and reconcile their lifecycles. Basecamp remains responsible for execution and teardown, even if Rex or Outpost disconnects. The existing private Codex app-server/guest executor arrangement must not be replaced with an unrestricted host TUI simply to make interactive access work.
+
+Before committing to the Rex implementation, verify the installed version's documented CLI/API, terminal attachment and cross-device continuity. In particular, test that a client attaches to the same running task and cannot access unrelated sessions, host filesystem tools, credentials, or unrestricted RPC methods. No untrusted worker receives a Rex socket or general host shell. The [Codex executor contract](codex-executor-contract.md) remains the starting point for that adapter.
+
+Outpost v1 uses terminal-first project and task conversations; Rex-managed sessions rendered through libghostty are the intended primary interaction path. Direct Rex access is an independent fallback. Basecamp retains durable state and transcripts regardless of Rex availability. The availability and stability of the complete Rex terminal stream protocol, a suitable libghostty renderer on both Apple platforms, scoped client access, and a supported task-specific handoff (especially on iOS) have not been established. First validate a disposable deterministic terminal fixture with zero inference on Mac and iPhone; separately prove safe attachment to the existing isolated agent architecture with synthetic inference. See [UX spike gates](ux.md#disposable-terminal-rendering-spike-zero-inference). Do not introduce an unreviewed dependency, new terminal transport, unrestricted session access or production changes. A native chat renderer is deferred.
+
+## Workers and networking
+
+- Tart is the initial VM backend. The source-available license and narrow Nix unfree allowlist remain applicable. Target one ARM64 NixOS guest with 4 vCPU, 8 GiB RAM and a 40 GiB disk initially; tune based on measurements. macOS workers are deferred and require separate validation of Xcode, simulator behavior, storage and isolation. Apple signing and release credentials remain outside workers.
+- Construct pinned worker images through the reviewed trusted ARM64 Linux builder. The builder is infrastructure, not an agent environment; never give untrusted agent derivations access to it. The [image runbook](worker-image.md) records image provenance, construction and the smoke lifecycle. Keep the smoke, offline job, research and future Nix-enabled images separate as needed. A Nix-enabled worker needs its own store registration and build environment. Source-image preservation is not proof of bit-for-bit independent reproducibility.
+- The existing [offline job path](mock-job.md) transfers committed source via a scoped read-only disk, exports a bounded result through a separate channel, and discards Ethernet frames outside the guest. The [Codex worker](codex-job.md) uses the reviewed private vsock transport. Keep provider credentials out of images and guest state. Destroy per-job worker state; retain only explicitly selected artifacts and transcripts on the trusted side.
+- The [public research profile](worker-egress.md) keeps guest Ethernet disconnected and uses a Nix-pinned Smokescreen broker over vsock. It is for anonymous public inputs only. CONNECT destination rules authorize sockets, not necessarily exact HTTPS origins on shared addresses, and cannot prevent all data exfiltration. Do not give private project source, personal transcripts or credentials to this profile. Private-project development networking requires separate design and approval.
+- Default-deny egress, including host/LAN/tailnet/peer access, remains the goal for any future guest IP networking. The [Softnet trials](softnet-isolation.md) establish scoped results, not complete network isolation. Retain unresolved IPv4/IPv6, DNS, inbound, bypass, privileges, pin reconciliation and rollback gates. The owner approved deferral of Softnet-specific tests for fully offline workers, not for future network-enabled workers.
+- No shared host folders, SSH-agent forwarding, host credential files, personal account tokens or general host sockets. All control and artifact channels must be bounded, scoped and fail closed. Never execute untrusted agent output on the trusted host.
+
+## Credentials, GitHub and usage
+
+- Long-lived credentials remain on the trusted host. The current Codex design uses host-held SIWC authentication and a disposable guest executor capability, with fixed provider request routing and no local execution fallback. [Credential review](codex-credential-broker.md), [executor contract](codex-executor-contract.md), [subscription runbook](codex-subscription.md).
+- The existing publisher uses a dedicated GitHub App, short-lived repository-scoped installation tokens, a protected signing key, a disposable index, a pinned base and validated patch. No personal checkout modifications, force pushes, automatic merges, administrative permissions, workflow modification permissions or branch protection bypass. Verify GitHub-side approval and CI requirements and fail closed when protections cannot be established. GitHub remains the review and merge authority. [Publisher runbook](github-publishing.md).
+- The desired owner experience is one-time enrollment and standing narrowly scoped authorization. Recurring Keychain, login, or command approvals during a normal job are a product failure, not an acceptable routine. Do not weaken Keychain protections or move credentials into a worker to avoid a prompt. Diagnose the actual launchd/login environment, code signing and credential lifecycle before changing them. Fail before model inference when required credentials, signing, repository protections or other deterministic prerequisites are unavailable; avoid speculative retries.
+- Distinguish dollar caps for paid API use, subscription capacity and resets, and token/request limits where measurable. Default to global allowances with optional project or task overrides. No automatic credit purchases, paid resets, permission escalation or authentication fallback. Pause and resume eligible jobs within the original authorization only when supported safely. Report known usage and unknowns honestly.
+- Production deployments through Colmena, release signing and App Store submission remain human-controlled. Review the exact repository/provider/transport scope and all applicable [roadmap security gates](roadmap.md#deferred-security-work-and-credential-gates) before expanding real access.
+
+## Development discipline and repository direction
+
+The UX defines the intended experience; architecture serves it. Design and owner-approved acceptance criteria come before implementation. Use deterministic commands and CI directly rather than consuming coding-agent inference to supervise every test. Track development inference separately from runtime inference. Bound implementation scope and retries, diagnose failures before another live attempt, and never call a milestone complete solely because isolated tests passed. No new frameworks, dependencies, privileged host changes or credential expansions without owner approval.
 
 ```text
 basecamp/
   AGENTS.md
   docs/architecture.md
+  docs/ux.md
   docs/roadmap.md
   flake.nix
   flake.lock
-  nix/                 # host tooling and worker definitions as needed
-  cmd/                 # Go CLI and offline guest executable
-  internal/            # job lifetime, source, artifact and worker code
+  nix/                  # host modules and worker definitions
+  cmd/                  # Go CLI, control server and guest tools
+  internal/             # implementation and adapters
 ```
 
-Keep the initial tree minimal. Add files only when used. Expected eventual flake outputs: host dev shell and packages, Darwin module, and worker NixOS configuration/build outputs. The worker image must be appropriate for Tart, not merely an arbitrary NixOS configuration.
-
-## Offline mock workflow
-
-The first CLI slice runs one local Git tree and task in a disposable Tart VM and returns an unapplied patch. The job package keeps provisioning and destruction separate from agent execution. A dedicated job image reads source from a private read-only raw disk and writes a bounded result to a second disk. Its network attachment discards all Ethernet frames outside the guest. This workflow uses a deterministic mock with no provider or model traffic. Production transports and real credentials remain subject to the roadmap gates. [CLI workflow and test](mock-job.md)
-
-## ARM64 worker images
-
-The [smoke image](worker-image.md) uses NixOS `image.repart` and a trusted ARM64 Linux builder. The image build does not require KVM. The smoke image uses locked passwords and disables SSH, DHCP, and the built-in VirtIO network driver. It reports devices, driver bindings, and mounts on the VirtIO serial console (`hvc0`). An eventual Nix-enabled worker will need its own configuration and store registration.
-
-The [smoke boot procedure](worker-image.md#boot-and-destroy-a-disposable-smoke-vm) verifies the input image, imports a writable copy into a private Tart directory, captures serial output, and deletes the VM. Tart 2.37.0 attaches a NAT-backed NIC by default. The smoke checks verify the guest driver and interfaces. Host-side egress enforcement needs a separate test. [Tart network selection](https://github.com/openai/tart/blob/2.37.0/Sources/tart/Commands/Run.swift)
-
-The [Softnet trial](softnet-isolation.md) uses a separate network-enabled test image and documents the host policy, opt-in privileges, and runtime tests. Milestone 1 exits when a disposable, restricted worker has a repeatable lifecycle and verified boundaries. The [roadmap](roadmap.md) tracks the remaining gates before autonomous orchestration or access to real projects.
+The Outpost source layout and whether it lives in this repository are not decided. Keep the current tree small. No app, API, transcript or session implementation is authorized by this document alone.

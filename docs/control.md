@@ -98,14 +98,35 @@ require("basecamp"){
 }
 ```
 
-Use **Basecamp: Projects…** in the Rex command palette. Pick a project, then inspect usage, submit a task, watch or cancel a job, pause or resume the project, or view its pending reviews. Choose a trusted Rex server and connected clients. Rex prompts can appear on multiple clients connected to that server, and the first response wins. [Rex Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui)
+Use **Basecamp: Projects…** in the Rex command palette. When Rex exposes the Lua picker and input APIs to the action, pick a project to inspect usage, submit a task, watch or cancel a job, pause or resume the project, or view its pending reviews. Choose a trusted Rex server and connected clients. Rex prompts can appear on multiple clients connected to that server, and the first response wins. [Rex Custom UI](https://www.superlogical.com/rex/docs/customize/custom-ui)
+
+When the action cannot use the picker, it opens the project list in a read-only Rex tab. Select that tab manually if the client stays on its current tab. A regular Rex terminal on the same Mac can run commands such as `basecamp project inspect <project>` and `basecamp job submit <project> '<task>'`.
 
 The Lua action invokes the CLI with a direct argument list, and opens readouts and monitors in the current Rex session with `shell = "none"`. An optional `rex do basecamp_projects project=demo view=inspect` opens a readout directly. The daemon owns job lifetime and durable state. Rex session restore does not schedule or replay work. [Rex custom actions](https://www.superlogical.com/rex/docs/customize/actions) · [Rex Lua session and command interfaces](https://www.superlogical.com/rex/docs/reference/lua) · [Rex resume rules](https://www.superlogical.com/rex/docs/customize/resume-rules)
+
+## First standing project
+
+1. Review the host configuration and its rollback before activation. Start with standing execution disabled. Check that the Rex menu opens in the owner's normal session and that the CLI can still reach its private socket after a LaunchAgent restart.
+2. For `grounded042/basecamp`, publish the reviewed GitHub-hosted Go check and require it from its identified GitHub App in an active `main` ruleset with an empty bypass list. Use the separate [solo-maintainer approval ruleset](github-publishing.md#solo-maintainers). Enroll the dedicated Basecamp App for this repository only and run the [App preflight](github-publishing.md#live-verification-gate).
+3. Enroll the subscription session using the exact LaunchAgent executable and keep the publisher's signing Keychain separate. Use an owner-private policy with at most two attempts over 24 hours and allow changes only to `docs/control.md`. Each attempt allows at most three inference requests and two minutes of worker time. Pin the new protected `main` in a dedicated bare mirror after the CI setup lands. Keep the credentials, mirror and policy outside the worker and the Nix store.
+4. Install the approved project profile and run `basecamp project -state "$state" register basecamp`. Confirm the displayed repository, allowance and expiry before approving standing execution for the LaunchAgent. Pause the project or revoke the grant to stop future submissions. Use the job's Cancel action to stop an active run.
+
+From the phone, open **Basecamp: Projects… → basecamp → Submit task** where the picker is available. Otherwise, use `basecamp job submit basecamp '<task>'` in a Rex terminal on the Mac. Submit the following first task.
+
+> In docs/control.md only, add a short CLI example for opening the review inbox across projects with `basecamp reviews -state "$state"` and for opening just the basecamp project's inbox with `basecamp project -state "$state" reviews basecamp`. Explain that acknowledging a review in Basecamp leaves the GitHub review state unchanged.
+
+Watch the job from the same project menu. Open its draft from **Pending reviews**, verify the expected file and the required CI check, and arrange independent human review in GitHub. Use the job history to reconcile cancellation around publication, when a draft receipt may already exist. Check the job ID and Tart inventory before spending a second attempt.
+
+The watch action opens a separate Rex tab. If the phone stays on its current tab, switch to the new one or run `basecamp job watch basecamp <job-id>` in the existing terminal. Watching reads the saved events and the terminal status from the daemon.
 
 ## Verification
 
 The Nix-built Basecamp executable ran the mock demo against a temporary owner-only socket. The CLI registered two projects, refused submission while paused, completed and canceled tasks, and inspected logs and job budgets. A restart preserved the project registry, job state, and pending mock review. Acknowledging the entry removed it from the inbox.
 
-An isolated Rex `0.1.0-preview.27` server with control API revision 31 loaded the optional action and opened a new terminal in a disposable Rex session. The terminal displayed project and budget data through the same CLI and socket. Live phone prompts remain to be checked in the owner's intended session. The nix-darwin package built, and evaluation verified that the LaunchAgent is absent by default and that standing execution adds an argument only with explicit opt-in. The LaunchAgent has yet to be activated on the host.
+An isolated Rex `0.1.0-preview.27` server with control API revision 31 loaded the optional action and opened a new terminal in a disposable Rex session. The terminal displayed project and budget data through the same CLI and socket. The nix-darwin package built, and evaluation verified that the LaunchAgent is absent by default and that standing execution adds an argument only with explicit opt-in.
+
+On 2026-12-02 the approved mock-only LaunchAgent went live on the Mac mini. The state directory and socket had modes `0700` and `0600`, respectively. One running mock job ended as canceled with a zero-inference budget and no review. Restarting the idle LaunchAgent changed its PID and preserved the complete job record. The fixture profile was removed, leaving the paused `rollout-check` project and its audit history. The installed Rex server accepted the Home Manager configuration on reload.
+
+The iPhone invoked the menu action on a running Rex server with API revision 11. That server lacked `rex.ui`. Generation 19 deployed a read-only fallback. The bundled Rex server `0.1.0-preview.27` exposed the picker and input functions in an isolated API revision 31 test. After the owner restarted Rex, the live server reported `1.0.0-preview.1` with API revision 31 and the owner confirmed the updated interface. A full phone mock run covering task entry, watch and cancellation, along with standing credential reuse under launchd, remains open.
 
 The reused standing execution entry point passed a live offline Tart test with a synthetic model and a local publisher fixture. The expected job ID appeared in both the standing ledger and publisher invocation. The test verified the base, patch digest, draft receipt, progress, cleanup, and refusal after the attempt allowance was exhausted. The daemon's live standing path with real provider and publishing credentials remains a separate trial.
