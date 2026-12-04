@@ -1,0 +1,22 @@
+{
+  "images": [
+    {
+      "filename": "twilight-lodge-light-landscape.png",
+      "idiom": "universal"
+    },
+    {
+      "filename": "twilight-lodge-dark-landscape.png",
+      "idiom": "universal",
+      "appearances": [
+        {
+          "appearance": "luminosity",
+          "value": "dark"
+        }
+      ]
+    }
+  ],
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}
