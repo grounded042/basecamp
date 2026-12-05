@@ -1,3 +1,5 @@
+//go:build darwin && keychainfixture
+
 package publish
 
 import (
@@ -9,15 +11,19 @@ import (
 	"sync"
 	"unsafe"
 
+	"github.com/grounded042/basecamp/internal/execution"
+
 	cf "github.com/tmc/apple/corefoundation"
 	"github.com/tmc/apple/security"
 )
 
 var keychainInteraction sync.Mutex
 
-func signWithKeychain(path string, digest [sha256.Size]byte) (signature []byte, err error) {
+// Historical login-Keychain probe helper retained only under the opt-in
+// keychainfixture build tag for experiments/login-keychain.
+func withKeychainKey(path, label string, use func(security.SecKeyRef) error) (err error) {
 	if strings.IndexByte(path, 0) >= 0 {
-		return nil, errors.New("invalid Keychain path")
+		return errors.New("invalid Keychain path")
 	}
 	// Keep the Keychain interaction setting disabled throughout signing.
 	keychainInteraction.Lock()
@@ -26,57 +32,61 @@ func signWithKeychain(path string, digest [sha256.Size]byte) (signature []byte, 
 	defer runtime.UnlockOSThread()
 	var wasAllowed bool
 	if status := security.SecKeychainGetUserInteractionAllowed(&wasAllowed); status != 0 {
-		return nil, fmt.Errorf("could not read Keychain interaction setting (macOS status %d)", status)
+		return fmt.Errorf("could not read Keychain interaction setting: %w", execution.OSStatus(status))
 	}
 	if status := security.SecKeychainSetUserInteractionAllowed(false); status != 0 {
-		return nil, fmt.Errorf("could not disable Keychain interaction (macOS status %d)", status)
+		return fmt.Errorf("could not disable Keychain interaction: %w", execution.OSStatus(status))
 	}
 	defer func() {
 		if status := security.SecKeychainSetUserInteractionAllowed(wasAllowed); status != 0 {
-			signature = nil
-			err = errors.Join(err, fmt.Errorf("could not restore Keychain interaction setting (macOS status %d)", status))
+			err = errors.Join(err, fmt.Errorf("could not restore Keychain interaction setting: %w", execution.OSStatus(status)))
 		}
 	}()
 
 	var chain security.SecKeychainRef
 	if status := security.SecKeychainOpen(path, &chain); status != 0 {
-		return nil, fmt.Errorf("could not open the dedicated Keychain (macOS status %d)", status)
+		return fmt.Errorf("could not open the selected Keychain: %w", execution.OSStatus(status))
 	}
 	defer cf.CFRelease(cfRef(chain))
-	query, err := privateKeyQuery(chain)
+	query, err := privateKeyQuery(chain, label)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer cf.CFRelease(cfRef(query))
 
 	var matches cf.CFTypeRef
 	if status := security.SecItemCopyMatching(query, &matches); status != 0 {
-		return nil, fmt.Errorf("could not find the App key in the dedicated Keychain (macOS status %d)", status)
+		return fmt.Errorf("could not find the App key in the selected Keychain: %w", execution.OSStatus(status))
 	}
 	if matches == nil {
-		return nil, errors.New("no Keychain match returned for the App key")
+		return errors.New("no Keychain match returned for the App key")
 	}
 	defer cf.CFRelease(matches)
 	keys := cf.CFArrayRef(uintptr(matches))
 	if cf.CFGetTypeID(matches) != cf.CFArrayGetTypeID() || cf.CFArrayGetCount(keys) != 1 {
-		return nil, errors.New("expected exactly one RSA private key in the dedicated Keychain")
+		return errors.New("expected exactly one RSA private key in the selected Keychain")
 	}
 	ref := cf.CFArrayGetValueAtIndex(keys, 0)
 	if ref == nil || cf.CFGetTypeID(ref) != security.SecKeyGetTypeID() {
-		return nil, errors.New("Keychain returned an invalid App key reference")
+		return errors.New("Keychain returned an invalid App key reference")
 	}
-	return signKeychainDigest(security.SecKeyRef(uintptr(ref)), digest)
+	return use(security.SecKeyRef(uintptr(ref)))
 }
 
-func privateKeyQuery(chain security.SecKeychainRef) (cf.CFDictionaryRef, error) {
+func privateKeyQuery(chain security.SecKeychainRef, label string) (cf.CFDictionaryRef, error) {
 	search := cf.CFArrayCreate(0, unsafe.Pointer(&chain), 1, &cf.KCFTypeArrayCallBacks)
 	if search == 0 {
 		return 0, errors.New("could not create the dedicated Keychain search list")
 	}
 	defer cf.CFRelease(cfRef(search))
-	names := [...]string{security.KSecClass, security.KSecAttrKeyType, security.KSecAttrKeyClass,
-		security.KSecMatchLimit, security.KSecMatchSearchList, security.KSecReturnRef}
-	var keys, values [len(names)]cf.CFTypeRef
+	names := []string{
+		security.KSecClass, security.KSecAttrKeyType, security.KSecAttrKeyClass,
+		security.KSecMatchLimit, security.KSecMatchSearchList, security.KSecReturnRef,
+	}
+	if label != "" {
+		names = append(names, security.KSecAttrLabel)
+	}
+	keys, values := make([]cf.CFTypeRef, len(names)), make([]cf.CFTypeRef, len(names))
 	for i, name := range names {
 		keys[i] = cfString(name)
 		if keys[i] == nil {
@@ -84,8 +94,10 @@ func privateKeyQuery(chain security.SecKeychainRef) (cf.CFDictionaryRef, error) 
 		}
 		defer cf.CFRelease(keys[i])
 	}
-	for i, value := range [...]string{security.KSecClassKey, security.KSecAttrKeyTypeRSA,
-		security.KSecAttrKeyClassPrivate, security.KSecMatchLimitAll} {
+	for i, value := range [...]string{
+		security.KSecClassKey, security.KSecAttrKeyTypeRSA,
+		security.KSecAttrKeyClassPrivate, security.KSecMatchLimitAll,
+	} {
 		values[i] = cfString(value)
 		if values[i] == nil {
 			return 0, errors.New("could not load a Keychain query value")
@@ -93,6 +105,13 @@ func privateKeyQuery(chain security.SecKeychainRef) (cf.CFDictionaryRef, error) 
 		defer cf.CFRelease(values[i])
 	}
 	values[4], values[5] = cfRef(search), cfRef(cf.KCFBooleanTrue)
+	if label != "" {
+		values[6] = cfString(label)
+		if values[6] == nil {
+			return 0, errors.New("could not load the Keychain item label")
+		}
+		defer cf.CFRelease(values[6])
+	}
 	if values[5] == nil {
 		return 0, errors.New("could not load the Keychain return-reference value")
 	}
@@ -134,7 +153,7 @@ func signKeychainDigest(key security.SecKeyRef, digest [sha256.Size]byte) ([]byt
 	}
 	if signError != 0 {
 		defer cf.CFRelease(cfRef(signError))
-		return nil, fmt.Errorf("Keychain refused signing (macOS status %d); check that it is unlocked and grants this binary access", cf.CFErrorGetCode(signError))
+		return nil, fmt.Errorf("Keychain refused signing, check that it is unlocked and grants this binary access: %w", execution.OSStatus(cf.CFErrorGetCode(signError)))
 	}
 	if signed == 0 || cf.CFDataGetLength(signed) != int(size) {
 		return nil, errors.New("Keychain returned an invalid RSA signature")

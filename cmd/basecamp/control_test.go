@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 func TestControlStandingGrantAndLedger(t *testing.T) {
@@ -19,7 +21,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	policy := standingPolicy{Repository: "owner/repo", ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	policy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1", ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
 	data, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +41,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 	r := projectRunner{dir: grants}
 	p, err := r.Profile("demo", "")
-	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 {
+	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 || p.RepositoryID != 7 || p.TargetBranch != "release/v1" {
 		t.Fatalf("disabled standing project displayed unexpected allowances: %+v %v", p, err)
 	}
 	r.allowStanding = true
@@ -64,19 +66,61 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	if _, err := r.Profile("demo", p.Pin); err == nil {
 		t.Fatal("executor mode changed without re-registration")
 	}
+
+	// Standing policy without explicit target_branch must not assume "main".
+	defaultPolicy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	defaultData, err := json.Marshal(defaultPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultPolicyPath := filepath.Join(standing, "default-policy.json")
+	if err := os.WriteFile(defaultPolicyPath, defaultData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defaultGrant, err := json.Marshal(projectGrant{Mode: "standing", Policy: defaultPolicyPath, SHA256: fmt.Sprintf("%x", sha256.Sum256(defaultData))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(grants, "default-branch.json"), defaultGrant, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := r.Profile("default-branch", "")
+	if err != nil || dp.TargetBranch != "" {
+		t.Fatalf("standing profile without explicit target_branch must not assume main: profile=%+v err=%v", dp, err)
+	}
 }
 
-func TestControlDraftReceipt(t *testing.T) {
-	var output draftOutput
-	_, _ = output.Write([]byte("Draft pull request https://github.com/elsewhere/repo/pull/8\n" +
-		"Draft pull request https://github.com/owner/repo/pull/012\n" +
-		"Draft pull request https://github.com/owner/repo/pull/12?token=synthetic\n" +
-		"Draft pull request https://github.com/owner/repo/pull/3"))
-	if output.review("owner/repo") != nil {
-		t.Fatal("accepted an unrelated or incomplete draft receipt")
+func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	stream := publisherEvents{ctx: ctx}
+	for _, fragment := range []string{
+		"{\"stage\":\"github_branch\",",
+		"\"outcome\":\"passed\"}\n",
+		"{\"stage\":\"github_draft\",\"outcome\":\"failed\",\"reason\":\"reconcile_draft_before_retrying\",\"http_status\":422}\n",
+		"{\"stage\":\"publisher\",\"outcome\":\"failed\",\"reason\":\"check_publisher_pin_or_child_protocol\"}\n",
+	} {
+		if _, err := stream.Write([]byte(fragment)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	_, _ = output.Write([]byte("\n" + strings.Repeat("x", 8192)))
-	if receipt := output.review("owner/repo"); receipt == nil || receipt.URL != "https://github.com/owner/repo/pull/3" || output.data.Len() != 4096 {
-		t.Fatal("bounded exact draft receipt was not preserved")
+	if !stream.complete || !stream.failed || !stream.branch || len(events) != 2 ||
+		events[0].Stage != execution.Branch || events[1].HTTPStatus != 422 {
+		t.Fatalf("unexpected branch reconciliation evidence: %v", events)
+	}
+	for _, text := range []string{
+		"Draft pull request https://github.com/owner/repo/pull/7\n",
+		`{"stage":"github_draft","outcome":"passed","pull_request":8,"token":"canary"}` + "\n",
+		`{"stage":"repository_protection","outcome":"passed"}` + "\n",
+		strings.Repeat("x", 513),
+		`{"stage":"publisher","outcome":"passed"}` + "\n",
+	} {
+		stream = publisherEvents{ctx: ctx}
+		if _, err := stream.Write([]byte(text)); err == nil {
+			t.Fatalf("accepted malformed, oversized or incomplete evidence: %q", text)
+		}
 	}
 }

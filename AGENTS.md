@@ -13,6 +13,7 @@ Basecamp is Jon Carl's self-hosted, security-first software development orchestr
 ## Technology defaults
 
 - Go, with standard library first; PostgreSQL and sqlc when persistent orchestration state becomes necessary.
+- Basecamp must not depend on JavaScript, TypeScript, Node.js, or npm for its own implementation, build, runtime, or tests. This does not prohibit workers from developing projects that use JavaScript.
 - Nix flakes with committed lockfiles; nix-darwin on the trusted macOS host and NixOS for Linux workers. Use the owner's existing Go reference repository for layout once provided; do not invent its conventions.
 - CLI first; Rex over Tailscale is the preferred operator interface. If a web UI is needed, use templ and HTMX, with little or no JavaScript.
 - For managed projects: Go, templ, HTMX, PostgreSQL, sqlc, Caddy, NixOS and Colmena; Swift and SwiftUI for iOS. Respect each project's approved stack and existing conventions.
@@ -31,6 +32,7 @@ Basecamp is Jon Carl's self-hosted, security-first software development orchestr
 - Design for default-deny networking, explicit egress policy, no direct bypass, and resource/time limits. Do not assume a boundary works until tested. A permitted proxy can still be abused; constrain destinations and operations.
 - Do not use sudo, change setuid/privileged helper configuration, alter host networking, enable shared folders, access production, or run destructive host commands without explicit owner approval. Stop and explain blockers instead of weakening controls.
 - Treat worker outputs as untrusted artifacts. Independent review and trusted, isolated verification are required before merge; do not execute arbitrary worker-generated code on the trusted host.
+- Basecamp is a deterministic, PR-only publisher; repository governance (branch protections, rulesets, CI requirements, review policies) belongs to the repository owner. Before worker execution, trusted Basecamp state must establish an immutable task assignment (task ID, repository name and stable numeric ID, target branch, exact starting commit SHA-1, and Basecamp-generated `basecamp/<task-id>` branch) that workers cannot control or override. Publish only to the assigned repository and task branch, never write to the current default branch or target branch, build initial commits on the starting commit and extend subsequent commits linearly without rewriting history, use race-safe ref creation and non-forced updates, open draft PRs against the assigned target branch, reconcile interrupted publishing against recorded publishing intent without adopting unknown commits, and never merge, enable auto-merge, force-push, delete remote branches, or modify repository settings/rules. Preserve GitHub App permission restrictions (no Administration or Workflows permissions).
 - Never expose secrets in command output, logs, diffs, prompts, or error reports.
 
 ## Quality and cost

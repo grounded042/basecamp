@@ -29,8 +29,14 @@ func readRegular(name string, limit int, private bool) ([]byte, error) {
 	}
 	defer f.Close()
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(limit) || (private && info.Mode().Perm()&0o077 != 0) {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > int64(limit) {
 		return nil, errors.New("file does not meet size, type, or access requirements")
+	}
+	if private {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0o077 != 0 {
+			return nil, errors.New("file does not meet size, type, or access requirements")
+		}
 	}
 	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil || len(data) > limit {

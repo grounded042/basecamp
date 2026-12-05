@@ -143,7 +143,7 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 	}
 	addr := listener.Addr().String()
 	gate := &inference{
-		host: addr, path: "/" + randomHex(), target: s.target, model: subscriptionModel, transport: transport, bearer: "Bearer " + s.accessToken,
+		host: addr, path: "/" + randomHex(), target: s.target, model: subscriptionModel, transport: transport, observe: ctx, bearer: "Bearer " + s.accessToken,
 	}
 	ctx, stop := context.WithCancel(ctx)
 	server := &http.Server{

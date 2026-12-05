@@ -64,6 +64,10 @@
       vm = linuxBuilder.nixosConfig.system.build.vm;
     };
     darwinModules.control = import ./nix/darwin-control.nix basecamp;
+    darwinModules.service-feasibility = import ./nix/darwin-service-feasibility.nix {
+      inherit basecamp tartOffline;
+      inherit (pkgs) git;
+    };
     darwinModules.softnet-isolation = import ./nix/darwin-softnet-isolation.nix {
       inherit (pkgs) tart;
       softnet = softnetIsolation;

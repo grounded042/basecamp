@@ -19,6 +19,7 @@ import (
 
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/publish"
@@ -29,12 +30,12 @@ import (
 const standingWorkerTimeout = 2 * time.Minute
 
 type standingExecution struct {
-	id            string
-	status        func(string) error
-	output, audit io.Writer
+	id      string
+	recheck func() error
 }
 
 type standingPolicy struct {
+	policyDigest      string
 	ExpiresAt         time.Time   `json:"expires_at"`
 	MaxAttempts       int         `json:"max_attempts"`
 	IncludedUsageOnly bool        `json:"included_usage_only"`
@@ -45,19 +46,14 @@ type standingPolicy struct {
 	Source            string      `json:"source"`
 	Repository        string      `json:"repository"`
 	RepositoryID      int64       `json:"repository_id"`
+	TargetBranch      string      `json:"target_branch,omitempty"`
 	AppID             int64       `json:"app_id"`
 	InstallationID    int64       `json:"installation_id"`
-	AppKeychain       string      `json:"app_keychain"`
-	Check             string      `json:"required_check"`
-	CIAppID           int64       `json:"ci_app_id"`
-	OwnerGH           string      `json:"ruleset_gh"`
-	GitHubHome        string      `json:"github_home"`
+	AppKeyDir         string      `json:"app_key_dir"`
 	Publisher         string      `json:"publisher"`
 	PublisherSHA256   string      `json:"publisher_sha256"`
 	AllowedPaths      []string    `json:"allowed_paths"`
 	Subscription      siwc.Config `json:"subscription"`
-
-	OwnerReviewRulesetID int64 `json:"owner_review_ruleset_id,omitempty"`
 }
 
 func runUnattended(ctx context.Context, args []string) error {
@@ -89,7 +85,10 @@ func runUnattended(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, task := range tasks {
-		if err := p.execute(ctx, dir, task, p.Subscription.Action, nil); err != nil {
+		if err := p.execute(ctx, dir, task, p.Subscription.Action, nil, func() error {
+			_, err := readStandingPolicy(*file, dir, p.policyDigest)
+			return err
+		}); err != nil {
 			return err
 		}
 	}
@@ -98,80 +97,233 @@ func runUnattended(ctx context.Context, args []string) error {
 
 // The optional agent is a test seam. The CLI always uses the enrolled account.
 func (p standingPolicy) execute(ctx context.Context, dir, task string,
-	session func(context.Context, string) (string, error), agent job.Agent) error {
-	return p.executeJob(ctx, dir, task, session, agent, standingExecution{audit: os.Stderr})
+	session func(context.Context, string) (string, error), agent job.Agent, recheck func() error,
+) error {
+	ctx = execution.WithObserver(ctx, func(event execution.Event) error {
+		_, err := fmt.Fprintln(os.Stderr, event)
+		if err == nil && event.Stage == execution.Draft && event.Outcome == execution.Passed {
+			_, err = fmt.Printf("Draft pull request https://github.com/%s/pull/%d\n", p.Repository, event.PullRequest)
+		}
+		return err
+	})
+	return p.executeJob(ctx, dir, task, session, agent, standingExecution{recheck: recheck})
+}
+
+var errAllowanceExhausted = errors.New("standing job allowance exhausted")
+
+func checkAllowance(dir string, limit int) error {
+	count, err := countAttempts(dir)
+	if err != nil {
+		return err
+	}
+	if count >= limit {
+		return errAllowanceExhausted
+	}
+	return nil
 }
 
 func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
-	session func(context.Context, string) (string, error), agent job.Agent, options standingExecution) error {
+	session func(context.Context, string) (string, error), agent job.Agent, options standingExecution,
+) error {
 	ctx, cancel := context.WithDeadline(ctx, p.ExpiresAt)
 	defer cancel()
-	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeychain, p.GitHubHome} {
+	if err := execution.Mark(ctx, execution.Policy, execution.Started); err != nil {
+		return err
+	}
+	failPolicy := func(err error) error {
+		return execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
+	}
+	if err := p.checkUsage(time.Now()); err != nil {
+		return failPolicy(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return failPolicy(err)
+	}
+	if err := checkAllowance(dir, p.MaxAttempts); err != nil {
+		reason := execution.PolicyUnavailable
+		if errors.Is(err, errAllowanceExhausted) {
+			reason = execution.AllowanceExhausted
+		}
+		return execution.Finish(ctx, execution.Policy, reason, err)
+	}
+	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir} {
 		if !filepath.IsAbs(name) {
-			return errors.New("standing policy requires absolute trusted host paths")
+			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
 		}
 	}
-	if p.AppKeychain == p.Subscription.Keychain || (p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
-		return errors.New("standing policy requires separate Keychains and an absolute ruleset reader")
+	if p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
+		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
+		return failPolicy(errors.New("standing policy requires an absolute subscription store separate from app_key_dir"))
+	}
+	if p.TargetBranch != "" {
+		if err := publish.ValidateBranchName(p.TargetBranch); err != nil {
+			return failPolicy(err)
+		}
 	}
 	digest, err := hex.DecodeString(p.ImageSHA256)
 	if err != nil || len(digest) != 32 {
-		return errors.New("standing policy requires the reviewed image SHA-256")
+		return failPolicy(errors.New("standing policy requires the reviewed image SHA-256"))
 	}
 	if err := publish.ValidateStandingPaths(p.AllowedPaths); err != nil {
-		return err
+		return failPolicy(err)
 	}
 	task += fmt.Sprintf("\n\nStanding job scope: change only the following regular, non-executable text files: %q.", p.AllowedPaths)
 	if err := diskio.ValidateTask(task); err != nil {
-		return err
-	}
-	base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/main^{commit}").Output()
-	if err != nil {
-		return errors.New("approved source has no committed main ref")
+		return failPolicy(err)
 	}
 	if options.id == "" {
 		var nonce [12]byte
 		rand.Read(nonce[:])
 		options.id = hex.EncodeToString(nonce[:])
 	}
-	d := draftOptions{publisher: p.Publisher, publisherDigest: p.PublisherSHA256, home: p.GitHubHome,
-		stdout: options.output, stderr: options.audit,
-		request: publish.Request{Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
-			Base: strings.TrimSpace(string(base)), JobID: options.id, AppID: p.AppID,
-			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain,
-			OwnerGH: p.OwnerGH, OwnerReviewRulesetID: p.OwnerReviewRulesetID}}
-	if err := d.validate(); err != nil {
-		return err
+	d := draftOptions{
+		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true,
+		request: publish.Request{
+			Repository: p.Repository, RepositoryID: p.RepositoryID,
+			TargetBranch: p.TargetBranch, Source: p.Source,
+			JobID: options.id, AppID: p.AppID,
+			InstallationID: p.InstallationID, KeyDir: p.AppKeyDir,
+		},
 	}
 	if err := publish.ValidateTarget(d.request); err != nil {
+		return failPolicy(err)
+	}
+	if _, err := publish.PublishBranchForTask(options.id); err != nil {
+		return failPolicy(err)
+	}
+
+	var assignment publish.TaskAssignment
+	var source job.Source
+	pinTarget := func(targetBranch string) error {
+		base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
+		if err != nil {
+			return fmt.Errorf("approved source has no committed %s ref", targetBranch)
+		}
+		startCommit := strings.TrimSpace(string(base))
+		a, err := publish.NewTaskAssignment(options.id, p.Repository, p.RepositoryID, targetBranch, startCommit)
+		if err != nil {
+			return err
+		}
+		src, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, a.StartCommit)
+		if err != nil {
+			return err
+		}
+		assignment = a
+		source = src
+		d.assignment = a
+		d.request.TargetBranch = a.TargetBranch
+		d.request.Base = a.StartCommit
+		return nil
+	}
+	if p.TargetBranch != "" {
+		if err := pinTarget(p.TargetBranch); err != nil {
+			return failPolicy(err)
+		}
+	}
+	if err := execution.Mark(ctx, execution.Policy, execution.Passed); err != nil {
 		return err
 	}
-	source, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, d.request.Base)
+
+	preflight, stopPreflight := context.WithTimeout(ctx, 90*time.Second)
+	defer stopPreflight()
+	if p.TargetBranch == "" {
+		resolvedBranch, err := d.resolveDefaultBranch(preflight)
+		if err != nil {
+			return err
+		}
+		if err := execution.Mark(ctx, execution.Base, execution.Started); err != nil {
+			return err
+		}
+		if err := pinTarget(resolvedBranch); err != nil {
+			return execution.Finish(ctx, execution.Base, execution.BaseFailed, err)
+		}
+		if err := execution.Mark(ctx, execution.Base, execution.Passed); err != nil {
+			return err
+		}
+	}
+	err = d.runPublisher(preflight, d.request, true)
+	stopPreflight()
 	if err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := reserveAttempt(dir, d.request.JobID, p.MaxAttempts); err != nil {
-		return err
-	}
-	if options.status != nil {
-		if err := options.status("Standing attempt charged. Preparing offline worker."); err != nil {
-			return err
-		}
-	} else {
-		fmt.Printf("Standing job %s against %s\n", d.request.JobID, d.request.Base)
-	}
 	if agent == nil {
+		if err := execution.Mark(ctx, execution.Subscription, execution.Started); err != nil {
+			return err
+		}
 		access, err := session(ctx, "access")
-		if err != nil {
+		reason := execution.SessionUnavailable
+		switch {
+		case errors.Is(err, siwc.ErrSessionMissing):
+			reason = execution.SessionMissing
+		case errors.Is(err, siwc.ErrRotationStorage):
+			reason = execution.SessionStorage
+		case errors.Is(err, siwc.ErrSessionInvalid):
+			reason = execution.SessionInvalid
+		case errors.Is(err, siwc.ErrRenewalNotReady):
+			reason = execution.RenewalNotReady
+		case errors.Is(err, siwc.ErrRenewalFailed):
+			reason = execution.RenewalFailed
+		case errors.Is(err, siwc.ErrEligibility):
+			reason = execution.EligibilityFailed
+		case err == nil:
+			reason = execution.SessionInvalid
+			agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), nil)
+		}
+		result := execution.Finish(ctx, execution.Subscription, reason, err)
+		if reason == execution.SessionStorage && (errors.Is(err, siwc.ErrRevokedAfterStorageFailure) || errors.Is(err, siwc.ErrRevocationFailed)) {
+			outcome := execution.Failed
+			var revokeReason execution.Reason = execution.CleanupFailed
+			if errors.Is(err, siwc.ErrRevokedAfterStorageFailure) {
+				outcome, revokeReason = execution.Passed, ""
+			}
+			result = errors.Join(result, execution.Record(ctx, execution.Event{
+				Stage: execution.SIWCRevocation, Outcome: outcome, Reason: revokeReason,
+			}))
+		}
+		if result != nil {
+			return result
+		}
+	}
+	if err := execution.Mark(ctx, execution.Admission, execution.Started); err != nil {
+		return err
+	}
+	if options.recheck != nil {
+		if err := options.recheck(); err != nil {
+			return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
+		}
+	}
+	if err := p.checkUsage(time.Now()); err != nil {
+		return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
+	}
+	err = execution.Admit(ctx, func() error {
+		if err := p.checkUsage(time.Now()); err != nil {
 			return err
 		}
-		agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), options.audit)
-		if err != nil {
-			return err
-		}
+		return reserveAttempt(dir, d.request.JobID, p.MaxAttempts)
+	})
+	reason := execution.LedgerUnavailable
+	switch {
+	case errors.Is(err, errAllowanceExhausted):
+		reason = execution.AllowanceExhausted
+	case errors.Is(err, execution.ErrAdmissionBlocked):
+		reason = execution.AdmissionBlocked
+	}
+	if err := execution.Finish(ctx, execution.Admission, reason, err); err != nil {
+		return err
+	}
+
+	// Establish the immutable trusted task record before worker execution.
+	taskRecordPath := filepath.Join(dir, "task-"+assignment.TaskID+".json")
+	if _, err := publish.CreateTaskRecord(taskRecordPath, assignment); err != nil {
+		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)
+	}
+	d.taskRecordPath = taskRecordPath
+
+	if err := ctx.Err(); err != nil {
+		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)
 	}
 	jobCtx, stopJob := context.WithTimeout(ctx, standingWorkerTimeout)
 	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}, agent,
@@ -182,14 +334,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		return err
 	}
 	return d.publishPatch(ctx, patch, func(r publish.Request) error {
-		if err := publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths); err != nil {
-			return err
-		}
-		if options.status != nil {
-			return options.status("Offline worker removed. Patch validated for the enrolled publisher.")
-		}
-		fmt.Printf("Worker destroyed. Validated patch SHA-256 %s\n", r.PatchSHA256)
-		return nil
+		return publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths)
 	})
 }
 
@@ -212,22 +357,34 @@ func runSubscription(ctx context.Context, args []string) error {
 		if err := p.checkUsage(time.Now()); err != nil {
 			return err
 		}
-		terminal, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		terminal, closeTerminal, err := openOwnerTerminal()
 		if err != nil {
-			return errors.New("owner enrollment requires an interactive Mac terminal")
+			return err
 		}
-		defer terminal.Close()
+		defer closeTerminal()
 		fmt.Fprintln(terminal, "In https://chatgpt.com/settings/usage, verify Basecamp may use your included plan and that app credit use, automatic reload and any workspace paid overage are off.")
+		p.Subscription.Authorize = func(_ context.Context, authorizeURL string) error {
+			_, err := fmt.Fprintf(terminal, "\nOpen this authorization URL in your personal browser on this Mac to complete sign-in:\n%s\n\nWaiting for the local loopback callback...\n", authorizeURL)
+			return err
+		}
 	}
 	if _, err := p.Subscription.Action(ctx, action); err != nil {
 		return err
 	}
 	if action == "enroll" {
-		fmt.Println("Standing ChatGPT session enrolled in the dedicated Mac Keychain.")
+		fmt.Println("Standing ChatGPT session enrolled in the private Basecamp credential store.")
 	} else {
-		fmt.Println("Standing ChatGPT session revocation confirmed and the Keychain record removed.")
+		fmt.Println("Standing ChatGPT session revocation confirmed and the local credential record removed.")
 	}
 	return nil
+}
+
+func sameOrNestedPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb || ca == "/" || cb == "/" {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
 }
 
 func (p standingPolicy) checkUsage(now time.Time) error {
@@ -250,8 +407,8 @@ func standingDir(name string) (string, error) {
 	}
 	dir := filepath.Dir(name)
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || !privateOwner(info) {
-		return "", errors.New("standing policy directory must be owner-only")
+	if err != nil || !info.IsDir() || !privateOwner(info) || info.Mode().Perm() != 0o700 {
+		return "", errors.New("standing policy directory must be owner-only mode 0700")
 	}
 	return dir, nil
 }
@@ -287,11 +444,24 @@ func readStandingPolicy(name, dir, pin string) (standingPolicy, error) {
 	if err != nil || len(data) > 16<<10 || dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF {
 		return p, errors.New("invalid standing policy JSON")
 	}
-	if pin != "" && fmt.Sprintf("%x", sha256.Sum256(data)) != pin {
+	p.policyDigest = fmt.Sprintf("%x", sha256.Sum256(data))
+	if pin != "" && p.policyDigest != pin {
 		return p, errors.New("standing policy no longer matches the registered SHA-256")
 	}
-	p.Subscription.Keychain = filepath.Join(dir, "siwc.keychain-db")
+	if p.Subscription.StoreDir == "" {
+		p.Subscription.StoreDir = filepath.Join(dir, "siwc")
+	}
 	return p, nil
+}
+
+func openOwnerTerminal() (*os.File, func(), error) {
+	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		return tty, func() { _ = tty.Close() }, nil
+	}
+	if isTerminal(os.Stdin) && isTerminal(os.Stderr) {
+		return os.Stderr, func() {}, nil
+	}
+	return nil, nil, errors.New("owner enrollment requires an interactive Mac terminal")
 }
 
 func privateOwner(info os.FileInfo) bool {
@@ -339,12 +509,8 @@ func countAttempts(dir string) (int, error) {
 }
 
 func reserveAttempt(dir, jobID string, max int) error {
-	count, err := countAttempts(dir)
-	if err != nil {
+	if err := checkAllowance(dir, max); err != nil {
 		return err
-	}
-	if count >= max {
-		return errors.New("standing job allowance exhausted")
 	}
 	f, err := openPrivate(filepath.Join(dir, "attempt-"+jobID), os.O_WRONLY|os.O_CREATE|os.O_EXCL)
 	if err != nil {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 type provisionFunc func(context.Context) (Worker, error)
@@ -79,5 +81,22 @@ func TestRunOwnsWorkerLifetime(t *testing.T) {
 				t.Fatalf("unexpected patch %q", patch)
 			}
 		})
+	}
+}
+
+func TestProvisionFailureAndCleanupAreBothRecorded(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	provision := provisionFunc(func(context.Context) (Worker, error) {
+		return destroyFunc(func(context.Context) error { return errors.New("cleanup-canary") }), errors.New("provision-canary")
+	})
+	_, err := Run(ctx, provision, nil, Request{})
+	if err == nil || len(events) != 4 ||
+		events[1].Stage != execution.Provision || events[1].Reason != execution.ProvisionFailed ||
+		events[3].Stage != execution.WorkerCleanup || events[3].Reason != execution.CleanupFailed {
+		t.Fatalf("missing failure and cleanup evidence: %v", events)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
@@ -42,6 +43,8 @@ func run(ctx context.Context, args []string) error {
 		switch args[0] {
 		case "publish":
 			return runPublish(ctx, args[1:])
+		case "app-key":
+			return runAppKey(ctx, args[1:])
 		case "unattended":
 			return runUnattended(ctx, args[1:])
 		case "subscription":
@@ -55,7 +58,7 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
-		return errors.New("usage: basecamp {serve|project|job|reviews|run|publish|draft-pr|unattended|subscription|research} -help")
+		return errors.New("usage: basecamp {serve|project|job|reviews|run|publish|app-key|draft-pr|unattended|subscription|research} -help")
 	}
 	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
 	var draft *draftOptions
@@ -63,6 +66,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "draft-pr" {
 		draft = &draftOptions{}
 		addPublishFlags(flags, &draft.request)
+		flags.StringVar(&draft.taskRecordPath, "task-record", "", "optional absolute path for the trusted task record JSON created before worker execution")
 		flags.StringVar(&draft.publisher, "publisher", "", "absolute path to the reviewed Basecamp publisher")
 		flags.StringVar(&draft.publisherDigest, "publisher-sha256", "", "reviewed SHA-256 of the publisher executable")
 	} else {
@@ -93,7 +97,7 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("subscription authentication options require -agent codex-subscription")
 	}
 	if draft != nil {
-		if err := draft.validate(); err != nil {
+		if err := draft.validate(ctx); err != nil {
 			return err
 		}
 	} else {
@@ -151,6 +155,24 @@ func run(ctx context.Context, args []string) error {
 	}
 	var terminal *os.File
 	if draft != nil {
+		// Establish the immutable trusted task record before worker execution.
+		if draft.taskRecordPath == "" {
+			taskDir, err := os.MkdirTemp("", "basecamp-task-")
+			if err != nil {
+				return err
+			}
+			draft.taskRecordPath = filepath.Join(taskDir, "task.json")
+			defer func() {
+				if rec, loadErr := publish.LoadTaskRecord(draft.taskRecordPath); loadErr == nil && rec.PendingIntent != nil {
+					fmt.Fprintf(os.Stderr, "Publishing was interrupted; reconcile using task record %q.\n", draft.taskRecordPath)
+					return
+				}
+				_ = os.RemoveAll(taskDir)
+			}()
+		}
+		if _, err := publish.CreateTaskRecord(draft.taskRecordPath, draft.assignment); err != nil {
+			return err
+		}
 		terminal, err = os.OpenFile("/dev/tty", os.O_RDWR, 0)
 		if err != nil {
 			return errors.New("draft-pr requires an interactive approval terminal")
@@ -198,7 +220,7 @@ func localTokenInput(input *os.File) bool {
 	if info.Mode()&os.ModeSocket == 0 {
 		return false
 	}
-	// Node's child stdin uses a Unix socketpair on macOS. The sender can
+	// A parent process may supply stdin over a Unix socketpair on macOS and
 	// close its end after writing, before Basecamp inspects stdin.
 	address, err := syscall.Getsockname(int(input.Fd()))
 	_, unix := address.(*syscall.SockaddrUnix)

@@ -1,209 +1,743 @@
-// Package siwc keeps the renewable grant in the Mac's Keychain and delegates
-// OAuth and identity verification to the pinned SIWC DevKit.
+// Package siwc implements OpenAI's Sign in with ChatGPT OAuth/OIDC protocol
+// natively in Go and persists renewable grants in an owner-only file store
+// beneath the private Basecamp service directory.
 package siwc
 
 import (
-	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
 
 const maxRecord = 64 << 10
-const enrollmentProbe = `{"basecamp_keychain_preflight":true}`
+
+const (
+	enrollmentProbe = `{"basecamp_store_preflight":true}`
+
+	reasonRevocationConfirmed     = "revocation_confirmed"
+	reasonRevocationUnconfirmed   = "revocation_unconfirmed"
+	reasonRevocationInterrupted   = "revocation_interrupted"
+	reasonCredentialRejected      = "credential_rejected"
+	reasonRefreshInterrupted      = "refresh_interrupted"
+	reasonRefreshOutcomeUncertain = "refresh_outcome_uncertain"
+)
+
+var (
+	ErrSessionMissing             = errors.New("no standing subscription session is enrolled")
+	ErrRotationStorage            = errors.New("could not persist subscription rotation")
+	ErrRevokedAfterStorageFailure = errors.New("OpenAI confirmed revocation after credential storage rejected the session")
+	ErrSessionInvalid             = errors.New("subscription session is invalid or expiring")
+	ErrRenewalNotReady            = errors.New("subscription renewal is not yet eligible")
+	ErrRenewalFailed              = errors.New("subscription renewal failed; check authorization and enrollment")
+	ErrEligibility                = errors.New("could not verify subscription model eligibility")
+)
+
+var (
+	hostIDPattern   = regexp.MustCompile(`^urn:uuid:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
+	clientIDPattern = regexp.MustCompile(`^oaiapp_[a-zA-Z0-9_-]{1,193}$`)
+)
 
 type Config struct {
-	Node         string `json:"node"`
-	Helper       string `json:"helper"`
-	HelperSHA256 string `json:"helper_sha256"`
-	DevKit       string `json:"devkit"`
-	Registration string `json:"registration"`
-	Keychain     string `json:"-"`
+	Registration string                              `json:"registration"`
+	StoreDir     string                              `json:"store_dir,omitempty"`
+	Authorize    func(context.Context, string) error `json:"-"`
+
+	client *Client
+	hooks  *storeHooks
 }
 
 type sessionStore interface {
 	read() ([]byte, error)
 	write([]byte) error
 	remove() error
+	writeMarker(reason string, revocationConfirmed bool) error
+	failClosed(reason string, revocationConfirmed bool) error
+	removeOrFailClosed(revocationConfirmed bool) error
 	close() error
+}
+
+func (c Config) effectiveClient() *Client {
+	if c.client != nil {
+		return c.client
+	}
+	if synth := syntheticClientFromEnv(); synth != nil {
+		return synth
+	}
+	return NewClient()
 }
 
 func (c Config) Action(ctx context.Context, action string) (_ string, err error) {
 	if action != "enroll" && action != "access" && action != "revoke" {
 		return "", errors.New("unknown standing SIWC operation")
 	}
-	for _, name := range []string{c.Node, c.Helper, c.DevKit, c.Registration, c.Keychain} {
-		if !filepath.IsAbs(name) {
-			return "", errors.New("standing SIWC requires absolute paths to the reviewed host tools and registration")
+	if action == "enroll" && c.Authorize == nil {
+		return "", errors.New("standing SIWC enrollment requires an owner browser authorization handoff")
+	}
+	for _, name := range []string{c.Registration, c.StoreDir} {
+		if !filepath.IsAbs(name) || filepath.Clean(name) != name || strings.ContainsRune(name, 0) {
+			return "", errors.New("standing SIWC requires clean absolute paths to the registration and store directory")
 		}
 	}
-	// Running the exact bytes through stdin would share the private record's
-	// channel. Keep the reviewed script in the owner's trusted tools directory.
-	helper, err := readBounded(c.Helper)
+	owner, err := currentOwner()
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(helper)
-	if hex.EncodeToString(digest[:]) != c.HelperSHA256 {
-		return "", errors.New("standing SIWC helper differs from the reviewed SHA-256")
+	if c.hooks != nil && c.hooks.owner != nil {
+		owner = *c.hooks.owner
 	}
-	registration, err := readBounded(c.Registration)
-	if err != nil || !json.Valid(registration) {
-		return "", errors.New("could not read the verified Basecamp SIWC registration")
+	reg, err := readRegistration(c.Registration, owner)
+	if err != nil {
+		return "", err
 	}
-	if info, err := os.Lstat(c.Keychain); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return "", errors.New("standing SIWC requires a dedicated owner-only Keychain")
-	}
-	store, err := openStore(c.Keychain)
+
+	store, err := openStore(ctx, c.StoreDir, action == "enroll", c.hooks)
 	if err != nil {
 		return "", err
 	}
 	defer func() { err = errors.Join(err, store.close()) }()
-	record, err := store.read()
+
+	rawRecord, err := store.read()
 	if err != nil {
+		if action == "revoke" {
+			// Allow revoke to clean up a truncated/corrupted local credential file
+			// while warning that remote revocation could not be confirmed.
+			if rmErr := store.remove(); rmErr != nil {
+				return "", errors.Join(err, rmErr)
+			}
+			return "", errors.Join(ErrRevocationUnconfirmed, errors.New("cleared unreadable local session file, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings"))
+		}
 		return "", err
 	}
-	if action == "enroll" {
-		if len(record) != 0 && string(record) != enrollmentProbe {
-			return "", errors.New("a subscription session is already enrolled; revoke it before replacement")
+
+	client := c.effectiveClient()
+
+	switch action {
+	case "enroll":
+		return "", c.actionEnroll(ctx, client, store, reg, rawRecord)
+	case "access":
+		return c.actionAccess(ctx, client, store, reg, rawRecord)
+	case "revoke":
+		return "", c.actionRevoke(ctx, client, store, reg, rawRecord)
+	default:
+		return "", errors.New("unknown standing SIWC operation")
+	}
+}
+
+func (c Config) actionEnroll(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) error {
+	if len(rawRecord) != 0 && string(rawRecord) != enrollmentProbe {
+		var existing SessionRecord
+		if json.Unmarshal(rawRecord, &existing) == nil {
+			switch existing.Status {
+			case StatusReauthRequired:
+				allowReenroll := existing.RevocationConfirmed || existing.Reason == reasonCredentialRejected
+				if !allowReenroll {
+					return errors.New("previous subscription session could not be confirmed revoked; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+				}
+			case StatusRefreshInProgress:
+				return errors.New("previous subscription refresh was interrupted with an unconfirmed remote state; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+			case StatusRevocationInProgress:
+				return errors.New("previous subscription revocation was interrupted with an unconfirmed remote state; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+			default:
+				return errors.New("a subscription session is already enrolled; revoke it before replacement")
+			}
+		} else {
+			return errors.New("a subscription session is already enrolled; revoke it before replacement")
 		}
-		// Prove this exact binary can use the item before asking OpenAI to issue a grant.
-		if err := store.write([]byte(enrollmentProbe)); err != nil {
-			return "", errors.Join(errors.New("subscription Keychain write preflight failed"), err)
+	}
+
+	// Prove atomic write, readback, and removal work before opening the browser.
+	if err := store.write([]byte(enrollmentProbe)); err != nil {
+		return errors.Join(errors.New("subscription credential store write preflight failed"), err)
+	}
+	probe, probeErr := store.read()
+	if string(probe) != enrollmentProbe {
+		probeErr = errors.Join(probeErr, errors.New("subscription credential store readback preflight failed"))
+	}
+	if err := errors.Join(probeErr, store.remove()); err != nil {
+		return err
+	}
+
+	enrollCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	issued, err := client.Authorize(enrollCtx, AuthorizeOptions{
+		AppName:         DefaultAppName,
+		HostID:          reg.HostID,
+		SavedClientID:   reg.ClientID,
+		ExpectedSubject: reg.Subject,
+		OpenBrowser:     c.Authorize,
+	})
+	if err != nil {
+		if errors.Is(err, ErrRevocationConfirmed) {
+			return errors.Join(errors.New("standing SIWC enrollment failed after receiving credentials; OpenAI confirmed remote revocation"), err)
 		}
-		probe, probeErr := store.read()
-		if string(probe) != enrollmentProbe {
-			probeErr = errors.Join(probeErr, errors.New("subscription Keychain readback preflight failed"))
+		if errors.Is(err, ErrRevocationUnconfirmed) {
+			cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
+			return errors.Join(errors.New("standing SIWC enrollment failed and remote revocation could not be confirmed; disconnect Basecamp in ChatGPT Settings and revoke local state"), err, cleanupErr)
 		}
-		if err := errors.Join(probeErr, store.remove()); err != nil {
+		return errors.Join(errors.New("standing SIWC enrollment failed; check authorization or disconnect Basecamp in ChatGPT Settings"), err)
+	}
+
+	// Ownership of issued credentials has transferred to actionEnroll; retain
+	// cleanup responsibility until durable persistence succeeds.
+	if err := ctx.Err(); err != nil {
+		return c.revokeRejectedEnroll(client, store, issued, err, false)
+	}
+	if !usableConnectedSession(issued, reg) {
+		return c.revokeRejectedEnroll(client, store, issued, errors.New("SIWC session record failed registration identity or scope verification"), false)
+	}
+	encoded, err := encodeSessionRecord(issued, reg)
+	if err != nil {
+		return c.revokeRejectedEnroll(client, store, issued, err, true)
+	}
+	if err := store.write(encoded); err != nil {
+		return c.revokeRejectedEnroll(client, store, issued, err, true)
+	}
+	return nil
+}
+
+func (c Config) revokeRejectedEnroll(client *Client, store sessionStore, issued *SessionRecord, cause error, isStorageFailure bool) error {
+	revokeCtx, cancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
+	defer cancel()
+	if revErr := client.Revoke(revokeCtx, issued); revErr == nil {
+		cleanupErr := store.removeOrFailClosed(true)
+		if isStorageFailure {
+			return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, ErrRevocationConfirmed, cause, cleanupErr)
+		}
+		return errors.Join(ErrRevocationConfirmed, cause, cleanupErr)
+	}
+	cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
+	if isStorageFailure {
+		return errors.Join(ErrRotationStorage, ErrRevocationUnconfirmed, ErrRevocationFailed, cause, cleanupErr)
+	}
+	return errors.Join(ErrRevocationUnconfirmed, ErrRevocationFailed, cause, cleanupErr)
+}
+
+func (c Config) actionAccess(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) (string, error) {
+	if len(rawRecord) == 0 || string(rawRecord) == enrollmentProbe {
+		return "", ErrSessionMissing
+	}
+
+	var rec SessionRecord
+	if err := json.Unmarshal(rawRecord, &rec); err != nil {
+		return "", ErrSessionInvalid
+	}
+
+	accessCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+
+	switch rec.Status {
+	case StatusReauthRequired:
+		return "", ErrRenewalFailed
+
+	case StatusRefreshInProgress:
+		// A previous process recorded refresh intent and did not durably record
+		// a replacement. Never blindly retry a potentially consumed refresh token.
+		cleanupErr := store.writeMarker(reasonRefreshInterrupted, false)
+		return "", errors.Join(ErrRenewalFailed, cleanupErr)
+
+	case StatusRevocationInProgress:
+		// A previous process durably invalidated local credentials for explicit
+		// revocation and terminated before recording the outcome. Never reuse
+		// credentials or claim remote revocation.
+		cleanupErr := store.writeMarker(reasonRevocationInterrupted, false)
+		return "", errors.Join(ErrRenewalFailed, cleanupErr)
+
+	case StatusAccessCheckInProgress:
+		// A previous process durably stripped the access token and recorded its
+		// SHA-256 digest before calling /v1/models and either terminated or
+		// suffered post-rejection storage failures. Never reuse the checked
+		// access token; recover cleanly through a durable refresh transaction.
+		if !usableAccessCheckSession(&rec, reg) {
+			return "", ErrSessionInvalid
+		}
+		nextRec, err := c.beginRefresh(accessCtx, client, store, reg, &rec)
+		if err != nil {
 			return "", err
 		}
-		record = nil
-	} else if len(record) == 0 || string(record) == enrollmentProbe {
-		return "", errors.New("no standing subscription session is enrolled")
-	}
-	input, err := json.Marshal(struct {
-		Registration json.RawMessage `json:"registration"`
-		Record       json.RawMessage `json:"record"`
-	}{registration, record})
-	if err != nil {
-		return "", errors.New("invalid Keychain subscription record")
-	}
-	limit := time.Minute
-	if action == "enroll" {
-		limit = 5 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, c.Node, c.Helper, c.DevKit, action)
-	cmd.Dir = "/"
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
-	// Neither SDK errors nor stdout records may reach logs or the terminal.
-	cmd.WaitDelay = 2 * time.Second
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return "", err
-	}
-	defer stdin.Close()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
-	if err := cmd.Start(); err != nil {
-		return "", errors.New("could not launch the reviewed SIWC helper")
-	}
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = stdin.Close()
-		_ = stdout.Close()
-	})
-	defer stopClose()
-	if _, err := stdin.Write(append(input, '\n')); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = cmd.Wait()
-		return "", errors.New("could not send the private SIWC helper input")
-	}
-	rejected := false
-	access, outputErr := readSessionOutput(stdout, action, func(record []byte) error {
-		storeErr := store.write(record)
-		ack := "stored\n"
-		if storeErr != nil {
-			ack = "rejected\n"
-			rejected = true
-		}
-		_, ackErr := io.WriteString(stdin, ack)
-		return errors.Join(storeErr, ackErr)
-	})
-	_ = stdin.Close()
-	// Let the helper revoke rejected credentials before its bounded exit.
-	_ = stdout.Close()
-	if err := cmd.Wait(); err != nil || outputErr != nil {
-		var exit *exec.ExitError
-		if rejected && errors.As(err, &exit) && exit.ExitCode() == 2 {
-			return "", errors.Join(errors.New("OpenAI confirmed revocation after Keychain rejected the session"), outputErr)
-		}
-		return "", errors.Join(errors.New("standing SIWC operation failed; check enrollment or disconnect Basecamp in ChatGPT Settings"), outputErr)
-	}
-	if action == "revoke" {
-		return "", store.remove()
-	}
-	return access, nil
-}
+		rec = *nextRec
 
-func readSessionOutput(r io.Reader, action string, save func([]byte) error) (string, error) {
-	lines := bufio.NewScanner(r)
-	lines.Buffer(make([]byte, 4096), maxRecord)
-	access, saved := "", 0
-	for lines.Scan() {
-		var msg struct {
-			Record json.RawMessage `json:"record"`
-			Access string          `json:"access"`
+	case StatusConnected:
+		if !usableConnectedSession(&rec, reg) {
+			return "", ErrSessionInvalid
 		}
-		if json.Unmarshal(lines.Bytes(), &msg) != nil || access != "" ||
-			(action == "revoke" || (len(msg.Record) == 0) == (msg.Access == "")) {
-			return "", errors.New("invalid SIWC helper reply")
-		}
-		if len(msg.Record) != 0 {
-			saved++
-			if saved > 2 || msg.Record[0] != '{' {
-				return "", errors.New("invalid SIWC rotation record")
-			}
-			if err := save(msg.Record); err != nil {
+		nowMs := client.currentTime().UnixMilli()
+		minLifeMs := minimumAccessLifetime.Milliseconds()
+		needsRefresh := rec.Credentials.AccessToken == "" ||
+			rec.Credentials.ExpiresAt <= nowMs+minLifeMs ||
+			(rec.RejectedAccessSHA256 != "" && sha256Hex(rec.Credentials.AccessToken) == rec.RejectedAccessSHA256)
+		if needsRefresh {
+			nextRec, err := c.beginRefresh(accessCtx, client, store, reg, &rec)
+			if err != nil {
 				return "", err
 			}
-		} else if action == "access" {
-			access = msg.Access
-		} else {
-			return "", errors.New("unexpected subscription access token during enrollment")
+			rec = *nextRec
 		}
+
+	case StatusReplacementPendingVerification:
+		// Fall through to verify and promote the durably checkpointed replacement.
+
+	default:
+		return "", ErrSessionInvalid
 	}
-	if lines.Err() != nil || (action == "enroll" && saved != 1) || (action == "access" && access == "") {
-		return "", errors.New("incomplete SIWC helper reply")
+
+	if rec.Status == StatusReplacementPendingVerification {
+		promoted, err := c.verifyReplacement(accessCtx, client, store, reg, &rec)
+		if err != nil {
+			return "", err
+		}
+		nowMs := client.currentTime().UnixMilli()
+		minLifeMs := minimumAccessLifetime.Milliseconds()
+		accessToken := promoted.Credentials.AccessToken
+		accessReusedRejected := promoted.RejectedAccessSHA256 != "" && sha256Hex(accessToken) == promoted.RejectedAccessSHA256
+		if accessToken == "" || promoted.Credentials.ExpiresAt <= nowMs+minLifeMs || accessReusedRejected {
+			// Persist the verified refresh token (clearing PendingRefresh and
+			// stripping any re-issued rejected access token) without calling /v1/models.
+			toPersist := *promoted
+			if accessReusedRejected {
+				credsCopy := *promoted.Credentials
+				credsCopy.AccessToken = ""
+				credsCopy.ExpiresAt = 0
+				toPersist.Credentials = &credsCopy
+			}
+			encoded, encErr := encodeSessionRecord(&toPersist, reg)
+			if encErr != nil {
+				return "", errors.Join(ErrRotationStorage, encErr)
+			}
+			if writeErr := store.write(encoded); writeErr != nil {
+				return "", errors.Join(ErrRotationStorage, writeErr)
+			}
+			return "", ErrSessionInvalid
+		}
+		rec = *promoted
 	}
-	return access, nil
+
+	nowMs := client.currentTime().UnixMilli()
+	minLifeMs := minimumAccessLifetime.Milliseconds()
+	accessToken := rec.Credentials.AccessToken
+	if accessToken == "" || rec.Credentials.ExpiresAt <= nowMs+minLifeMs {
+		return "", ErrSessionInvalid
+	}
+	if rec.RejectedAccessSHA256 != "" && sha256Hex(accessToken) == rec.RejectedAccessSHA256 {
+		// Prevent repeated use of a previously rejected access token even if
+		// re-issued by a misbehaving server.
+		return "", ErrSessionInvalid
+	}
+
+	// Establish durable safety state BEFORE calling /v1/models: strip the
+	// access token and record its SHA-256 digest on disk while preserving the
+	// refresh token so that neither process termination nor simultaneous
+	// post-401 storage failures can leave a rejected access token reusable.
+	credsStripped := *rec.Credentials
+	credsStripped.AccessToken = ""
+	credsStripped.ExpiresAt = 0
+	checkingRec := SessionRecord{
+		Version:              1,
+		ClientID:             rec.ClientID,
+		Subject:              rec.Subject,
+		Status:               StatusAccessCheckInProgress,
+		Scopes:               append([]string(nil), rec.Scopes...),
+		SavedAt:              rec.SavedAt,
+		Identity:             rec.Identity,
+		ProfileIDToken:       rec.ProfileIDToken,
+		Credentials:          &credsStripped,
+		RejectedAccessSHA256: sha256Hex(accessToken),
+	}
+	checkingBytes, err := encodeSessionRecord(&checkingRec, reg)
+	if err != nil {
+		return "", errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(checkingBytes); err != nil {
+		// Safety state could not be persisted before /v1/models: stop without
+		// dispatching the request (leaving any replacement_pending_verification
+		// checkpoint or connected record intact and unrevoked).
+		return "", errors.Join(ErrRotationStorage, err)
+	}
+
+	models, err := client.ListModels(accessCtx, accessToken)
+	if err != nil {
+		if isAccessCredentialRejection(err) {
+			// Persist the stripped connected record (with rejectedAccessSha256),
+			// falling back to failClosed(credential_rejected, false). Even if
+			// persistence, invalidation, and removal all fail simultaneously,
+			// session.json already holds access_check_in_progress with no access
+			// token and rejectedAccessSha256 recorded.
+			stripped := checkingRec
+			stripped.Status = StatusConnected
+			var cleanupErr error
+			encoded, encErr := encodeSessionRecord(&stripped, reg)
+			if encErr != nil {
+				cleanupErr = store.failClosed(reasonCredentialRejected, false)
+			} else if writeErr := store.write(encoded); writeErr != nil {
+				cleanupErr = errors.Join(writeErr, store.failClosed(reasonCredentialRejected, false))
+			}
+			return "", errors.Join(ErrSessionInvalid, cleanupErr)
+		}
+		// Only restore the checked access token when the provider returned a
+		// definitive non-rejection HTTP status (e.g. 5xx, 429, or 200 catalog
+		// error). For ambiguous network/cancellation errors, leave
+		// access_check_in_progress on disk so the next call refreshes cleanly.
+		var pe *ProtocolError
+		if errors.As(err, &pe) && pe.Status >= 200 && pe.Status != http.StatusUnauthorized {
+			if restoredBytes, encErr := encodeSessionRecord(&rec, reg); encErr == nil {
+				_ = store.write(restoredBytes)
+			}
+		}
+		return "", errors.Join(ErrEligibility, ctx.Err())
+	}
+	if !slices.ContainsFunc(models, func(m Model) bool { return m.Slug == DefaultModel }) {
+		if restoredBytes, encErr := encodeSessionRecord(&rec, reg); encErr == nil {
+			_ = store.write(restoredBytes)
+		}
+		return "", ErrEligibility
+	}
+	connectedBytes, err := encodeSessionRecord(&rec, reg)
+	if err != nil {
+		return "", errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(connectedBytes); err != nil {
+		// Refuse to release the access token until connected state is durably
+		// restored; access_check_in_progress remains on disk with the refresh
+		// token intact for clean recovery without reauthorization.
+		return "", errors.Join(ErrRotationStorage, err)
+	}
+	return accessToken, nil
 }
 
-func readBounded(name string) ([]byte, error) {
+// beginRefresh executes steps 1-4 of a durable refresh transaction:
+//  1. Validate preconditions and OIDC discovery before mutating disk state.
+//  2. Persist tokenless refresh_in_progress intent before dispatching. If this
+//     write fails, do not dispatch.
+//  3. Dispatch the refresh_token request.
+//  4. Durably checkpoint every valid replacement (with or without an ID token)
+//     as replacement_pending_verification before subsequent verification.
+func (c Config) beginRefresh(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, prev *SessionRecord) (*SessionRecord, error) {
+	doc, err := client.PrepareRefresh(ctx, prev)
+	if err != nil {
+		if errors.Is(err, ErrRenewalNotReady) {
+			return nil, ErrRenewalNotReady
+		}
+		if isPermanentRefreshError(err) {
+			cleanupErr := store.failClosed(reasonCredentialRejected, false)
+			return nil, errors.Join(ErrRenewalFailed, cleanupErr)
+		}
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err())
+	}
+
+	intentRec := SessionRecord{
+		Version:              1,
+		ClientID:             prev.ClientID,
+		Subject:              prev.Subject,
+		Status:               StatusRefreshInProgress,
+		Scopes:               append([]string(nil), prev.Scopes...),
+		SavedAt:              prev.SavedAt,
+		RefreshStartedAt:     client.currentTime().UTC().Format(time.RFC3339Nano),
+		Identity:             prev.Identity,
+		ProfileIDToken:       prev.ProfileIDToken,
+		RejectedAccessSHA256: prev.RejectedAccessSHA256,
+	}
+	intentBytes, err := encodeSessionRecord(&intentRec, reg)
+	if err != nil {
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(intentBytes); err != nil {
+		// Intent persistence failed before dispatch: leave the unconsumed
+		// connected record untouched and never contact the provider.
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+
+	pending, err := client.ExchangeRefresh(ctx, doc, prev)
+	if err != nil {
+		if isPermanentRefreshError(err) {
+			// Provider explicitly rejected the refresh token (e.g. invalid_grant,
+			// refresh_token_reused). Record credential_rejected with
+			// revocation_confirmed=false to distinguish rejection from HTTP 200 /revoke.
+			cleanupErr := store.writeMarker(reasonCredentialRejected, false)
+			return nil, errors.Join(ErrRenewalFailed, cleanupErr)
+		}
+		if errors.Is(err, ErrRevocationConfirmed) {
+			cleanupErr := store.writeMarker(reasonRevocationConfirmed, true)
+			return nil, errors.Join(ErrRenewalFailed, ErrRevocationConfirmed, cleanupErr)
+		}
+		if errors.Is(err, ErrRevocationUnconfirmed) {
+			cleanupErr := store.writeMarker(reasonRevocationUnconfirmed, false)
+			return nil, errors.Join(ErrRenewalFailed, ErrRevocationUnconfirmed, ErrRevocationFailed, cleanupErr)
+		}
+		// Lost response, network error, timeout, cancellation, or ambiguous HTTP
+		// status after dispatch: outcome is uncertain and no replacement exists.
+		// Require reauthorization; even if writing reauth_required fails,
+		// session.json is already tokenless refresh_in_progress on disk.
+		cleanupErr := store.writeMarker(reasonRefreshOutcomeUncertain, false)
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err(), cleanupErr)
+	}
+
+	pendingRec := SessionRecord{
+		Version:              1,
+		ClientID:             prev.ClientID,
+		Subject:              prev.Subject,
+		Status:               StatusReplacementPendingVerification,
+		Scopes:               append([]string(nil), prev.Scopes...),
+		SavedAt:              prev.SavedAt,
+		RefreshStartedAt:     intentRec.RefreshStartedAt,
+		Identity:             prev.Identity,
+		ProfileIDToken:       prev.ProfileIDToken,
+		PendingRefresh:       pending,
+		RejectedAccessSHA256: prev.RejectedAccessSHA256,
+	}
+	pendingBytes, err := encodeSessionRecord(&pendingRec, reg)
+	if err != nil {
+		return nil, c.handleRotationStorageFailure(client, store, &pendingRec, err)
+	}
+	if err := store.write(pendingBytes); err != nil {
+		return nil, c.handleRotationStorageFailure(client, store, &pendingRec, err)
+	}
+	return &pendingRec, nil
+}
+
+func (c Config) verifyReplacement(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rec *SessionRecord) (*SessionRecord, error) {
+	if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject {
+		return nil, c.revokeRejectedReplacement(client, store, reg, rec)
+	}
+
+	next, err := client.VerifyPendingRefresh(ctx, rec)
+	if err != nil {
+		if isIdentityOrTokenFailure(err) {
+			return nil, c.revokeRejectedReplacement(client, store, reg, rec)
+		}
+		// Transient JWKS outage or cancellation: keep replacement_pending_verification
+		// durably on disk so a subsequent call or fresh process recovers without
+		// re-sending any refresh token.
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err())
+	}
+
+	if !usableConnectedSession(next, reg) {
+		return nil, c.revokeRejectedReplacement(client, store, reg, next)
+	}
+	return next, nil
+}
+
+func (c Config) revokeRejectedReplacement(client *Client, store sessionStore, reg RegistrationRecord, target *SessionRecord) error {
+	// Durably invalidate the rejected local checkpoint before dispatching
+	// bounded remote revocation cleanup.
+	revIntent := SessionRecord{
+		Version:             1,
+		ClientID:            reg.ClientID,
+		Subject:             reg.Subject,
+		Status:              StatusRevocationInProgress,
+		RevocationStartedAt: client.currentTime().UTC().Format(time.RFC3339Nano),
+	}
+	var preErr error
+	if encoded, encErr := encodeSessionRecord(&revIntent, reg); encErr == nil {
+		if writeErr := store.write(encoded); writeErr != nil {
+			preErr = errors.Join(writeErr, store.failClosed(reasonRevocationUnconfirmed, false))
+		}
+	} else {
+		preErr = store.failClosed(reasonRevocationUnconfirmed, false)
+	}
+
+	revokeCtx, revokeCancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
+	revErr := client.Revoke(revokeCtx, target)
+	revokeCancel()
+	if revErr == nil {
+		cleanupErr := store.writeMarker(reasonRevocationConfirmed, true)
+		return errors.Join(ErrRenewalFailed, ErrRevocationConfirmed, preErr, cleanupErr)
+	}
+	cleanupErr := store.writeMarker(reasonRevocationUnconfirmed, false)
+	return errors.Join(ErrRenewalFailed, ErrRevocationUnconfirmed, ErrRevocationFailed, preErr, cleanupErr)
+}
+
+func (c Config) handleRotationStorageFailure(client *Client, store sessionStore, rejected *SessionRecord, storageErr error) error {
+	revokeCtx, cancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
+	defer cancel()
+	if revErr := client.Revoke(revokeCtx, rejected); revErr == nil {
+		cleanupErr := store.removeOrFailClosed(true)
+		return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, ErrRevocationConfirmed, storageErr, cleanupErr)
+	}
+	cleanupErr := store.writeMarker(reasonRevocationUnconfirmed, false)
+	return errors.Join(ErrRotationStorage, ErrRevocationUnconfirmed, ErrRevocationFailed, storageErr, cleanupErr)
+}
+
+func (c Config) actionRevoke(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) error {
+	if len(rawRecord) == 0 || string(rawRecord) == enrollmentProbe {
+		return ErrSessionMissing
+	}
+
+	var rec SessionRecord
+	if err := json.Unmarshal(rawRecord, &rec); err != nil {
+		return ErrSessionInvalid
+	}
+
+	switch rec.Status {
+	case StatusReauthRequired:
+		if err := store.remove(); err != nil {
+			return err
+		}
+		if rec.RevocationConfirmed {
+			return nil
+		}
+		if rec.Reason == reasonCredentialRejected {
+			return errors.Join(ErrRevocationUnconfirmed, errors.New("cleared local session rejected by OpenAI, but remote revocation was not explicitly confirmed; verify Basecamp in ChatGPT Settings if needed"))
+		}
+		return errors.Join(ErrRevocationUnconfirmed, errors.New("cleared local invalidated session, but remote revocation was never confirmed; verify Basecamp is disconnected in ChatGPT Settings"))
+
+	case StatusRefreshInProgress:
+		if err := store.remove(); err != nil {
+			return err
+		}
+		return errors.Join(ErrRevocationUnconfirmed, errors.New("cleared local interrupted refresh state, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings"))
+
+	case StatusRevocationInProgress:
+		if err := store.remove(); err != nil {
+			return err
+		}
+		return errors.Join(ErrRevocationUnconfirmed, errors.New("cleared local interrupted revocation state, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings"))
+
+	case StatusConnected:
+		if !usableConnectedSession(&rec, reg) {
+			return ErrSessionInvalid
+		}
+
+	case StatusAccessCheckInProgress:
+		if !usableAccessCheckSession(&rec, reg) {
+			return ErrSessionInvalid
+		}
+
+	case StatusReplacementPendingVerification:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject ||
+			rec.PendingRefresh == nil || rec.PendingRefresh.Credentials.RefreshToken == "" {
+			return ErrSessionInvalid
+		}
+
+	default:
+		return ErrSessionInvalid
+	}
+
+	// Establish durable local invalidation BEFORE dispatching remote revocation.
+	// If durable local invalidation cannot be persisted, stop and report the
+	// failure without dispatching the revocation request.
+	revIntent := SessionRecord{
+		Version:             1,
+		ClientID:            rec.ClientID,
+		Subject:             rec.Subject,
+		Status:              StatusRevocationInProgress,
+		RevocationStartedAt: client.currentTime().UTC().Format(time.RFC3339Nano),
+	}
+	revIntentBytes, err := encodeSessionRecord(&revIntent, reg)
+	if err != nil {
+		return errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(revIntentBytes); err != nil {
+		return errors.Join(ErrRotationStorage, err)
+	}
+
+	revokeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := client.Revoke(revokeCtx, &rec); err != nil {
+		// Local credentials are already durably unavailable on disk
+		// (tokenless revocation_in_progress). Record revocation_unconfirmed
+		// without removing the marker on write failure, and never claim
+		// confirmed remote revocation.
+		cleanupErr := store.writeMarker(reasonRevocationUnconfirmed, false)
+		return errors.Join(ErrRevocationFailed, ErrRevocationUnconfirmed, cleanupErr)
+	}
+	return store.removeOrFailClosed(true)
+}
+
+func inspectInvalidatedRecord(data []byte) (invalidated bool, revocationConfirmed bool, reason string) {
+	if len(data) == 0 {
+		return false, false, ""
+	}
+	var meta struct {
+		Status              string `json:"status"`
+		RevocationConfirmed bool   `json:"revocation_confirmed"`
+		Reason              string `json:"reason"`
+	}
+	if json.Unmarshal(data, &meta) != nil {
+		return false, false, ""
+	}
+	return meta.Status == StatusReauthRequired, meta.RevocationConfirmed, meta.Reason
+}
+
+func encodeSessionRecord(rec *SessionRecord, reg RegistrationRecord) ([]byte, error) {
+	if rec == nil {
+		return nil, errors.New("invalid SIWC session record")
+	}
+	switch rec.Status {
+	case StatusConnected:
+		if !usableConnectedSession(rec, reg) {
+			return nil, errors.New("SIWC session record failed registration identity verification")
+		}
+	case StatusAccessCheckInProgress:
+		if !usableAccessCheckSession(rec, reg) {
+			return nil, errors.New("invalid SIWC access_check_in_progress record")
+		}
+	case StatusRefreshInProgress:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Credentials != nil || rec.PendingRefresh != nil {
+			return nil, errors.New("invalid SIWC refresh_in_progress record")
+		}
+	case StatusReplacementPendingVerification:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Credentials != nil ||
+			rec.PendingRefresh == nil || rec.PendingRefresh.Credentials.RefreshToken == "" || rec.PendingRefresh.Credentials.AccessToken == "" {
+			return nil, errors.New("invalid SIWC replacement_pending_verification record")
+		}
+	case StatusRevocationInProgress:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject ||
+			rec.Credentials != nil || rec.PendingRefresh != nil || rec.RevocationConfirmed {
+			return nil, errors.New("invalid SIWC revocation_in_progress record")
+		}
+	case StatusReauthRequired:
+		if rec.Credentials != nil || rec.PendingRefresh != nil {
+			return nil, errors.New("invalid SIWC reauth_required record")
+		}
+	default:
+		return nil, errors.New("unknown SIWC session status")
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return nil, errors.New("invalid SIWC session record")
+	}
+	data = append(data, '\n')
+	if len(data) == 0 || len(data) > maxRecord || data[0] != '{' || !json.Valid(data) {
+		return nil, errors.New("invalid SIWC session record")
+	}
+	return data, nil
+}
+
+func readRegistration(name string, owner ownerID) (RegistrationRecord, error) {
+	var reg RegistrationRecord
+	if name == "/nix/store" || strings.HasPrefix(name, "/nix/store/") {
+		return reg, errors.New("SIWC registration may not live in /nix/store")
+	}
 	file, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, errors.New("could not open the standing SIWC host inputs")
+		return reg, errors.New("could not open the verified Basecamp SIWC registration")
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxRecord {
-		return nil, errors.New("invalid standing SIWC host input")
+	if err != nil || checkOwnerAndMode(info, owner, false, storeFilePerm) != nil || info.Size() <= 0 || info.Size() > maxRecord {
+		return reg, errors.New("SIWC registration must be an owner-only mode-0600 regular file")
+	}
+	if err := checkNoACLFD(file.Fd()); err != nil {
+		return reg, err
+	}
+	if linfo, err := os.Lstat(name); err != nil || !os.SameFile(linfo, info) {
+		return reg, errors.New("SIWC registration changed during read")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxRecord+1))
-	if err != nil || len(data) > maxRecord {
-		return nil, errors.New("invalid standing SIWC host input")
+	if err != nil || len(data) == 0 || len(data) > maxRecord || json.Unmarshal(data, &reg) != nil {
+		return reg, errors.New("could not read the verified Basecamp SIWC registration")
 	}
-	return data, nil
+	if !hostIDPattern.MatchString(reg.HostID) || !clientIDPattern.MatchString(reg.ClientID) || reg.Subject == "" {
+		return reg, errors.New("SIWC registration is incomplete or invalid")
+	}
+	return reg, nil
 }

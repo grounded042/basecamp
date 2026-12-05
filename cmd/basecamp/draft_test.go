@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/publish"
 )
 
@@ -21,19 +22,20 @@ func TestDraftPatchApproval(t *testing.T) {
 	base := strings.Repeat("a", 40)
 
 	for _, tc := range []struct {
-		name, reply          string
-		approved             bool
-		ownerReviewRulesetID int64
+		name, reply string
+		approved    bool
 	}{
-		{"exact digest", "publish " + digest + "\n", true, 0},
-		{"owner review ruleset", "publish " + digest + "\n", true, 12},
-		{"different digest", "publish " + strings.Repeat("b", 64) + "\n", false, 0},
-		{"declined", "\n", false, 0},
-		{"truncated", "publish " + digest, false, 0},
-		{"oversized", strings.Repeat("a", 128) + "\n", false, 0},
+		{"exact digest", "publish " + digest + "\n", true},
+		{"different digest", "publish " + strings.Repeat("b", 64) + "\n", false},
+		{"declined", "\n", false},
+		{"truncated", "publish " + digest, false},
+		{"oversized", strings.Repeat("a", 128) + "\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
+			if err := os.Chmod(tmp, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("TMPDIR", tmp)
 			t.Setenv("ACCESS_TOKEN", "synthetic-provider-token")
 			t.Setenv("GH_TOKEN", "synthetic-github-token")
@@ -42,7 +44,7 @@ func TestDraftPatchApproval(t *testing.T) {
 			bin := filepath.Join(tmp, "publisher")
 			script := fmt.Sprintf(`#!/bin/sh
 set -eu
-test -z "${ACCESS_TOKEN-}${GH_TOKEN-}"
+test -z "${ACCESS_TOKEN-}${GH_TOKEN-}${HOME-}"
 printf '%%s\n' "$@" > %q
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -patch ]; then
@@ -55,17 +57,29 @@ exit 1`, log, received)
 			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			taskRecordPath := filepath.Join(tmp, "task.json")
+			assignment, err := publish.NewTaskAssignment("fixture", "owner/repo", 7, "main", base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := publish.CreateTaskRecord(taskRecordPath, assignment); err != nil {
+				t.Fatal(err)
+			}
 			draft := draftOptions{
 				publisher: bin, publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
-				request: publish.Request{Repository: "owner/repo", Source: tmp, Base: base, JobID: "fixture",
-					OwnerReviewRulesetID: tc.ownerReviewRulesetID},
+				assignment:     assignment,
+				taskRecordPath: taskRecordPath,
+				request: publish.Request{
+					Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
+					Source: tmp, Base: base, JobID: "fixture", AppID: 5, InstallationID: 6, KeyDir: tmp,
+				},
 			}
 			var prompt bytes.Buffer
 			terminal := struct {
 				io.Reader
 				io.Writer
 			}{strings.NewReader(tc.reply), &prompt}
-			err := draft.reviewAndPublish(context.Background(), terminal, patch)
+			err = draft.reviewAndPublish(context.Background(), terminal, patch)
 			if (err == nil) != tc.approved {
 				t.Fatalf("review and publish: %v", err)
 			}
@@ -89,16 +103,23 @@ exit 1`, log, received)
 			if got, err := os.ReadFile(received); err != nil || !bytes.Equal(got, patch) {
 				t.Fatalf("publisher did not receive the exact worker bytes: %v", err)
 			}
-			pairs := []string{"publish\n-confirm-publish\n", "-base\n" + base + "\n",
-				"-patch-sha256\n" + digest + "\n", "-source\n" + tmp + "\n"}
-			if tc.ownerReviewRulesetID != 0 {
-				pairs = append(pairs, fmt.Sprintf("-owner-review-ruleset-id\n%d\n", tc.ownerReviewRulesetID))
-			} else if bytes.Contains(args, []byte("-owner-review-ruleset-id\n")) {
-				t.Fatal("ordinary drafts must remain compatible with publishers that lack the optional flag")
+			pairs := []string{
+				"publish\n-confirm-publish\n",
+				"-task-record\n" + taskRecordPath + "\n",
+				"-patch-sha256\n" + digest + "\n",
+				"-source\n" + tmp + "\n",
 			}
 			for _, pair := range pairs {
 				if !bytes.Contains(args, []byte(pair)) {
 					t.Fatalf("publisher missed %q: %q", pair, args)
+				}
+			}
+			for _, forbidden := range []string{
+				"-repo\n", "-repo-id\n", "-base\n", "-job-id\n", "-target-branch\n",
+				"-ci-check\n", "-ci-app-id\n", "-owner-gh\n", "-owner-review-ruleset-id\n",
+			} {
+				if bytes.Contains(args, []byte(forbidden)) {
+					t.Fatalf("publisher received forbidden override or governance flag %q: %q", forbidden, args)
 				}
 			}
 		})
@@ -114,4 +135,139 @@ func TestReadApprovalCancellation(t *testing.T) {
 	if err := readApproval(ctx, input, strings.Repeat("a", 64)); err != context.DeadlineExceeded {
 		t.Fatalf("approval deadline: got %v, want %v", err, context.DeadlineExceeded)
 	}
+}
+
+func TestStandingPatchRejectionRecordsCleanupBeforePublisher(t *testing.T) {
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	t.Setenv("TMPDIR", t.TempDir())
+	draft := draftOptions{structured: true}
+	patch := []byte("synthetic invalid patch")
+	err := draft.publishPatch(ctx, patch, func(r publish.Request) error {
+		return publish.ValidateStandingPatch(ctx, r, patch, []string{"docs/control.md"})
+	})
+	if err == nil || len(events) != 3 || events[1].Stage != execution.Patch ||
+		events[1].Reason != execution.PatchRejected || events[2].Stage != execution.DraftCleanup ||
+		events[2].Outcome != execution.Passed {
+		t.Fatalf("unexpected patch rejection evidence: %v", events)
+	}
+	if entries, err := os.ReadDir(os.TempDir()); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected patch left disposable files: %v", err)
+	}
+}
+
+func TestPublishCLIFlagsRejectGovernanceAndOverrides(t *testing.T) {
+	// Removed governance flags must be rejected by basecamp publish.
+	for _, flagArgs := range [][]string{
+		{"-verify-app", "-ci-check", "checks/test"},
+		{"-verify-app", "-ci-app-id", "42"},
+		{"-verify-app", "-owner-gh", "/usr/bin/gh"},
+		{"-verify-app", "-owner-review-ruleset-id", "3"},
+		// Invalid mode combinations must be rejected.
+		{"-verify-app", "-confirm-publish"},
+		{"-verify-app", "-reconcile"},
+		{"-confirm-publish", "-reconcile"},
+		{"-verify-app", "-resolve-default-branch"},
+		{"-resolve-default-branch", "-reconcile"},
+		{"-verify-app", "-out", "/tmp/branch"},
+		{"-resolve-default-branch", "-execution-events"},
+		// -confirm-publish requires -task-record and rejects override flags.
+		{"-confirm-publish", "-repo", "owner/repo", "-repo-id", "7", "-app-id", "5", "-installation-id", "6", "-app-key-dir", "/tmp/keys"},
+	} {
+		if err := runPublish(t.Context(), flagArgs); err == nil {
+			t.Fatalf("expected runPublish(%v) to fail", flagArgs)
+		}
+	}
+}
+
+func TestDraftValidateResolvesDefaultBranchAndPreservesExplicitTarget(t *testing.T) {
+	base := strings.Repeat("a", 40)
+
+	t.Run("omitted target branch resolves actual non-main default branch", func(t *testing.T) {
+		tmp := t.TempDir()
+		callsLog := filepath.Join(tmp, "calls.log")
+		bin := filepath.Join(tmp, "publisher")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+[ "$1" = publish ] && [ "$2" = -resolve-default-branch ]
+printf 'trunk\n'
+`, callsLog)
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, Source: tmp, Base: base,
+				JobID: "non-main-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err != nil {
+			t.Fatalf("draft validate failed: %v", err)
+		}
+		if d.assignment.TargetBranch != "trunk" || d.request.TargetBranch != "trunk" || d.assignment.PublishBranch != "basecamp/non-main-job" {
+			t.Fatalf("unexpected resolved assignment: %+v", d.assignment)
+		}
+		if data, err := os.ReadFile(callsLog); err != nil || !strings.Contains(string(data), "-resolve-default-branch") {
+			t.Fatalf("expected -resolve-default-branch call, got %q (%v)", data, err)
+		}
+	})
+
+	t.Run("explicit non-default target branch preserved without resolution call", func(t *testing.T) {
+		tmp := t.TempDir()
+		callsLog := filepath.Join(tmp, "calls.log")
+		bin := filepath.Join(tmp, "publisher")
+		script := fmt.Sprintf(`#!/bin/sh
+printf 'called\n' >> %q
+exit 1
+`, callsLog)
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/2026",
+				Source: tmp, Base: base, JobID: "explicit-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err != nil {
+			t.Fatalf("draft validate failed: %v", err)
+		}
+		if d.assignment.TargetBranch != "release/2026" {
+			t.Fatalf("explicit target branch was altered: %+v", d.assignment)
+		}
+		if _, err := os.Stat(callsLog); !os.IsNotExist(err) {
+			t.Fatalf("publisher should not be called when target branch is explicit: %v", err)
+		}
+	})
+
+	t.Run("failed default branch resolution fails closed without falling back to main", func(t *testing.T) {
+		tmp := t.TempDir()
+		bin := filepath.Join(tmp, "publisher")
+		script := "#!/bin/sh\nexit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, Source: tmp, Base: base,
+				JobID: "fail-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err == nil {
+			t.Fatal("expected draft validate to fail closed when default branch resolution fails")
+		}
+		if d.assignment.TargetBranch != "" {
+			t.Fatalf("unexpected fallback target branch: %+v", d.assignment)
+		}
+	})
 }

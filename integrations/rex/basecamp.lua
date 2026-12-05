@@ -83,7 +83,7 @@ return function(config)
         local choices = {}
         for i = #jobs, 1, -1 do
           local job = jobs[i]
-          if choice == "watch" or job.status == "queued" or job.status == "running" then
+          if choice == "watch" or job.status == "queued" or job.status == "running" or job.status == "checking" then
             choices[#choices + 1] = { id = job.id, title = job.id, subtitle = job.status }
           end
         end

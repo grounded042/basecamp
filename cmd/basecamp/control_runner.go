@@ -10,12 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/control"
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const mockTimeout = 10 * time.Second
@@ -81,7 +80,7 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	if err != nil {
 		return profile, errors.New("standing attempt ledger is unavailable")
 	}
-	profile.Repository, profile.ExpiresAt = p.Repository, p.ExpiresAt
+	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
 	profile.InferenceRequests = codex.SubscriptionRequestLimit
 	profile.WorkerSeconds = int(standingWorkerTimeout.Seconds())
@@ -92,35 +91,30 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job, log func(string) error) (*control.Review, error) {
 	grant, _, err := r.grant(p.ID, p.Pin)
 	if err != nil {
-		return nil, errors.Join(log("Registered project profile is unavailable."), err)
+		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	if grant.Mode == "mock" {
 		return runControlMock(ctx, log)
 	}
 	if !r.allowStanding || ctx.Err() != nil {
-		return nil, errors.Join(log("Standing execution is unavailable."), ctx.Err(), errors.New("standing execution refused"))
+		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable,
+			errors.Join(ctx.Err(), errors.New("standing execution refused")))
 	}
 	policy, dir, lock, err := loadPinnedStandingPolicy(grant.Policy, grant.SHA256)
 	if err != nil {
-		return nil, errors.Join(log("Standing policy could not be loaded or locked."), err)
+		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	defer lock.Close()
-	if err := policy.checkUsage(time.Now()); err != nil {
-		return nil, errors.Join(log("Standing authorization is unavailable or expired."), err)
-	}
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Minute)
 	defer cancel()
-	var output draftOutput
-	err = policy.executeJob(ctx, dir, j.Task, policy.Subscription.Action, nil,
-		standingExecution{id: j.ID, status: log, output: &output, audit: io.Discard})
-	review := output.review(policy.Repository)
-	if err == nil && review == nil {
-		err = errors.New("publisher did not report a draft")
-	}
-	if err != nil {
-		err = errors.Join(err, log("Check the approved policy and review the job branch before retrying."))
-	}
-	return review, err
+	return nil, policy.executeJob(ctx, dir, j.Task, policy.Subscription.Action, nil,
+		standingExecution{id: j.ID, recheck: func() error {
+			if _, _, err := r.grant(p.ID, p.Pin); err != nil {
+				return err
+			}
+			_, err := readStandingPolicy(grant.Policy, dir, grant.SHA256)
+			return err
+		}})
 }
 
 func runControlMock(ctx context.Context, log func(string) error) (*control.Review, error) {
@@ -140,31 +134,4 @@ func runControlMock(ctx context.Context, log func(string) error) (*control.Revie
 		return nil, err
 	}
 	return &control.Review{Kind: "mock"}, nil
-}
-
-// Capture the pinned publisher's bounded stdout for its existing draft receipt.
-// Raw child output and stderr never become part of the control service logs.
-type draftOutput struct{ data bytes.Buffer }
-
-func (o *draftOutput) Write(p []byte) (int, error) {
-	_, _ = o.data.Write(p[:min(len(p), 4096-o.data.Len())])
-	return len(p), nil
-}
-
-func (o *draftOutput) review(repo string) *control.Review {
-	prefix := "Draft pull request https://github.com/" + repo + "/pull/"
-	text := o.data.String()
-	end := strings.LastIndexByte(text, '\n')
-	if end < 0 {
-		return nil
-	}
-	for line := range strings.SplitSeq(text[:end], "\n") {
-		if tail, ok := strings.CutPrefix(line, prefix); ok {
-			n, err := strconv.ParseUint(tail, 10, 64)
-			if err == nil && n > 0 && strconv.FormatUint(n, 10) == tail {
-				return &control.Review{Kind: "draft", URL: strings.TrimPrefix(line, "Draft pull request ")}
-			}
-		}
-	}
-	return nil
 }
