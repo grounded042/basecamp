@@ -292,6 +292,11 @@ func TestParseAppKeyValidationAndStrength(t *testing.T) {
 	corruptKey.D = new(big.Int).Add(key2048.D, big.NewInt(2))
 	corruptPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(&corruptKey)})
 
+	// Corrupted CRT exponent Dp with valid D.
+	corruptDpKey := *key2048
+	corruptDpKey.Precomputed.Dp = new(big.Int).Add(key2048.Precomputed.Dp, big.NewInt(1))
+	corruptDpPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(&corruptDpKey)})
+
 	// Weak exponent E = 3 RSA key (synthetic structure; fails E check or Validate).
 	weakExpKey := *key2048
 	weakExpKey.E = 3
@@ -324,6 +329,7 @@ func TestParseAppKeyValidationAndStrength(t *testing.T) {
 		"ed25519 pkcs8":      edPEM,
 		"weak 1024-bit RSA":  pkcs1Weak,
 		"corrupted RSA D":    corruptPEM,
+		"corrupted RSA Dp":   corruptDpPEM,
 		"weak exponent E=3":  weakExpPEM,
 		"multi-prime RSA":    multiPrimePEM,
 		"truncated pem":      pkcs1[:len(pkcs1)/2],
@@ -347,6 +353,41 @@ func TestParseAppKeyValidationAndStrength(t *testing.T) {
 	}
 	if _, err := os.Lstat(keyDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("EnrollKey created directory despite invalid key: %v", err)
+	}
+}
+
+func TestRSAPrivateExponentConsistent(t *testing.T) {
+	key, _, _ := generateTestRSAKey(t, 2048)
+	if !rsaPrivateExponentConsistent(key) {
+		t.Fatal("valid RSA key rejected")
+	}
+
+	badD := *key
+	badD.D = new(big.Int).Add(key.D, big.NewInt(2))
+	if rsaPrivateExponentConsistent(&badD) {
+		t.Fatal("corrupted D accepted")
+	}
+
+	dTooLarge := *key
+	dTooLarge.D = new(big.Int).Set(key.N)
+	if rsaPrivateExponentConsistent(&dTooLarge) {
+		t.Fatal("D >= N accepted")
+	}
+
+	badDp := *key
+	badDp.Precomputed.Dp = new(big.Int).Add(key.Precomputed.Dp, big.NewInt(1))
+	if rsaPrivateExponentConsistent(&badDp) {
+		t.Fatal("corrupted Dp accepted")
+	}
+
+	badDq := *key
+	badDq.Precomputed.Dq = new(big.Int).Add(key.Precomputed.Dq, big.NewInt(1))
+	if rsaPrivateExponentConsistent(&badDq) {
+		t.Fatal("corrupted Dq accepted")
+	}
+
+	if rsaPrivateExponentConsistent(nil) {
+		t.Fatal("nil key accepted")
 	}
 }
 

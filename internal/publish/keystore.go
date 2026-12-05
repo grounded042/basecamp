@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"strconv"
 	"time"
@@ -134,6 +135,9 @@ func ParseAppKey(data []byte) (*rsa.PrivateKey, KeyInfo, error) {
 		return nil, KeyInfo{}, ErrInvalidKey
 	}
 	key.Precompute()
+	if !rsaPrivateExponentConsistent(key) {
+		return nil, KeyInfo{}, ErrInvalidKey
+	}
 	spki, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
 	if err != nil {
 		return nil, KeyInfo{}, ErrInvalidKey
@@ -143,6 +147,49 @@ func ParseAppKey(data []byte) (*rsa.PrivateKey, KeyInfo, error) {
 		Bits:              bits,
 		FingerprintSHA256: hex.EncodeToString(sum[:]),
 	}, nil
+}
+
+var bigOne = big.NewInt(1)
+
+// rsaPrivateExponentConsistent verifies that the private exponent D matches
+// the CRT exponents Dp = D mod (p-1) and Dq = D mod (q-1) and satisfies
+// D*E ≡ 1 mod (p-1) and mod (q-1). Go 1.26 checks D against Dp/Dq inside
+// crypto/rsa, while Go 1.25.0 only validates the CRT exponents when present.
+func rsaPrivateExponentConsistent(key *rsa.PrivateKey) bool {
+	if key == nil || key.N == nil || key.D == nil || len(key.Primes) != 2 {
+		return false
+	}
+	p, q := key.Primes[0], key.Primes[1]
+	if p == nil || q == nil || p.Cmp(bigOne) <= 0 || q.Cmp(bigOne) <= 0 {
+		return false
+	}
+	if key.D.Sign() <= 0 || key.D.Cmp(key.N) >= 0 {
+		return false
+	}
+	if key.Precomputed.Dp == nil || key.Precomputed.Dq == nil {
+		return false
+	}
+
+	pMinus1 := new(big.Int).Sub(p, bigOne)
+	qMinus1 := new(big.Int).Sub(q, bigOne)
+	e := big.NewInt(int64(key.E))
+
+	dModP := new(big.Int).Mod(key.D, pMinus1)
+	if dModP.Cmp(key.Precomputed.Dp) != 0 {
+		return false
+	}
+	if new(big.Int).Mod(new(big.Int).Mul(dModP, e), pMinus1).Cmp(bigOne) != 0 {
+		return false
+	}
+
+	dModQ := new(big.Int).Mod(key.D, qMinus1)
+	if dModQ.Cmp(key.Precomputed.Dq) != 0 {
+		return false
+	}
+	if new(big.Int).Mod(new(big.Int).Mul(dModQ, e), qMinus1).Cmp(bigOne) != 0 {
+		return false
+	}
+	return true
 }
 
 func selfCheckRSAKey(key *rsa.PrivateKey) error {
