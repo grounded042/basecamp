@@ -153,7 +153,7 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 		"-repo", r.Repository, "-repo-id", strconv.FormatInt(r.RepositoryID, 10),
 		"-source", r.Source, "-base", r.Base,
 		"-app-id", strconv.FormatInt(r.AppID, 10), "-installation-id", strconv.FormatInt(r.InstallationID, 10),
-		"-app-key", r.KeyFile, "-app-keychain", r.Keychain,
+		"-app-key-dir", r.KeyDir,
 		"-ci-check", r.Check, "-ci-app-id", strconv.FormatInt(r.CIAppID, 10), "-owner-gh", r.OwnerGH,
 	}
 	if !preflight {

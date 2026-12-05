@@ -177,7 +177,7 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 		ExpiresAt: time.Now().Add(3 * time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 		Tart: tartBin, Image: image, ImageSHA256: digest, Codex: native, Source: source, Repository: "owner/repo",
 		RepositoryID: 1, AppID: 2, InstallationID: 3, CIAppID: 4, Check: "fixture-check", GitHubHome: dir,
-		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: publisher,
+		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
 		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"},
 	}
@@ -269,7 +269,7 @@ done
 				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
 				Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
 				InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
-				AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: path,
+				AppKeyDir: filepath.Join(dir, "github-app"), Publisher: path,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))), AllowedPaths: []string{"README.md"},
 			}
 			if tc.expire {
@@ -394,7 +394,7 @@ done
 		Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
 		Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
 		InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
-		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: pubPath,
+		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: pubPath,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))), AllowedPaths: []string{"README.md"},
 		Subscription: siwc.Config{
 			Registration: regPath,
@@ -434,7 +434,18 @@ done
 		t.Fatalf("charged %d attempts despite unsafe store", n)
 	}
 	last = events[len(events)-1]
-	if last.Stage != execution.Subscription || last.Outcome != execution.Failed || last.Reason != execution.SessionUnavailable {
-		t.Fatalf("unexpected evidence for unsafe store: %+v", events)
+	// Case 3: Overlapping AppKeyDir and Subscription.StoreDir fails at policy stage with zero attempts.
+	overlapPolicy := p
+	overlapPolicy.AppKeyDir = storeDir
+	events = nil
+	if err := overlapPolicy.executeJob(ctx, dir, "Check overlapping stores", p.Subscription.Action, nil, standingExecution{id: "overlap-store"}); err == nil {
+		t.Fatal("expected failure when app_key_dir overlaps subscription.store_dir")
+	}
+	if n, _ := countAttempts(dir); n != 0 {
+		t.Fatalf("charged %d attempts despite overlapping credential stores", n)
+	}
+	last = events[len(events)-1]
+	if last.Stage != execution.Policy || last.Outcome != execution.Failed || last.Reason != execution.PolicyUnavailable {
+		t.Fatalf("unexpected evidence for overlapping stores: %+v", events)
 	}
 }

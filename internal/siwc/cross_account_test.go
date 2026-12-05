@@ -334,7 +334,7 @@ done
 		"repository_id":       1,
 		"app_id":              2,
 		"installation_id":     3,
-		"app_keychain":        filepath.Join(workDir, "unused.keychain-db"),
+		"app_key_dir":         filepath.Join(workDir, "github-app"),
 		"required_check":      "fixture",
 		"ci_app_id":           4,
 		"github_home":         workDir,

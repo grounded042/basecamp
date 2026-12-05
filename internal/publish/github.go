@@ -3,19 +3,11 @@ package publish
 import (
 	"bytes"
 	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"time"
 )
 
@@ -35,7 +27,7 @@ func newGitHubAPI() githubAPI {
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 15 * time.Second
 	return githubAPI{client: &http.Client{
-		Transport: transport,
+		Transport: syntheticTransportFromEnv(transport),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -98,60 +90,8 @@ func (g githubAPI) callWithHeaders(ctx context.Context, method, path, token stri
 	return resp.Header, nil
 }
 
-func appKey(path string) (*rsa.PrivateKey, error) {
-	data, err := readRegular(path, 16<<10, true)
-	if err != nil {
-		return nil, errors.New("GitHub App key must be a private regular file of at most 16 KiB")
-	}
-	block, rest := pem.Decode(data)
-	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
-		return nil, errors.New("expected one GitHub App RSA private key in PEM format")
-	}
-	var key *rsa.PrivateKey
-	switch block.Type {
-	case "RSA PRIVATE KEY":
-		key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-	case "PRIVATE KEY":
-		var parsed any
-		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-		key, _ = parsed.(*rsa.PrivateKey)
-	}
-	if err != nil || key == nil || key.N.BitLen() < 2048 {
-		return nil, errors.New("expected a valid GitHub App RSA private key")
-	}
-	return key, nil
-}
-
-func appJWT(r Request, now time.Time) (string, error) {
-	const header = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9" // RS256 JWT
-	claims := struct {
-		Iss string `json:"iss"`
-		Iat int64  `json:"iat"`
-		Exp int64  `json:"exp"`
-	}{strconv.FormatInt(r.AppID, 10), now.Add(-time.Minute).Unix(), now.Add(8 * time.Minute).Unix()}
-	payload, err := json.Marshal(claims)
-	if err != nil {
-		return "", errors.New("could not encode GitHub App identity")
-	}
-	encoded := header + "." + base64.RawURLEncoding.EncodeToString(payload)
-	sum := sha256.Sum256([]byte(encoded))
-	var signature []byte
-	if r.Keychain != "" {
-		signature, err = signWithKeychain(r.Keychain, sum)
-	} else {
-		key, err := appKey(r.KeyFile)
-		if err != nil {
-			return "", err
-		}
-		signature, err = rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
-		if err != nil {
-			return "", errors.New("could not sign GitHub App identity")
-		}
-	}
-	if err != nil {
-		return "", err
-	}
-	return encoded + "." + base64.RawURLEncoding.EncodeToString(signature), nil
+func appJWT(ctx context.Context, r Request, now time.Time) (string, error) {
+	return SignAppJWT(ctx, r.AppID, r.KeyDir, now)
 }
 
 func minimalPermissions(perms map[string]string) bool {

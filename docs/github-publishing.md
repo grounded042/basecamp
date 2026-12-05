@@ -1,6 +1,6 @@
 # Trusted GitHub publishing
 
-The [dedicated service direction](service-environment.md#github-owner-verification) uses Basecamp-managed enrollment and restricted owner-only file storage under the dedicated service account for the App private key (`agenix` is an optional operator deployment mechanism, not a Basecamp dependency; GitHub App file-based enrollment and storage remain a future slice). The Keychain and same-account `-owner-gh` procedures below record the supervised and pilot paths. The new service requires verified owner-only key storage and a separate owner-side protection lookup when the App lacks complete evidence.
+The [dedicated service direction](service-environment.md#github-app-file-backed-rsa-signing) uses Basecamp-managed enrollment and restricted owner-only file storage under the dedicated service account for the GitHub App RSA signing key (`agenix` is an optional operator deployment mechanism, not a Basecamp dependency), signing RS256 App JWTs with Go's standard library (`crypto/rsa`) and zero Keychain dependency in production builds. The historical Keychain and same-account `-owner-gh` sections below preserve the supervised and pilot records; a separate narrow owner-side protection lookup remains a future slice for repositories where the App lacks complete `bypass_actors` evidence.
 
 `basecamp publish` prepares an independently reviewed patch on the trusted Mac and opens a draft pull request when GitHub supplies complete protection evidence. Use it directly for an existing patch, or use `basecamp draft-pr` to run a worker job and review its patch in one supervised command.
 
@@ -10,7 +10,7 @@ Give `basecamp draft-pr` the full current GitHub `main` commit with `-base` and 
 
 Review the patch at the printed path from another terminal. Basecamp keeps it in a private temporary directory and prints the target repository, job branch, pinned base and SHA-256 of the worker's original bytes. Type `publish <printed SHA-256>` into the waiting terminal only after reviewing that patch. Return cancels, and the approval expires after five minutes. The temporary patch is removed when the command exits. Copy it to private review storage while the prompt is open if you need it for later verification.
 
-Point `-publisher` at the reviewed absolute path of the signed publisher enrolled in Keychain and pass its reviewed hash with `-publisher-sha256`. The connected command checks the executable at startup and again after approval. It invokes the existing publisher with the pinned base and digest on a filtered host environment. The publisher validates the exact artifact and checks GitHub's base and protections using its usual policy. The publisher executable keeps its existing Keychain grant.
+Point `-publisher` at the reviewed absolute path of the Basecamp publisher executable, pass its reviewed hash with `-publisher-sha256`, and pass `-app-key-dir` pointing to the Basecamp-managed private key store directory. The connected command checks the executable at startup and again after approval. It invokes the publisher with the pinned base and digest on a filtered host environment. The publisher validates the exact artifact, loads the RSA signing key from the restricted key store directory, and checks GitHub's base and protections using its usual policy.
 
 For ChatGPT subscription inference, use the [supervised sign-in procedure](codex-subscription.md#connected-task-to-draft-trial). The usage confirmation authorizes inference. The later patch confirmation authorizes publication.
 
@@ -28,9 +28,42 @@ The dedicated GitHub App uses **Metadata read**, **Contents write**, and **Pull 
 
 For the trial, register the App as **Only on this account**, with webhooks and user OAuth disabled. Use the Basecamp project page as the homepage. Install on **Only select repositories** and select the approved trial repository. Record the numeric App, installation, and repository IDs. [Register a GitHub App](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app) · [Install your GitHub App](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app)
 
-## Keychain signing
+## File-backed RSA signing key
 
-For the supervised Mac trial, use `-app-keychain /absolute/path/to/basecamp-github.keychain-db`. Use one dedicated file-based Keychain with one non-exportable RSA private key and grant standing access to the exact signed Basecamp executable. macOS performs the signature and returns it to Basecamp. Basecamp rejects locked Keychains, exportable keys, ambiguous key selection, and signing requests that would require a prompt. The separate `-app-key` PEM option is explicit and mutually exclusive. [Apple Keychain implementation notes](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
+Basecamp manages the GitHub App RSA private key in a restricted owner-only directory inside the dedicated service account's secrets directory (for example `/private/var/db/basecamp/secrets/github-app`), reusing the same `internal/secretstore` file-handling guarantees as SIWC:
+
+- **Path, ownership, permission, and ACL enforcement:** Both the parent secrets directory and the key store directory must be clean absolute paths outside `/nix/store` with zero symlink ancestors, exact mode `0700`, expected non-root UID/GID ownership, and zero macOS extended ACLs (`fstatx_np`/`lstatx_np` + `filesec_query_property(FILESEC_ACL)`). Both `app-key.pem` and `app-key.lock` must be regular files with exact mode `0600`, expected UID/GID ownership, no symlinks, and zero extended ACLs. Standing policies also reject any `app_key_dir` that overlaps or nests with `subscription.store_dir`.
+- **Private input channel:** `basecamp app-key enroll` and `basecamp app-key replace` accept key material exclusively over a private stdin pipe or Unix domain socket, rejecting interactive terminals (TTYs), regular files, `/dev/null`, group/world-accessible named FIFOs, CLI arguments, and environment variables. Private keys, App JWTs, and installation tokens are never written to logs, execution events, arguments, environment variables, the Nix store, or workers.
+- **RSA format and strength validation:** Only unencrypted single-block PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`) PEM inputs of at most 16 KiB with no preamble/trailing garbage and no PEM headers are accepted. Keys must be mathematically valid two-prime RSA keys (`2048–8192` bits, odd exponent `>= 65537`), pass `rsa.PrivateKey.Validate()` and a PKCS#1 v1.5 SHA-256 sign/verify self-check, and are stored in canonical PKCS#1 PEM form.
+- **Atomic, durable writes and locking:** Enrollment and replacement serialize via an in-process per-inode lock and OS `flock` on `app-key.lock`, stage canonical PEM bytes to an `O_EXCL` same-directory temporary file at mode `0600`, flush with `F_FULLFSYNC` on macOS (`fsync` on Linux), atomically rename onto `app-key.pem`, sync the directory, and clean stale `.app-key-*.tmp` files on open. `enroll` refuses to overwrite an existing key; `replace` requires an existing key and preserves it untouched if validation or staging fails.
+- **Explicit local removal vs. remote revocation:** `basecamp app-key remove` verifies ownership, permissions, and zero ACLs, deletes `app-key.pem`, syncs the directory, and explicitly reports that **remote GitHub key revocation was NOT performed**—the owner must delete or revoke the retired private key separately in GitHub App settings.
+- **Accepted security trade-off:** File-backed private keys are **exportable by processes running as the dedicated `basecamp` service identity** (as well as `root` or an administrator exercising elevation). The owner accepted losing Keychain non-exportability in exchange for reliable headless launchd operation without interactive Keychain prompts, subject to keeping untrusted workers isolated from the `basecamp` account, removing temporary key downloads after enrollment, preserving repository-scoped short-lived memory-only installation tokens, and verifying backup/snapshot exclusions before real credential enrollment.
+
+```sh
+# Owner-operated enrollment under the dedicated service account via private stdin pipe
+# (run only after separate approval for real credentials; remove temporary downloads afterward):
+/bin/cat "$pem" | sudo -u basecamp -- /usr/bin/env -i \
+  HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp SHELL=/usr/bin/false PATH=/usr/bin:/bin \
+  "$publisher" app-key -dir /private/var/db/basecamp/secrets/github-app enroll
+
+# Atomic local key replacement (revoke the superseded key separately in GitHub App settings):
+/bin/cat "$next_pem" | sudo -u basecamp -- /usr/bin/env -i \
+  HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp SHELL=/usr/bin/false PATH=/usr/bin:/bin \
+  "$publisher" app-key -dir /private/var/db/basecamp/secrets/github-app replace
+
+# Explicit local removal (does NOT revoke the key on GitHub):
+sudo -u basecamp -- /usr/bin/env -i \
+  HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp SHELL=/usr/bin/false PATH=/usr/bin:/bin \
+  "$publisher" app-key -dir /private/var/db/basecamp/secrets/github-app remove
+```
+
+`basecamp app-key` also accepts `-policy /absolute/policy.json` in place of `-dir` to target `app_key_dir` under the standing policy lock. Production builds carry zero Keychain or `github.com/tmc/apple` dependencies.
+
+## Keychain signing (historical supervised & pilot path)
+
+The Keychain path below is superseded by file-backed RSA signing above and `-app-keychain` has been removed from production `basecamp publish` and standing policies. The macOS Security/Core Foundation Keychain probe helpers remain gated behind the opt-in `keychainfixture` build tag solely to preserve historical `experiments/login-keychain` reproducibility.
+
+For the earlier supervised Mac trial, `-app-keychain /absolute/path/to/basecamp-github.keychain-db` used one dedicated file-based Keychain with one non-exportable RSA private key and granted standing access to the exact signed Basecamp executable. macOS performed the signature and returned it to Basecamp, rejecting locked Keychains, exportable keys, ambiguous key selection, and signing requests that would require a prompt. [Apple Keychain implementation notes](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains)
 
 The macOS publisher uses the Go Security and Core Foundation bindings in `github.com/tmc/apple` v0.6.19 (MIT), with `github.com/ebitengine/purego` v0.11.1 (Apache-2.0). The signing code calls macOS through those bindings and builds with cgo disabled. [Apple Go bindings](https://github.com/tmc/apple/tree/v0.6.19) · [PureGo](https://github.com/ebitengine/purego/tree/v0.11.1)
 
@@ -80,17 +113,17 @@ Opt in by passing `-owner-review-ruleset-id` with the reviewed approval ruleset'
 
 ## App preflight
 
-Run the signed publisher in verification mode after importing the App key. This mode checks the App and selected-repository installation, mints a token for the pinned repository, reads the live protections, revokes the token, and checks that GitHub refuses further use of it. Verification can also accept `-source` and `-base` together to compare the trusted local commit and tree against GitHub. The standing runner supplies both before attempt admission. Branches and PRs are handled by the separate `-confirm-publish` mode.
+Run the publisher in verification mode after enrolling the App key. This mode checks the App and selected-repository installation, mints a token for the pinned repository, reads the live protections, revokes the token, and checks that GitHub refuses further use of it. Verification can also accept `-source` and `-base` together to compare the trusted local commit and tree against GitHub. The standing runner supplies both before attempt admission. Branches and PRs are handled by the separate `-confirm-publish` mode.
 
 ```sh
 "$publisher" publish -verify-app \
   -repo "$repo" -repo-id "$repo_id" \
   -app-id "$app_id" -installation-id "$installation_id" \
-  -app-keychain "$keychain" -owner-gh "$owner_gh" \
+  -app-key-dir /private/var/db/basecamp/secrets/github-app -owner-gh "$owner_gh" \
   -ci-check "$ci_check" -ci-app-id "$ci_app_id"
 ```
 
-The signed build completed this preflight on the private test repository from both the owner's Terminal and the publishing session. GitHub confirmed the exact one-repository installation token, active protections for `main`, and rejection of the revoked token.
+Historical evidence: the earlier Keychain-signed build completed this preflight on the private test repository from both the owner's Terminal and the publishing session, confirming the exact one-repository installation token, active protections for `main`, and rejection of the revoked token.
 
 ## Supervised draft trial
 
@@ -101,17 +134,20 @@ The PR triggered the required check on a GitHub-hosted runner. The check passed 
 ## Verification
 
 ```sh
-go test -race ./...
-go vet ./...
-go run ./cmd/basecamp publish -help
+GOPROXY=off GOTOOLCHAIN=local go test -race -count=1 ./...
+GOPROXY=off GOTOOLCHAIN=local go vet ./...
+GOPROXY=off GOTOOLCHAIN=local go run ./cmd/basecamp publish -help
+GOPROXY=off GOTOOLCHAIN=local go run ./cmd/basecamp app-key -help
+# Owner-operated dedicated-account (UID/GID 5500) synthetic key enrollment, signing, personal denial, replacement, removal, and cleanup:
+./scripts/verify-github-app-key-dedicated-account.sh
 ```
 
-The tests use real disposable Git indexes, a synthetic RSA key, a GitHub API fixture, and a stand-in `gh` executable. They cover patch application against an exact commit, unchanged personal Git state, branch creation, a draft PR, token scoping and revocation, pagination, and refusal when protections change or the owner lookup fails. They also cover restricted subprocess arguments and environment, oversized or malformed responses, timeouts, and branch collisions.
+The deterministic tests use real disposable Git indexes, synthetic RSA keys, a GitHub API fixture, and a stand-in `gh` executable. They cover file-backed RSA key enrollment (PKCS#1 and PKCS#8 over private stdin pipes and Unix socketpairs), rejection of TTY/regular-file/`/dev/null`/group-world FIFO stdin channels, signing, atomic replacement, explicit local removal distinguishing local deletion from remote GitHub revocation, malformed/weak/non-RSA/encrypted/corrupt/multi-prime keys, unsafe paths (`/nix/store`, relative, symlinks, untrusted ancestors), incorrect `0700`/`0600`/sticky permissions, mismatched UID/GID ownership, macOS extended ACL rejection (`chmod +a`), concurrent signing and replacement plus cross-process `flock`, interrupted writes (`BeforeWrite`, `BeforeRename`, stale `.app-key-*.tmp` cleanup), patch application against an exact commit, unchanged personal Git state, branch creation, draft PRs, token scoping and revocation, pagination, and refusal when protections change or the owner lookup fails. They also cover restricted subprocess arguments and environment, oversized or malformed responses, timeouts, branch collisions, and zero leakage of private keys, JWTs, or installation tokens into output or execution events.
 
 The preflight fixture exercised the owner-side ruleset read and confirmed zero repository writes. It also refused a token that remained usable after GitHub reported successful revocation.
 
 A read-only runtime check exercised the compiled verifier three times with `gh` 2.96.0 and confirmed one active ruleset with an explicit empty bypass list and the expected review and CI rules. A fresh profile without a sign-in was refused. The runtime check used the owner session for both API reads. The separation between installation-token and owner requests was tested with fixtures.
 
-On the Mac, the package-based signer built with cgo disabled and produced a verified RS256 JWT using a synthetic key with prompts disabled. The approved process could not export the test key. Keychain refused a different executable with the same identifier, including when it was placed at the authorized path. The publisher refused an exportable key, a locked Keychain, and a Keychain containing multiple RSA private keys. It signed again after explicit unlock. Temporary Keychains and keys were removed, and the original user Keychain search list matched afterward.
+Historical Keychain evidence (superseded by file-backed RSA signing): on the Mac, the earlier package-based Keychain signer built with cgo disabled and produced a verified RS256 JWT using a synthetic key with prompts disabled; the approved process could not export the test key, refused an unapproved or replaced executable, an exportable key, a locked Keychain, and a Keychain containing multiple RSA private keys, and signed again after explicit unlock, after which temporary Keychains and keys were removed.
 
-Both ARM64 guest binaries also built offline from their exact Nix filesets with empty module caches. The macOS bindings stay outside the guest package graph.
+Both ARM64 guest binaries and the production Darwin/Linux `basecamp` binaries build offline with `CGO_ENABLED=0` and zero Keychain or `github.com/tmc/apple` dependencies.

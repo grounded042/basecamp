@@ -70,10 +70,11 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files := t.TempDir()
-	keyPath, patchPath := filepath.Join(files, "app.pem"), filepath.Join(files, "job.patch")
+	files := evalTempSecretsDir(t)
+	keyDir := filepath.Join(files, "github-app")
+	patchPath := filepath.Join(files, "job.patch")
 	keyData := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
-	if err := os.WriteFile(keyPath, keyData, 0o600); err != nil {
+	if _, err := EnrollKey(t.Context(), keyDir, keyData); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(patchPath, []byte(textPatch), 0o600); err != nil {
@@ -81,7 +82,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 	}
 	r := Request{
 		Repository: "owner/repo", Source: source, Base: base, JobID: "test-job", Check: "checks/test",
-		PatchFile: patchPath, PatchSHA256: patchDigest(textPatch), KeyFile: keyPath,
+		PatchFile: patchPath, PatchSHA256: patchDigest(textPatch), KeyDir: keyDir,
 		RepositoryID: 7, AppID: 5, InstallationID: 6, CIAppID: 42,
 	}
 	prepared, err := preparePatch(context.Background(), git, source, base, []byte(textPatch), r.PatchSHA256)
@@ -110,8 +111,9 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		{name: "owner login lost", mint: 1, revoke: 1, useOwnerGH: true, ownerChanges: 1},
 		{name: "owner ruleset changed before ref", mint: 1, revoke: 1, writes: []string{"trees", "commits"}, useOwnerGH: true, ownerChanges: 2},
 		{name: "owner ruleset changed before PR", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs"}, result: Result{Branch: branch}, useOwnerGH: true, ownerChanges: 3},
-		{name: "ambiguous signing key"},
-		{name: "unavailable keychain"},
+		{name: "relative key dir"},
+		{name: "missing key dir"},
+		{name: "unsafe key dir"},
 		{name: "verify app only", mint: 1, revoke: 1, useOwnerGH: true},
 		{name: "verify app with pinned base", mint: 1, revoke: 1, useOwnerGH: true},
 		{name: "verify app with stale base", mint: 1, revoke: 1},
@@ -138,11 +140,12 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := r
 			switch tc.name {
-			case "ambiguous signing key":
-				r.Keychain = filepath.Join(files, "absent.keychain-db")
-			case "unavailable keychain":
-				r.KeyFile = ""
-				r.Keychain = filepath.Join(files, "absent.keychain-db")
+			case "relative key dir":
+				r.KeyDir = "relative/github-app"
+			case "missing key dir":
+				r.KeyDir = filepath.Join(files, "absent-github-app")
+			case "unsafe key dir":
+				r.KeyDir = "/nix/store/00000000000000000000000000000000-basecamp/github-app"
 			case "verify app only", "verify app token remains usable":
 				r.VerifyOnly = true
 				r.Source, r.Base, r.JobID, r.PatchFile, r.PatchSHA256 = "", "", "", "", ""
@@ -353,6 +356,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				t.Fatalf("missing confirmed publishing evidence: %v", events)
 			}
 			switch tc.name {
+			case "missing key dir", "unsafe key dir":
+				if failure.Stage != execution.AppSigning || failure.Reason != execution.SigningFailed {
+					t.Fatalf("unexpected signing refusal: %v", events)
+				}
 			case "verify app with pinned base":
 				if !basePassed {
 					t.Fatal("preflight skipped the pinned base check")

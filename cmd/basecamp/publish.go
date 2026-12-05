@@ -6,7 +6,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"runtime"
+	"syscall"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
@@ -47,6 +51,108 @@ func runPublish(ctx context.Context, args []string) error {
 	return err
 }
 
+func runAppKey(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("basecamp app-key", flag.ContinueOnError)
+	dir := flags.String("dir", "", "absolute path to the private Basecamp GitHub App key store directory")
+	policyFile := flags.String("policy", "", "absolute owner-only standing policy JSON")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	action := flags.Arg(0)
+	if flags.NArg() != 1 || (action != "enroll" && action != "replace" && action != "remove") {
+		return errors.New("usage: basecamp app-key (-dir /absolute/secrets/github-app | -policy /absolute/policy.json) enroll|replace|remove")
+	}
+	if (*dir != "") == (*policyFile != "") {
+		return errors.New("select exactly one target with -dir or -policy")
+	}
+	targetDir := *dir
+	if *policyFile != "" {
+		p, _, lock, err := loadStandingPolicy(*policyFile)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+		if !filepath.IsAbs(p.AppKeyDir) || (p.Subscription.StoreDir != "" && sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
+			return errors.New("standing policy requires an absolute app_key_dir separate from subscription.store_dir")
+		}
+		targetDir = p.AppKeyDir
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	switch action {
+	case "enroll", "replace":
+		if !privateKeyInput(os.Stdin) {
+			return errors.New("GitHub App private key must be supplied on a private stdin pipe or Unix socket")
+		}
+		pemData, err := io.ReadAll(io.LimitReader(os.Stdin, publish.MaxKeyFileSize+1))
+		defer clear(pemData)
+		if err != nil {
+			return errors.New("could not read GitHub App private key from private stdin")
+		}
+		if len(pemData) == 0 || len(pemData) > publish.MaxKeyFileSize {
+			return publish.ErrInvalidKey
+		}
+		if action == "enroll" {
+			info, err := publish.EnrollKey(ctx, targetDir, pemData)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Enrolled %d-bit RSA GitHub App signing key (public key SHA-256: %s).\n", info.Bits, info.FingerprintSHA256)
+			fmt.Println("Remove any temporary key download files. Note: file-backed keys are exportable by this service account.")
+			return nil
+		}
+		info, err := publish.ReplaceKey(ctx, targetDir, pemData)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Replaced GitHub App signing key with %d-bit RSA key (public key SHA-256: %s).\n", info.Bits, info.FingerprintSHA256)
+		fmt.Println("Local key replacement succeeded. Revoke any retired private key separately in GitHub App settings.")
+		return nil
+	case "remove":
+		res, err := publish.RemoveKey(ctx, targetDir)
+		if err != nil {
+			return err
+		}
+		if res.FingerprintSHA256 != "" {
+			fmt.Printf("Removed local GitHub App signing key (public key SHA-256: %s).\n", res.FingerprintSHA256)
+		} else {
+			fmt.Println("Removed local GitHub App signing key file.")
+		}
+		fmt.Println("Remote GitHub key revocation was NOT performed; delete or revoke the private key separately in GitHub App settings.")
+		return nil
+	}
+	return nil
+}
+
+func privateKeyInput(input *os.File) bool {
+	info, err := input.Stat()
+	if err != nil {
+		return false
+	}
+	if info.Mode()&os.ModeNamedPipe != 0 {
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return false
+		}
+		if stat.Nlink == 0 {
+			// Anonymous pipe on Darwin/BSD (no filesystem link; XNU sets mode 0440).
+			return true
+		}
+		// Reject group/world-accessible FIFOs; on Darwin any filesystem-linked
+		// FIFO (Nlink > 0) must also be owned by this user.
+		if info.Mode().Perm()&0o077 != 0 {
+			return false
+		}
+		return runtime.GOOS != "darwin" || stat.Uid == uint32(os.Geteuid())
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return false
+	}
+	address, err := syscall.Getsockname(int(input.Fd()))
+	_, unix := address.(*syscall.SockaddrUnix)
+	return err == nil && unix
+}
+
 func addPublishFlags(flags *flag.FlagSet, req *publish.Request) {
 	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name")
 	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID")
@@ -55,8 +161,7 @@ func addPublishFlags(flags *flag.FlagSet, req *publish.Request) {
 	flags.StringVar(&req.JobID, "job-id", "", "unique job ID used under basecamp/")
 	flags.Int64Var(&req.AppID, "app-id", 0, "reviewed publishing GitHub App ID")
 	flags.Int64Var(&req.InstallationID, "installation-id", 0, "reviewed GitHub App installation ID")
-	flags.StringVar(&req.KeyFile, "app-key", "", "absolute path to the private host-only App key file")
-	flags.StringVar(&req.Keychain, "app-keychain", "", "absolute path to a dedicated macOS Keychain holding the App signing key")
+	flags.StringVar(&req.KeyDir, "app-key-dir", "", "absolute path to the private Basecamp GitHub App key store directory")
 	flags.StringVar(&req.Check, "ci-check", "", "expected required CI check context")
 	flags.Int64Var(&req.CIAppID, "ci-app-id", 0, "reviewed independent CI GitHub App ID")
 	flags.Int64Var(&req.OwnerReviewRulesetID, "owner-review-ruleset-id", 0, "reviewed main ruleset granting the repository owner a PR-only approval exception")

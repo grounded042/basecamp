@@ -18,11 +18,11 @@ import (
 )
 
 type Request struct {
-	Repository, Source, Base, JobID, Check, PatchFile, PatchSHA256, KeyFile string
-	RepositoryID, AppID, InstallationID, CIAppID                            int64
-	Keychain, OwnerGH                                                       string
-	OwnerReviewRulesetID                                                    int64
-	VerifyOnly                                                              bool
+	Repository, Source, Base, JobID, Check, PatchFile, PatchSHA256, KeyDir string
+	RepositoryID, AppID, InstallationID, CIAppID                           int64
+	OwnerGH                                                                string
+	OwnerReviewRulesetID                                                   int64
+	VerifyOnly                                                             bool
 }
 
 type Result struct {
@@ -60,8 +60,8 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1"))) {
 		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no job or patch")
 	}
-	if (r.KeyFile != "" && r.Keychain != "") || (!filepath.IsAbs(r.KeyFile) && !filepath.IsAbs(r.Keychain)) {
-		return Result{}, errors.New("select exactly one absolute signing source with -app-keychain or -app-key")
+	if !filepath.IsAbs(r.KeyDir) {
+		return Result{}, errors.New("select an absolute GitHub App key store directory with -app-key-dir")
 	}
 	if r.OwnerGH != "" && !filepath.IsAbs(r.OwnerGH) {
 		return Result{}, errors.New("supervised ruleset verification requires an absolute path to the trusted gh executable")
@@ -86,7 +86,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	var jwt string
 	if err := githubCheck(ctx, execution.AppSigning, execution.SigningFailed, func() error {
 		var err error
-		jwt, err = appJWT(r, time.Now())
+		jwt, err = appJWT(ctx, r, time.Now())
 		return err
 	}); err != nil {
 		return Result{}, err

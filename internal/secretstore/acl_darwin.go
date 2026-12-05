@@ -1,6 +1,6 @@
 //go:build darwin
 
-package siwc
+package secretstore
 
 import (
 	"fmt"
@@ -38,50 +38,52 @@ func initDarwinACL() error {
 	return aclInitErr
 }
 
-func checkNoACLFD(fd uintptr) error {
+// CheckNoACLFD rejects an open file descriptor that carries a macOS extended ACL.
+func CheckNoACLFD(fd uintptr) error {
 	if err := initDarwinACL(); err != nil {
-		return fmt.Errorf("%w: %v", ErrUnsafeStore, err)
+		return fmt.Errorf("%w: %v", ErrUnsafe, err)
 	}
 	fsec := filesecInit()
 	if fsec == 0 {
-		return fmt.Errorf("%w: could not allocate filesec for ACL verification", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not allocate filesec for ACL verification", ErrUnsafe)
 	}
 	defer filesecFree(fsec)
 
 	var sb syscall.Stat_t
 	if fstatxNP(int32(fd), &sb, fsec) != 0 {
-		return fmt.Errorf("%w: could not inspect extended security attributes", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not inspect extended security attributes", ErrUnsafe)
 	}
 	var hasACL int32 = -1
 	if filesecQueryProperty(fsec, filesecACL, &hasACL) != 0 {
-		return fmt.Errorf("%w: could not query extended ACL property", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not query extended ACL property", ErrUnsafe)
 	}
 	if hasACL != 0 {
-		return fmt.Errorf("%w: extended ACL is not allowed", ErrUnsafeStore)
+		return fmt.Errorf("%w: extended ACL is not allowed", ErrUnsafe)
 	}
 	return nil
 }
 
-func checkNoACLPath(path string) error {
+// CheckNoACLPath rejects a path (without following symlinks) that carries a macOS extended ACL.
+func CheckNoACLPath(path string) error {
 	if err := initDarwinACL(); err != nil {
-		return fmt.Errorf("%w: %v", ErrUnsafeStore, err)
+		return fmt.Errorf("%w: %v", ErrUnsafe, err)
 	}
 	fsec := filesecInit()
 	if fsec == 0 {
-		return fmt.Errorf("%w: could not allocate filesec for ACL verification", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not allocate filesec for ACL verification", ErrUnsafe)
 	}
 	defer filesecFree(fsec)
 
 	var sb syscall.Stat_t
 	if lstatxNP(path, &sb, fsec) != 0 {
-		return fmt.Errorf("%w: could not inspect path extended security attributes", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not inspect path extended security attributes", ErrUnsafe)
 	}
 	var hasACL int32 = -1
 	if filesecQueryProperty(fsec, filesecACL, &hasACL) != 0 {
-		return fmt.Errorf("%w: could not query path extended ACL property", ErrUnsafeStore)
+		return fmt.Errorf("%w: could not query path extended ACL property", ErrUnsafe)
 	}
 	if hasACL != 0 {
-		return fmt.Errorf("%w: extended ACL is not allowed", ErrUnsafeStore)
+		return fmt.Errorf("%w: extended ACL is not allowed", ErrUnsafe)
 	}
 	return nil
 }

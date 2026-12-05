@@ -1,3 +1,5 @@
+//go:build darwin && keychainfixture
+
 package publish
 
 import (
@@ -17,17 +19,8 @@ import (
 
 var keychainInteraction sync.Mutex
 
-func signWithKeychain(path string, digest [sha256.Size]byte) (signature []byte, err error) {
-	err = withKeychainKey(path, "", func(key security.SecKeyRef) error {
-		signature, err = signKeychainDigest(key, digest)
-		return err
-	})
-	if err != nil {
-		signature = nil
-	}
-	return signature, err
-}
-
+// Historical login-Keychain probe helper retained only under the opt-in
+// keychainfixture build tag for experiments/login-keychain.
 func withKeychainKey(path, label string, use func(security.SecKeyRef) error) (err error) {
 	if strings.IndexByte(path, 0) >= 0 {
 		return errors.New("invalid Keychain path")

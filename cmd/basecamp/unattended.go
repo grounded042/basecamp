@@ -48,7 +48,7 @@ type standingPolicy struct {
 	RepositoryID      int64       `json:"repository_id"`
 	AppID             int64       `json:"app_id"`
 	InstallationID    int64       `json:"installation_id"`
-	AppKeychain       string      `json:"app_keychain"`
+	AppKeyDir         string      `json:"app_key_dir"`
 	Check             string      `json:"required_check"`
 	CIAppID           int64       `json:"ci_app_id"`
 	OwnerGH           string      `json:"ruleset_gh"`
@@ -151,13 +151,13 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		}
 		return execution.Finish(ctx, execution.Policy, reason, err)
 	}
-	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeychain, p.GitHubHome} {
+	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir, p.GitHubHome} {
 		if !filepath.IsAbs(name) {
 			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
 		}
 	}
 	if (p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
-		p.AppKeychain == p.Subscription.StoreDir || filepath.Dir(p.AppKeychain) == p.Subscription.StoreDir)) ||
+		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir))) ||
 		(p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
 		return failPolicy(errors.New("standing policy requires a separate subscription store and an absolute ruleset reader"))
 	}
@@ -186,7 +186,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		request: publish.Request{
 			Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
 			Base: strings.TrimSpace(string(base)), JobID: options.id, AppID: p.AppID,
-			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, Keychain: p.AppKeychain,
+			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, KeyDir: p.AppKeyDir,
 			OwnerGH: p.OwnerGH, OwnerReviewRulesetID: p.OwnerReviewRulesetID,
 		},
 	}
@@ -331,6 +331,14 @@ func runSubscription(ctx context.Context, args []string) error {
 		fmt.Println("Standing ChatGPT session revocation confirmed and the local credential record removed.")
 	}
 	return nil
+}
+
+func sameOrNestedPath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb || ca == "/" || cb == "/" {
+		return true
+	}
+	return strings.HasPrefix(ca, cb+"/") || strings.HasPrefix(cb, ca+"/")
 }
 
 func (p standingPolicy) checkUsage(now time.Time) error {

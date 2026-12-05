@@ -42,6 +42,8 @@ func run(ctx context.Context, args []string) error {
 		switch args[0] {
 		case "publish":
 			return runPublish(ctx, args[1:])
+		case "app-key":
+			return runAppKey(ctx, args[1:])
 		case "unattended":
 			return runUnattended(ctx, args[1:])
 		case "subscription":
@@ -55,7 +57,7 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if len(args) == 0 || (args[0] != "run" && args[0] != "draft-pr") {
-		return errors.New("usage: basecamp {serve|project|job|reviews|run|publish|draft-pr|unattended|subscription|research} -help")
+		return errors.New("usage: basecamp {serve|project|job|reviews|run|publish|app-key|draft-pr|unattended|subscription|research} -help")
 	}
 	flags := flag.NewFlagSet("basecamp "+args[0], flag.ContinueOnError)
 	var draft *draftOptions
