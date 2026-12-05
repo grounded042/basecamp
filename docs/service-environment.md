@@ -63,7 +63,7 @@ If the locked dependencies are absent from the cache, stop the offline check and
 The following commands change the host. Run them only after approval of the reviewed closure and rollback. Use the owner's authorized local administrative context. Basecamp itself never needs a graphical login. The pinned nix-darwin user check can require macOS Full Disk Access for account provisioning. Use an already authorized context and stop on any required TCC changes, prompt, or permission failure. [Pinned account activation source](https://github.com/nix-darwin/nix-darwin/blob/c3e90c89649b07d1a96e4b9dd6cd0d6e44b91a74/modules/users/default.nix)
 
 1. Before staging, verify `basecamp` is absent from users and groups and that the proposed UID and GID have no matches in both the local and search nodes. Distinguish lookup failure from an empty successful search. Check that `/private/var/db/basecamp`, `/Library/Basecamp`, and the three candidate launchd labels are unused. Reserve the numeric ID for this account through rollback.
-2. From the owner account, verify the vendor signature and selected digest on the bundled Rex executable. Stage only that executable. Verify the staged signature and digest again. The candidate hashes it on activation and at startup. Review license terms for local use and keep the executable out of the repository and binary caches.
+2. From the owner account, verify the vendor signature and selected digest on the bundled `Rex Server.rex` helper bundle. Stage the complete 4-file signed helper bundle at `/Library/Basecamp/RexServer.rex` (copying only the bare Mach-O executable invalidates its sealed `Info.plist` signature and causes macOS AMFI to kill it with `SIGKILL`). Verify the staged bundle signature and executable digest again. The candidate hashes the executable and verifies the bundle signature on activation and hashes the executable at startup. Review license terms for local use and keep the bundle out of the repository and binary caches.
 3. With the recorded profile/generation still current and the candidate closure still exactly the reviewed one, set the system profile to it and activate that store closure. Use the rollback below after any partial activation failure, even if `/run/current-system` still names the old closure.
 
 ```bash
@@ -74,15 +74,21 @@ for node in . /Search; do
   /usr/bin/dscl "$node" -search /Users UniqueID "$account_id"
   /usr/bin/dscl "$node" -search /Groups PrimaryGroupID "$account_id"
 done
-rex_source='/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex'
-rex=/Library/Basecamp/bin/rex
+rex_bundle_source='/Applications/Rex.app/Contents/Helpers/Rex Server.rex'
+rex_bundle=/Library/Basecamp/RexServer.rex
+rex="$rex_bundle/Contents/MacOS/rex"
 rex_sha256=da5c8d4e3fc4ffbe9c0443091fef9e31491ce49dd599da741f3f8d685aa9b2a9
-/usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' "$rex_source"
-printf '%s  %s\n' "$rex_sha256" "$rex_source" | /usr/bin/shasum -a 256 -c -
-sudo /usr/bin/install -d -m 0755 -o root -g wheel /Library/Basecamp /Library/Basecamp/bin
-sudo /usr/bin/install -m 0555 -o root -g wheel "$rex_source" "$rex"
+/usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' "$rex_bundle_source"
+printf '%s  %s\n' "$rex_sha256" "$rex_bundle_source/Contents/MacOS/rex" | /usr/bin/shasum -a 256 -c -
+sudo /usr/bin/install -d -m 0755 -o root -g wheel \
+  /Library/Basecamp "$rex_bundle" "$rex_bundle/Contents" \
+  "$rex_bundle/Contents/MacOS" "$rex_bundle/Contents/_CodeSignature" "$rex_bundle/Contents/Resources"
+sudo /usr/bin/install -m 0555 -o root -g wheel "$rex_bundle_source/Contents/MacOS/rex" "$rex"
+sudo /usr/bin/install -m 0444 -o root -g wheel "$rex_bundle_source/Contents/Info.plist" "$rex_bundle/Contents/Info.plist"
+sudo /usr/bin/install -m 0444 -o root -g wheel "$rex_bundle_source/Contents/_CodeSignature/CodeResources" "$rex_bundle/Contents/_CodeSignature/CodeResources"
+sudo /usr/bin/install -m 0444 -o root -g wheel "$rex_bundle_source/Contents/Resources/App Icon.icns" "$rex_bundle/Contents/Resources/App Icon.icns"
 printf '%s  %s\n' "$rex_sha256" "$rex" | /usr/bin/shasum -a 256 -c -
-/usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' "$rex"
+/usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' "$rex_bundle"
 test "$(readlink /run/current-system)" = "$before"
 test "$(readlink "$profile")" = "$before_link"
 sudo /nix/var/nix/profiles/default/bin/nix-env -p "$profile" --set "$candidate"
@@ -105,11 +111,11 @@ as_service() {
   sudo -u basecamp -- /usr/bin/env -i HOME="$service_home" USER=basecamp LOGNAME=basecamp \
     SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"
 }
-bc_bin=$(/usr/bin/plutil -extract ProgramArguments.0 raw "/Library/LaunchDaemons/$control.plist")
+bc_bin=$(/usr/bin/plutil -extract ProgramArguments.2 raw "/Library/LaunchDaemons/$control.plist" | /usr/bin/sed -n 's/^.*exec \([^ ]*\) .*$/\1/p')
 bc() { as_service "$bc_bin" "$1" -state "$service_home/control" "${@:2}"; }
 rx() {
   as_service /usr/bin/env REX_HOME="$service_home/rex-home" REX_RUNTIME_DIR="$service_home/rex-runtime" \
-    /Library/Basecamp/bin/rex --autostart=false --timeout 2s -S "$service_home/rex.sock" "$@"
+    /Library/Basecamp/RexServer.rex/Contents/MacOS/rex --autostart=false --timeout 2s -S "$service_home/rex.sock" "$@"
 }
 pid_for() {
   sudo /bin/launchctl print "system/$1" | /usr/bin/awk '$1=="pid" && $2=="=" { print $3 }'
@@ -165,7 +171,7 @@ rm "$personal_canary"
 bc project list >/dev/null
 expect_denied "$bc_bin" project -state "$service_home/control" list
 rx api call server.version
-expect_denied /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /Library/Basecamp/bin/rex \
+expect_denied /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin /Library/Basecamp/RexServer.rex/Contents/MacOS/rex \
   --autostart=false --timeout 2s -S "$service_home/rex.sock" ls
 ```
 
@@ -310,23 +316,58 @@ quarantine=$(sudo /usr/bin/mktemp -d /private/var/db/basecamp-retired.XXXXXX)
 sudo /bin/mv /private/var/db/basecamp "$quarantine/service-home"
 sudo /usr/bin/dscl . -delete /Users/basecamp
 sudo /usr/bin/dscl . -delete /Groups/basecamp
-sudo /bin/rm /Library/Basecamp/bin/rex
-sudo /bin/rmdir /Library/Basecamp/bin /Library/Basecamp
+sudo /bin/rm \
+  /Library/Basecamp/RexServer.rex/Contents/MacOS/rex \
+  /Library/Basecamp/RexServer.rex/Contents/Info.plist \
+  /Library/Basecamp/RexServer.rex/Contents/_CodeSignature/CodeResources \
+  '/Library/Basecamp/RexServer.rex/Contents/Resources/App Icon.icns'
+sudo /bin/rmdir \
+  /Library/Basecamp/RexServer.rex/Contents/MacOS \
+  /Library/Basecamp/RexServer.rex/Contents/_CodeSignature \
+  /Library/Basecamp/RexServer.rex/Contents/Resources \
+  /Library/Basecamp/RexServer.rex/Contents \
+  /Library/Basecamp/RexServer.rex \
+  /Library/Basecamp
 ```
+
+## Runtime verification results (2026-12-04)
+
+The owner reconciled the host configuration against active generation 20 (`c3e90c8`) in an isolated copy without modifying the private checkout, built `worker-job-image` (`b26c496c61f348fa35895a3da4f924a23e0269d62958989c211c6ca889550f34`) through the approved VZ builder, and built and reviewed the full candidate closure offline before activation. Three preparation fixes were required during staging and activation: replacing `ls -lde ... | wc -l` to satisfy `nix-darwin`'s `shellcheck` (`SC2012`), staging the complete 4-file signed `Rex Server.rex` helper bundle at `/Library/Basecamp/RexServer.rex` (copying only the bare Mach-O executable invalidated its sealed `Info.plist` signature and caused macOS AMFI `SIGKILL`), and using explicit `/usr/bin/stat`, `/usr/bin/find`, `/usr/bin/dscl`, `/usr/bin/id` and `/usr/bin/awk` paths because `nix-darwin`'s `activate` prepends GNU `coreutils` to `PATH`. Existing personal LaunchAgents (including `org.basecamp.control`), `etc`, `sw`, `Applications` and Home Manager activation remained identical to generation 20.
+
+All deterministic synthetic checks in this runbook passed under the activated dedicated `basecamp` account (UID/GID `5500`) with zero operational inference, no Tailscale enrollment, and no real credentials:
+
+- **Account, launchd and network:** `id basecamp` reported UID/GID `5500`, hidden (`IsHidden: 1`), `UserShell: /usr/bin/false`, home `/private/var/db/basecamp` (`0700`, no ACLs), no `admin`/`staff`/`wheel` membership, excluded from `com.apple.access_ssh`, `sudo -l -U basecamp` denied, and `launchctl print gui/5500` returned no GUI domain. Both `system/org.basecamp.feasibility.control` and `system/org.basecamp.feasibility.rex` ran headless (`tty=??`) as `5500:5500` with zero listening TCP sockets (`lsof -iTCP -sTCP:LISTEN` empty for both).
+- **Filesystem, socket and synthetic secret separation:** Owner-side positive existence checks confirmed and `basecamp` was denied read access to the owner's `~/.config/gh/hosts.yml`, personal Basecamp state, personal Rex state directories, `~/.ssh`, and a `0600` personal canary. As `basecamp`, atomic rename rotated `$service_home/secrets/siwc.fixture` (`synthetic-initial` → `synthetic-successor`, `basecamp:basecamp:600`); ordinary personal reads were denied while elevated `root` read succeeded. Both `control.sock` (`0600`) and `rex.sock` (`0600`) were reachable by `basecamp` and denied to the ordinary personal account.
+- **Launchd persistence and restart recovery:** Registered synthetic mock project `feasibility` (`{"mode":"mock"}`), submitted and completed one mock job with 5 persisted events. Both `SIGTERM` and `SIGKILL` (`last terminating signal = Killed: 9`, `runs = 3`) yielded replacement PIDs under launchd with a responsive Unix socket and intact project and job logs.
+- **Rex session lifecycle and `/usr/bin/false` fallback:** `server.whoami` reported Unix peer `uid 5500` (`basecamp`). `server.status` confirmed `tailscale.state = "disabled"`, `pairing.state = "off"`, and a single peer-credential Unix listener; read-only `server.tailscale.enable` schema was inspected without invoking it. Created a `--shell=none -- /bin/sleep 120` session, stopped Rex cleanly via `rx server stop`, and confirmed launchd replacement with a new `instance_id` and unchanged `host_id` (`9028f47c-a4b7-4bbe-8438-a629d9debb6c`). The session structure survived, and with `UserShell: /usr/bin/false` and `resume.defaults = false`, Rex's fallback exited immediately (`last_exit: {"exit_code":1,"error":"exit status 1"}`) with no live child or interactive shell left running in the restored pane.
+- **On-demand offline Tart worker matrix:** Kickstarted `system/org.basecamp.feasibility.worker` once; it exited with `runs = 1`, `last exit code = 0`. `worker-check/result.log` verified matching pre- and post-run image SHA-256 digests, applicable unapplied patch (`+Review the synthetic fixture`) with untouched host canaries, guest conflict failure (`stage 4`), 1-second provisioning timeout (`context deadline exceeded`), live `SIGTERM` cancellation (`Tart run: context canceled`), and an empty temporary worker directory with zero leftover VM or disk state.
+- **First reboot verification (failed — two distinct boot findings):**
+  1. **Missing `/bin/wait4path /nix/store` in persistent Basecamp LaunchDaemons:** Both `org.basecamp.feasibility.control` and `org.basecamp.feasibility.rex` were allowed by macOS Background Task Management (`disposition=[enabled, allowed, notified]`), ran once at boot, and failed immediately with `last exit code = 78: EX_CONFIG` (`state = spawn scheduled`; `launchd`: `Missing executable detected`) because their `ProgramArguments` referenced `/nix/store/...` directly before Determinate Nix mounted the `/nix` APFS volume. By contrast, `org.nixos.basecamp-linux-builder` used `/bin/sh -c '/bin/wait4path /nix/store && exec ...'` and started cleanly at boot (`runs = 1`). The candidate module now wraps the persistent control and Rex LaunchDaemons with `/bin/sh -c '/bin/wait4path /nix/store && exec ...'` so the waiting executable lives outside `/nix/store`; the on-demand worker LaunchDaemon was not changed.
+  2. **Separate host finding (`org.nixos.activate-system` disallowed in macOS Login Items):** `/run/current-system` was absent after reboot and `system/org.nixos.activate-system` was not loaded because macOS Background Task Management recorded `identifier=16.org.nixos.activate-system` with `disposition=[enabled, disallowed, notified]`. This is a pre-existing host Login Items setting rather than a Basecamp fault; Basecamp daemons use direct `/nix/store/...` paths and do not depend on `/run/current-system`. The owner can re-enable it in **System Settings → General → Login Items & Extensions → Allow in the Background**.
+
+- **Second reboot verification (passed — `wait4path` candidate):** After activating the `wait4path`-wrapped candidate (with `org.nixos.activate-system` re-enabled in System Settings) and an owner-initiated reboot with no `basecamp` login:
+  - `/run/current-system` and `/nix/var/nix/profiles/system` both resolved to the activated candidate (`system/org.nixos.activate-system`: `runs = 1`, `last exit code = 0`).
+  - Both `system/org.basecamp.feasibility.control` (`runs = 1`, `last exit code = (never exited)`) and `system/org.basecamp.feasibility.rex` (`runs = 1`, `last exit code = (never exited)`) started automatically at boot under `5500:5500` with `tty=??` and zero listening TCP sockets.
+  - Account isolation held (`IsHidden: 1`, `/usr/bin/false`, `sudo -l -U basecamp` denied, no `gui/5500` domain, `0700` home/state, `0600` sockets, no ACLs, ordinary personal account denied both sockets).
+  - Persisted mock project `feasibility` and all 5 log events of the prior completed job survived reboot intact. Rex preserved `host_id` (`9028f47c-a4b7-4bbe-8438-a629d9debb6c`) with a fresh `instance_id`, `tailscale.state = "disabled"`, `pairing.state = "off"`, and a single peer-credential Unix socket listener.
+
+- **Clean rollback verification (passed — restored generation 20):** Unloaded all three `org.basecamp.feasibility.*` system jobs, verified byte-for-byte plist matches before removal, switched the system profile back to generation 20 (`system-20-link`), and activated the recorded generation 20 closure. Verified `/run/current-system` and `/nix/var/nix/profiles/system` both resolve to generation 20, all three feasibility labels are unloaded and plists absent, zero `basecamp` processes remain, and both the legacy personal `org.basecamp.control` LaunchAgent and personal Rex (`1.0.1`, API revision 31) remain reachable on their original paths. UID/GID `5500`, `/private/var/db/basecamp`, and `/Library/Basecamp/RexServer.rex` remain reserved until separate retirement approval.
+
+**Still open after this synthetic trial:** optional fixture retirement (or keeping the reserved account for the next slice), synthetic cross-account SIWC browser callback and durable store recovery, agenix key delivery, narrow owner-side GitHub ruleset evidence lookup, and separately approved real-credential or Tailscale trials.
 
 ## Acceptance matrix
 
-| Requirement | Evidence available before activation | Runtime acceptance still required |
+| Requirement | Verified evidence (through 2026-12-04 synthetic trial, reboot & rollback) | Remaining runtime acceptance |
 | --- | --- | --- |
-| Declarative non-admin account and launchd | Evaluated with the cached pins. Directory Services queries found the proposed name and IDs unused. | Verify effective UID/GID, memberships, login and sudo denial, system domain, start before a Basecamp GUI login and reboot recovery. |
-| Tart create, execute and clean up headless | Reuses pinned Tart 2.40.1, seed image boundary and offline mock path. Offline job image absent from the inspected store. | Run the on-demand matrix with exact pins. Verify success, guest failure, deadline, cancellation, checksum and VM/disk absence. |
-| Nix tools and worker image | Tart version checked as the personal user. Direct store references avoid personal profiles or daemon privileges. | Service opens the reviewed image and invokes store binaries with the reduced launchd environment. |
-| Local Rex startup and session management | Vendor signature passed. Same session and local host ID survived an isolated personal-UID restart. Rex restored a login shell in place of the fixture process. | Start from system launchd, create and manage the fixture, confirm restored state and local identity, and inspect the fallback with the dedicated false login shell. |
-| No agent shell, host credential or publishing bypass | No agent in the service slice. Private Unix Rex control and mock-only daemon. Existing offline isolation, broker and publishing code paths remain in use. | Validate endpoint denial and Rex fallback. Before enabling agent attachment, prove worker isolation and end-to-end scoped relay access, including unrelated session and arbitrary program denial. |
-| Filesystem separation and synthetic secret | Home permission and umask declared. Personal home group/other access was inspected as metadata. | Service read/write works, ordinary personal reads and socket access fail, service reads of personal canaries and private credential paths fail. Root/elevated access remains possible. |
-| Launchd restart and failure | KeepAlive, 15-second throttle and stop deadlines are declared. | TERM and KILL yield new PIDs, responsive sockets and persisted mock state. Record exit status and confirm clean rollback. |
-| SIWC browser approval and renewable storage | Pinned callback and browser hook reviewed. Six synthetic session/rotation cases passed. The DevKit-dependent browser cases were not rerun in this slice. Current standing helper has no owner handoff. | Synthetic cross-account browser callback, owner-only durable writes and recovery. Real authorization, renewal and revocation require a separate trial. |
-| Rex Tailscale enrollment and identity | Pinned CLI and vendor API source review. Dedicated local state is separate from embedded node identity. | No enrollment in this slice. Verify dedicated enrolled node persistence and access denials only after separate authorization. |
-| GitHub protections without personal `gh` | Focused publisher fixtures passed. GitHub's omission of `bypass_actors` for callers without ruleset write access leaves an owner-side requirement. | Prove the future narrow owner-side interface end to end without personal credential access. Real App signing and token lifecycle require their own approval. |
+| Declarative non-admin account and launchd | Activated on dedicated UID/GID `5500` (`IsHidden: 1`, `/usr/bin/false`, no `admin`/sudo/SSH group, no `gui/5500` domain). Both persistent system LaunchDaemons started automatically at boot via `/bin/sh -c '/bin/wait4path /nix/store && exec ...'` (`runs = 1`, `tty=??`, zero TCP listeners) before any Basecamp login; personal LaunchAgents and host config stayed identical to generation 20; clean rollback restored generation 20 with zero remaining feasibility jobs or processes. | None for the synthetic dedicated-account/launchd slice (optional retirement remains gated on cleanup approval). |
+| Tart create, execute and clean up headless | Built `worker-job-image` through the approved VZ builder and ran `system/org.basecamp.feasibility.worker` (`runs = 1`, `last exit code = 0`). Verified success patch, guest conflict (`stage 4`), 1s timeout, live `SIGTERM` cancellation, pre/post image SHA-256 match, untouched host canaries, and empty temporary VM/disk directory. (Worker plist unchanged in the `wait4path` revision.) | None for the offline mock matrix on this pin; repeat on worker image or Tart upgrades. |
+| Nix tools and worker image | Service opened the reviewed 40 GiB store image and ran pinned `basecamp`, `tart-offline` (2.40.1), and `git` (2.56.0) under the reduced launchd environment with no Nix daemon privilege or personal profile. | None for this synthetic trial. |
+| Local Rex startup and session management | Staged 4-file signed `RexServer.rex` bundle verified (`codesign --verify --strict` + SHA-256) and started automatically on boot from system launchd (`unix:///private/var/db/basecamp/rex.sock`, zero TCP listeners, Tailscale disabled). Across `rx server stop` and reboot, `host_id` stayed stable, session survived restart, and `/usr/bin/false` caused Rex's shell fallback to exit immediately (`exit_code: 1`) with no running shell. Personal Rex remained reachable after rollback. | Production session contract still needs explicit handling of unrelated sessions, restore, terminal input, and backend restart. |
+| No agent shell, host credential or publishing bypass | Verified private Unix endpoints denied to ordinary personal user before and after reboot, no TCP listeners, and no interactive shell fallback on Rex restart. Existing offline isolation, broker and publishing code paths unchanged. | Before enabling agent attachment, prove worker isolation and end-to-end scoped relay access, including unrelated session and arbitrary program denial. |
+| Filesystem separation and synthetic secret | Verified `0700` home/state, `0600` sockets/secrets, zero ACLs; `basecamp` read/write and atomic rename succeeded; ordinary personal reads and socket access failed before and after reboot; `basecamp` was denied personal `~/.config/gh/hosts.yml`, personal Rex/Basecamp/SSH paths, and a `0600` personal canary. Root elevation still reads service files as expected. | Production durable store validation (fsync, symlink/owner checks, serialization, checkpoint-before-successor, recovery on restart, revocation on rejected persistence). |
+| Launchd restart and failure | Verified mock job completion, `SIGTERM` restart, `SIGKILL` recovery (`last terminating signal = Killed: 9`, `runs = 3`), post-reboot persistence of project and job logs with responsive sockets, and clean rollback to generation 20. | None for this synthetic trial. |
+| SIWC browser approval and renewable storage | Pinned callback and browser hook reviewed; six synthetic session/rotation cases passed earlier. | Synthetic cross-account browser callback, owner-only durable writes and recovery. Real authorization, renewal and revocation require a separate trial. |
+| Rex Tailscale enrollment and identity | Confirmed embedded Tailscale stayed disabled before and after restart and reboot; inspected version-matched `server.tailscale.enable` schema read-only. | No enrollment in this slice. Verify dedicated enrolled node persistence and access denials only after separate authorization. |
+| GitHub protections without personal `gh` | Focused publisher fixtures passed earlier; `basecamp` confirmed denied access to personal `~/.config/gh/hosts.yml`. | Prove the future narrow owner-side interface end to end without personal credential access. Real App signing, agenix key delivery and token lifecycle require separate approval. |
 | Outpost uses only Basecamp | Approved architecture and existing disposable relay evidence. | Production auth and task-scoped relay remain gated. |
-| Zero operational inference, enrollment and production changes | No service activation or enrollment during preparation. Candidate jobs are deterministic. | Keep the service trial synthetic. Preserve the exhausted ledger and original host/Rex state through rollback. |
+| Zero operational inference, enrollment and production changes | All preparation, runtime, reboot, and rollback checks were deterministic and synthetic with zero operational inference, no Tailscale enrollment, and legacy personal `org.basecamp.control` and personal Rex intact through rollback. | Keep future trials synthetic until separately approved. |

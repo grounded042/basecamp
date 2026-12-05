@@ -11,7 +11,8 @@
   cfg = config.services.basecamp.feasibility;
   user = "basecamp";
   home = "/private/var/db/basecamp";
-  rex = "/Library/Basecamp/bin/rex";
+  rexBundle = "/Library/Basecamp/RexServer.rex";
+  rex = "${rexBundle}/Contents/MacOS/rex";
   sha256 = lib.types.strMatching "[0-9a-f]{64}";
   id = toString cfg.accountId;
   service = {
@@ -62,7 +63,7 @@ in {
     };
     rexSHA256 = lib.mkOption {
       type = sha256;
-      description = "Reviewed SHA-256 of the locally staged /Library/Basecamp/bin/rex.";
+      description = "Reviewed SHA-256 of the locally staged /Library/Basecamp/RexServer.rex/Contents/MacOS/rex.";
     };
     workerImage = lib.mkOption {
       type = lib.types.nullOr (lib.types.submodule {
@@ -98,35 +99,37 @@ in {
       (
         set -eu
         for directory in . /Search; do
-          users=$(dscl "$directory" -search /Users UniqueID ${id})
-          groups=$(dscl "$directory" -search /Groups PrimaryGroupID ${id})
+          users=$(/usr/bin/dscl "$directory" -search /Users UniqueID ${id})
+          groups=$(/usr/bin/dscl "$directory" -search /Groups PrimaryGroupID ${id})
           for entries in "$users" "$groups"; do
-            if [[ -n "$entries" && "$(awk '{print $1}' <<< "$entries")" != ${user} ]]; then
+            if [[ -n "$entries" && "$(/usr/bin/awk '/^[^[:space:])]/ {print $1}' <<< "$entries")" != ${user} ]]; then
               echo "Basecamp UID or GID is already in use" >&2
               exit 1
             fi
           done
         done
-        if id ${user} >/dev/null 2>&1; then
-          [[ "$(id -u ${user}):$(id -g ${user})" == ${id}:${id} ]]
-          [[ "$(dscl . -read /Users/${user} NFSHomeDirectory)" == "NFSHomeDirectory: ${home}" ]]
+        if /usr/bin/id ${user} >/dev/null 2>&1; then
+          [[ "$(/usr/bin/id -u ${user}):$(/usr/bin/id -g ${user})" == ${id}:${id} ]]
+          [[ "$(/usr/bin/dscl . -read /Users/${user} NFSHomeDirectory)" == "NFSHomeDirectory: ${home}" ]]
         else
           [[ ! -e ${home} && ! -L ${home} ]]
           for directory in . /Search; do
-            users=$(dscl "$directory" -search /Users RecordName ${user})
-            groups=$(dscl "$directory" -search /Groups RecordName ${user})
+            users=$(/usr/bin/dscl "$directory" -search /Users RecordName ${user})
+            groups=$(/usr/bin/dscl "$directory" -search /Groups RecordName ${user})
             [[ -z "$users" && -z "$groups" ]]
           done
         fi
-        # Rex is an existing proprietary executable. Keep it outside the public store.
-        for path in /private/var/db /Library /Library/Basecamp /Library/Basecamp/bin ${rex}; do
-          [[ ! -L "$path" && "$(stat -f %u "$path")" == 0 ]]
-          writable=$(find "$path" -prune \( -perm -020 -o -perm -002 \) -print)
+        # Rex is an existing proprietary signed helper bundle. Keep it outside the public store.
+        for path in /private/var/db /Library /Library/Basecamp ${rexBundle} ${rexBundle}/Contents ${rexBundle}/Contents/MacOS ${rexBundle}/Contents/_CodeSignature ${rexBundle}/Contents/Resources ${rex} ${rexBundle}/Contents/Info.plist ${rexBundle}/Contents/_CodeSignature/CodeResources "${rexBundle}/Contents/Resources/App Icon.icns"; do
+          [[ ! -L "$path" && "$(/usr/bin/stat -f %u "$path")" == 0 ]]
+          writable=$(/usr/bin/find "$path" -prune \( -perm -020 -o -perm -002 \) -print)
           [[ -z "$writable" ]]
-          [[ "$(ls -lde "$path" | wc -l | tr -d ' ')" == 1 ]]
+          acl=$(/bin/ls -lde "$path")
+          [[ -n "$acl" && "$acl" != *$'\n'* ]]
         done
         [[ -f ${rex} && -x ${rex} ]]
         printf '%s  %s\n' ${cfg.rexSHA256} ${rex} | /usr/bin/shasum -a 256 -c -
+        /usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' ${rexBundle}
       )
     '';
 
@@ -134,9 +137,10 @@ in {
       if [[ ! -e ${home} && ! -L ${home} ]]; then
         /usr/bin/install -d -o ${user} -g ${user} -m 0700 ${home}
       fi
-      if [[ ! -d ${home} || -L ${home} || "$(stat -f '%Su:%Sg:%Lp' ${home})" != ${user}:${user}:700 ]] ||
-         [[ "$(ls -lde ${home} | wc -l | tr -d ' ')" != 1 ]] ||
-         [[ "$(id -Gn ${user})" =~ (^|[[:space:]])admin([[:space:]]|$) ]]; then
+      basecamp_home_acl=$(/bin/ls -lde ${home} 2>/dev/null || true)
+      if [[ ! -d ${home} || -L ${home} || "$(/usr/bin/stat -f '%Su:%Sg:%Lp' ${home})" != ${user}:${user}:700 ]] ||
+         [[ -z "$basecamp_home_acl" || "$basecamp_home_acl" == *$'\n'* ]] ||
+         [[ "$(/usr/bin/id -Gn ${user})" =~ (^|[[:space:]])admin([[:space:]]|$) ]]; then
         echo "Unexpected Basecamp home permissions or group membership" >&2
         exit 1
       fi
@@ -146,13 +150,21 @@ in {
       persistent
       // {
         Label = "org.basecamp.feasibility.control";
-        ProgramArguments = [(lib.getExe basecamp) "serve" "-state" "${home}/control"];
+        ProgramArguments = [
+          "/bin/sh"
+          "-c"
+          "/bin/wait4path /nix/store && exec ${lib.getExe basecamp} serve -state ${home}/control"
+        ];
       };
     launchd.daemons.basecamp-feasibility-rex.serviceConfig =
       persistent
       // {
         Label = "org.basecamp.feasibility.rex";
-        ProgramArguments = ["${startRex}"];
+        ProgramArguments = [
+          "/bin/sh"
+          "-c"
+          "/bin/wait4path /nix/store && exec ${startRex}"
+        ];
         EnvironmentVariables =
           service.EnvironmentVariables
           // {
