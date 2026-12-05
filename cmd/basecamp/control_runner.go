@@ -80,7 +80,7 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	if err != nil {
 		return profile, errors.New("standing attempt ledger is unavailable")
 	}
-	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.targetBranch(), p.ExpiresAt
+	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
 	profile.InferenceRequests = codex.SubscriptionRequestLimit
 	profile.WorkerSeconds = int(standingWorkerTimeout.Seconds())

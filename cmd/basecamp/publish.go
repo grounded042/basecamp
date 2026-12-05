@@ -25,6 +25,8 @@ func runPublish(ctx context.Context, args []string) error {
 	flags.StringVar(&req.PatchFile, "patch", "", "absolute path to the reviewed patch artifact")
 	flags.StringVar(&req.PatchSHA256, "patch-sha256", "", "approved SHA-256 of the patch artifact")
 	flags.BoolVar(&req.VerifyOnly, "verify-app", false, "verify App installation, repository identity, and token revocation before publishing")
+	resolveDefault := flags.Bool("resolve-default-branch", false, "resolve the repository's current default branch via GitHub metadata without writing")
+	outPath := flags.String("out", "", "optional absolute file path in an owner-only directory to write the resolved default branch")
 	flags.BoolVar(&req.ReconcileOnly, "reconcile", false, "reconcile remote GitHub state against a trusted task record's pending publishing intent")
 	events := flags.Bool("execution-events", false, "emit structured execution evidence for the standing parent")
 	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch using the trusted task record")
@@ -32,16 +34,42 @@ func runPublish(ctx context.Context, args []string) error {
 		return err
 	}
 	modes := 0
-	for _, set := range []bool{*confirmed, req.VerifyOnly, req.ReconcileOnly} {
+	for _, set := range []bool{*confirmed, req.VerifyOnly, req.ReconcileOnly, *resolveDefault} {
 		if set {
 			modes++
 		}
 	}
 	if flags.NArg() != 0 || modes != 1 {
-		return errors.New("select exactly one of -verify-app, -confirm-publish, or -reconcile (see basecamp publish -help)")
+		return errors.New("select exactly one of -verify-app, -resolve-default-branch, -confirm-publish, or -reconcile (see basecamp publish -help)")
+	}
+	if *outPath != "" && !*resolveDefault {
+		return errors.New("-out is only supported with -resolve-default-branch")
+	}
+	if *resolveDefault && *events && *outPath == "" {
+		return errors.New("-resolve-default-branch with -execution-events requires -out")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	if *resolveDefault {
+		if *events {
+			encoder := json.NewEncoder(os.Stdout)
+			ctx = execution.WithObserver(ctx, func(e execution.Event) error { return encoder.Encode(e) })
+			branch, err := publish.ResolveDefaultBranch(ctx, req)
+			if err == nil {
+				err = writePrivateOutput(*outPath, []byte(branch+"\n"))
+			}
+			return execution.Finish(ctx, execution.Publisher, execution.PublisherUnavailable, err)
+		}
+		branch, err := publish.ResolveDefaultBranch(ctx, req)
+		if err != nil {
+			return err
+		}
+		if *outPath != "" {
+			return writePrivateOutput(*outPath, []byte(branch+"\n"))
+		}
+		fmt.Println(branch)
+		return nil
+	}
 	if *events {
 		encoder := json.NewEncoder(os.Stdout)
 		ctx = execution.WithObserver(ctx, func(e execution.Event) error { return encoder.Encode(e) })
@@ -181,10 +209,30 @@ func privateKeyInput(input *os.File) bool {
 	return err == nil && unix
 }
 
+func writePrivateOutput(path string, data []byte) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return errors.New("output path must be a clean absolute path")
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(path))
+	if err != nil || !dirInfo.IsDir() || !privateOwner(dirInfo) {
+		return errors.New("output directory must be an owner-only directory")
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
 func addPublishFlags(flags *flag.FlagSet, req *publish.Request) {
-	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name (for -verify-app and draft-pr)")
-	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID (for -verify-app and draft-pr)")
-	flags.StringVar(&req.TargetBranch, "target-branch", "", "assigned pull request target branch (defaults to main for -verify-app and draft-pr)")
+	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name (for -verify-app, -resolve-default-branch, and draft-pr)")
+	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID (for -verify-app, -resolve-default-branch, and draft-pr)")
+	flags.StringVar(&req.TargetBranch, "target-branch", "", "assigned pull request target branch (resolves the repository's default branch when omitted for -verify-app and draft-pr)")
 	flags.StringVar(&req.Source, "source", "", "absolute path to a trusted local repository with the starting commit")
 	flags.StringVar(&req.Base, "base", "", "exact starting commit SHA-1 (for -verify-app and draft-pr)")
 	flags.StringVar(&req.JobID, "job-id", "", "immutable task ID used under basecamp/ (for draft-pr)")

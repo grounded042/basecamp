@@ -2,6 +2,7 @@ package publish
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -224,13 +225,154 @@ func (rec TaskRecord) ExpectedParentCommit() string {
 	return rec.Assignment.StartCommit
 }
 
+type taskRecordLock struct {
+	path string
+	dir  string
+	base string
+	lock *secretstore.FileLock
+}
+
+func lockTaskRecord(ctx context.Context, path string) (*taskRecordLock, error) {
+	if err := validateTaskRecordParent(path); err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	base := filepath.Base(path)
+	fl, err := secretstore.AcquireLock(ctx, dir, "."+base+".lock")
+	if err != nil {
+		return nil, fmt.Errorf("lock trusted task record: %w", err)
+	}
+	l := &taskRecordLock{
+		path: path,
+		dir:  dir,
+		base: base,
+		lock: fl,
+	}
+	if err := l.cleanupTempFiles(); err != nil {
+		_ = l.close()
+		return nil, err
+	}
+	return l, nil
+}
+
+func (l *taskRecordLock) close() error {
+	if l == nil || l.lock == nil {
+		return nil
+	}
+	return l.lock.Close()
+}
+
+func (l *taskRecordLock) cleanupTempFiles() error {
+	prefix := "." + l.base + "-"
+	const suffix = ".tmp"
+	entries, err := os.ReadDir(l.dir)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		p := filepath.Join(l.dir, name)
+		info, err := os.Lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		return l.lock.SyncDir()
+	}
+	return nil
+}
+
+func (l *taskRecordLock) load() (TaskRecord, error) {
+	if err := l.lock.Verify(); err != nil {
+		return TaskRecord{}, err
+	}
+	return loadTaskRecordUnlocked(l.path)
+}
+
+func (l *taskRecordLock) save(rec TaskRecord) error {
+	if err := l.lock.Verify(); err != nil {
+		return err
+	}
+	if err := ValidateTaskRecord(rec); err != nil {
+		return err
+	}
+	existing, err := loadTaskRecordUnlocked(l.path)
+	if err != nil {
+		return err
+	}
+	if existing.Assignment != rec.Assignment {
+		return errors.New("immutable task assignment cannot be modified")
+	}
+	// Published commit history is append-only; never allow rewriting prior history.
+	if len(rec.PublishedCommits) < len(existing.PublishedCommits) ||
+		!slices.Equal(existing.PublishedCommits, rec.PublishedCommits[:len(existing.PublishedCommits)]) {
+		return errors.New("published task commit history cannot be rewritten")
+	}
+	if existing.PullRequest != 0 && rec.PullRequest != existing.PullRequest {
+		return errors.New("recorded draft pull request cannot be overwritten")
+	}
+	if existing.PendingIntent != nil {
+		if rec.PendingIntent != nil {
+			samePayload := existing.PendingIntent.ParentCommit == rec.PendingIntent.ParentCommit &&
+				existing.PendingIntent.TreeSHA == rec.PendingIntent.TreeSHA &&
+				existing.PendingIntent.CommitSHA == rec.PendingIntent.CommitSHA &&
+				existing.PendingIntent.PatchSHA256 == rec.PendingIntent.PatchSHA256 &&
+				existing.PendingIntent.UpdateRef == rec.PendingIntent.UpdateRef
+			validPhase := existing.PendingIntent.Phase == rec.PendingIntent.Phase ||
+				(existing.PendingIntent.Phase == IntentRefWrite && rec.PendingIntent.Phase == IntentDraftPR)
+			if !samePayload || !validPhase {
+				return errors.New("pending publishing intent cannot be overwritten with a different operation")
+			}
+		} else if existing.PendingIntent.Phase == IntentDraftPR && rec.PullRequest == 0 {
+			return errors.New("pending draft pull request intent cannot be cleared without recording a pull request")
+		}
+	}
+	data, err := marshalTaskRecord(rec)
+	if err != nil {
+		return err
+	}
+	var suffix [8]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(l.dir, "."+l.base+"-"+hex.EncodeToString(suffix[:])+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.Write(data)
+	syncErr := secretstore.SyncFile(f)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, l.path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return l.lock.SyncDir()
+}
+
 // CreateTaskRecord atomically creates a new immutable task record file in a
 // private owner-only directory before worker execution. It refuses to
 // overwrite an existing task record.
 func CreateTaskRecord(path string, assignment TaskAssignment) (TaskRecord, error) {
-	if err := validateTaskRecordParent(path); err != nil {
-		return TaskRecord{}, err
-	}
 	rec := TaskRecord{
 		Version:    TaskRecordVersion,
 		Assignment: assignment,
@@ -242,6 +384,11 @@ func CreateTaskRecord(path string, assignment TaskAssignment) (TaskRecord, error
 	if err != nil {
 		return TaskRecord{}, err
 	}
+	lock, err := lockTaskRecord(context.Background(), path)
+	if err != nil {
+		return TaskRecord{}, err
+	}
+	defer func() { _ = lock.close() }()
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return TaskRecord{}, fmt.Errorf("create trusted task record: %w", err)
@@ -253,7 +400,7 @@ func CreateTaskRecord(path string, assignment TaskAssignment) (TaskRecord, error
 		_ = os.Remove(path)
 		return TaskRecord{}, err
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := lock.lock.SyncDir(); err != nil {
 		return TaskRecord{}, err
 	}
 	return rec, nil
@@ -264,6 +411,10 @@ func LoadTaskRecord(path string) (TaskRecord, error) {
 	if err := validateTaskRecordParent(path); err != nil {
 		return TaskRecord{}, err
 	}
+	return loadTaskRecordUnlocked(path)
+}
+
+func loadTaskRecordUnlocked(path string) (TaskRecord, error) {
 	data, err := readRegular(path, maxTaskRecordSize, true)
 	if err != nil {
 		return TaskRecord{}, errors.New("trusted task record must be an owner-only regular file")
@@ -281,52 +432,15 @@ func LoadTaskRecord(path string) (TaskRecord, error) {
 }
 
 // SaveTaskRecord atomically updates publishing progress on an existing trusted
-// task record while enforcing that its immutable TaskAssignment cannot change.
+// task record under its per-task lock while enforcing that its immutable
+// TaskAssignment cannot change.
 func SaveTaskRecord(path string, rec TaskRecord) error {
-	if err := ValidateTaskRecord(rec); err != nil {
-		return err
-	}
-	existing, err := LoadTaskRecord(path)
+	lock, err := lockTaskRecord(context.Background(), path)
 	if err != nil {
 		return err
 	}
-	if existing.Assignment != rec.Assignment {
-		return errors.New("immutable task assignment cannot be modified")
-	}
-	// Published commit history is append-only; never allow rewriting prior history.
-	if len(rec.PublishedCommits) < len(existing.PublishedCommits) ||
-		!slices.Equal(existing.PublishedCommits, rec.PublishedCommits[:len(existing.PublishedCommits)]) {
-		return errors.New("published task commit history cannot be rewritten")
-	}
-	if existing.PullRequest != 0 && rec.PullRequest != existing.PullRequest {
-		return errors.New("recorded draft pull request cannot be overwritten")
-	}
-	data, err := marshalTaskRecord(rec)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(path)
-	var suffix [8]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, ".task-"+hex.EncodeToString(suffix[:])+".tmp")
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
-	_, writeErr := f.Write(data)
-	syncErr := secretstore.SyncFile(f)
-	closeErr := f.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return syncDir(dir)
+	defer func() { _ = lock.close() }()
+	return lock.save(rec)
 }
 
 func validateTaskRecordParent(path string) error {
@@ -335,6 +449,10 @@ func validateTaskRecordParent(path string) error {
 	}
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return errors.New("trusted task record requires a clean absolute path")
+	}
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == ".." || base == "/" || len(base) > 220 {
+		return errors.New("trusted task record requires a valid filename")
 	}
 	dir := filepath.Dir(path)
 	info, err := os.Lstat(dir)
@@ -354,14 +472,6 @@ func marshalTaskRecord(rec TaskRecord) ([]byte, error) {
 		return nil, err
 	}
 	return append(data, '\n'), nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	return errors.Join(d.Sync(), d.Close())
 }
 
 func isHexSHA256(s string) bool {

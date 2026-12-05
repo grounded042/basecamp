@@ -170,6 +170,10 @@ func TestPublishCLIFlagsRejectGovernanceAndOverrides(t *testing.T) {
 		{"-verify-app", "-confirm-publish"},
 		{"-verify-app", "-reconcile"},
 		{"-confirm-publish", "-reconcile"},
+		{"-verify-app", "-resolve-default-branch"},
+		{"-resolve-default-branch", "-reconcile"},
+		{"-verify-app", "-out", "/tmp/branch"},
+		{"-resolve-default-branch", "-execution-events"},
 		// -confirm-publish requires -task-record and rejects override flags.
 		{"-confirm-publish", "-repo", "owner/repo", "-repo-id", "7", "-app-id", "5", "-installation-id", "6", "-app-key-dir", "/tmp/keys"},
 	} {
@@ -177,4 +181,93 @@ func TestPublishCLIFlagsRejectGovernanceAndOverrides(t *testing.T) {
 			t.Fatalf("expected runPublish(%v) to fail", flagArgs)
 		}
 	}
+}
+
+func TestDraftValidateResolvesDefaultBranchAndPreservesExplicitTarget(t *testing.T) {
+	base := strings.Repeat("a", 40)
+
+	t.Run("omitted target branch resolves actual non-main default branch", func(t *testing.T) {
+		tmp := t.TempDir()
+		callsLog := filepath.Join(tmp, "calls.log")
+		bin := filepath.Join(tmp, "publisher")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+[ "$1" = publish ] && [ "$2" = -resolve-default-branch ]
+printf 'trunk\n'
+`, callsLog)
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, Source: tmp, Base: base,
+				JobID: "non-main-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err != nil {
+			t.Fatalf("draft validate failed: %v", err)
+		}
+		if d.assignment.TargetBranch != "trunk" || d.request.TargetBranch != "trunk" || d.assignment.PublishBranch != "basecamp/non-main-job" {
+			t.Fatalf("unexpected resolved assignment: %+v", d.assignment)
+		}
+		if data, err := os.ReadFile(callsLog); err != nil || !strings.Contains(string(data), "-resolve-default-branch") {
+			t.Fatalf("expected -resolve-default-branch call, got %q (%v)", data, err)
+		}
+	})
+
+	t.Run("explicit non-default target branch preserved without resolution call", func(t *testing.T) {
+		tmp := t.TempDir()
+		callsLog := filepath.Join(tmp, "calls.log")
+		bin := filepath.Join(tmp, "publisher")
+		script := fmt.Sprintf(`#!/bin/sh
+printf 'called\n' >> %q
+exit 1
+`, callsLog)
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/2026",
+				Source: tmp, Base: base, JobID: "explicit-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err != nil {
+			t.Fatalf("draft validate failed: %v", err)
+		}
+		if d.assignment.TargetBranch != "release/2026" {
+			t.Fatalf("explicit target branch was altered: %+v", d.assignment)
+		}
+		if _, err := os.Stat(callsLog); !os.IsNotExist(err) {
+			t.Fatalf("publisher should not be called when target branch is explicit: %v", err)
+		}
+	})
+
+	t.Run("failed default branch resolution fails closed without falling back to main", func(t *testing.T) {
+		tmp := t.TempDir()
+		bin := filepath.Join(tmp, "publisher")
+		script := "#!/bin/sh\nexit 1\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		d := draftOptions{
+			publisher:       bin,
+			publisherDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
+			request: publish.Request{
+				Repository: "owner/repo", RepositoryID: 7, Source: tmp, Base: base,
+				JobID: "fail-job", AppID: 5, InstallationID: 6, KeyDir: tmp,
+			},
+		}
+		if err := d.validate(t.Context()); err == nil {
+			t.Fatal("expected draft validate to fail closed when default branch resolution fails")
+		}
+		if d.assignment.TargetBranch != "" {
+			t.Fatalf("unexpected fallback target branch: %+v", d.assignment)
+		}
+	})
 }

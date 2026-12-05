@@ -66,6 +66,28 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	if _, err := r.Profile("demo", p.Pin); err == nil {
 		t.Fatal("executor mode changed without re-registration")
 	}
+
+	// Standing policy without explicit target_branch must not assume "main".
+	defaultPolicy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	defaultData, err := json.Marshal(defaultPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultPolicyPath := filepath.Join(standing, "default-policy.json")
+	if err := os.WriteFile(defaultPolicyPath, defaultData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defaultGrant, err := json.Marshal(projectGrant{Mode: "standing", Policy: defaultPolicyPath, SHA256: fmt.Sprintf("%x", sha256.Sum256(defaultData))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(grants, "default-branch.json"), defaultGrant, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dp, err := r.Profile("default-branch", "")
+	if err != nil || dp.TargetBranch != "" {
+		t.Fatalf("standing profile without explicit target_branch must not assume main: profile=%+v err=%v", dp, err)
+	}
 }
 
 func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T) {

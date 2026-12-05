@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,15 +32,22 @@ type draftOptions struct {
 	structured      bool
 }
 
-func (d *draftOptions) validate() error {
+func (d *draftOptions) validate(ctx context.Context) error {
 	if !filepath.IsAbs(d.request.Source) || gitinput.ObjectFormat(d.request.Base) != "sha1" {
 		return errors.New("draft-pr requires an absolute source path and the exact starting commit SHA-1")
 	}
-	if d.request.TargetBranch == "" {
-		d.request.TargetBranch = "main"
-	}
 	if err := publish.ValidateTarget(d.request); err != nil {
 		return err
+	}
+	if err := d.verifyPublisher(); err != nil {
+		return err
+	}
+	if d.request.TargetBranch == "" {
+		branch, err := d.resolveDefaultBranch(ctx)
+		if err != nil {
+			return err
+		}
+		d.request.TargetBranch = branch
 	}
 	assignment, err := publish.NewTaskAssignment(
 		d.request.JobID, d.request.Repository, d.request.RepositoryID,
@@ -49,7 +57,84 @@ func (d *draftOptions) validate() error {
 		return err
 	}
 	d.assignment = assignment
-	return d.verifyPublisher()
+	return nil
+}
+
+func (d draftOptions) resolveDefaultBranch(ctx context.Context) (string, error) {
+	if d.structured {
+		if err := execution.Mark(ctx, execution.PublishingPreflight, execution.Started); err != nil {
+			return "", err
+		}
+	}
+	failed := func(err error) (string, error) {
+		if d.structured {
+			return "", execution.Finish(ctx, execution.PublishingPreflight, execution.PublisherUnavailable, err)
+		}
+		return "", err
+	}
+	if err := d.verifyPublisher(); err != nil {
+		return failed(err)
+	}
+	args := []string{
+		"publish", "-resolve-default-branch",
+		"-repo", d.request.Repository, "-repo-id", strconv.FormatInt(d.request.RepositoryID, 10),
+		"-app-id", strconv.FormatInt(d.request.AppID, 10), "-installation-id", strconv.FormatInt(d.request.InstallationID, 10),
+		"-app-key-dir", d.request.KeyDir,
+	}
+	var outFile string
+	if d.structured {
+		dir, err := os.MkdirTemp("", "basecamp-branch-")
+		if err != nil {
+			return failed(err)
+		}
+		defer os.RemoveAll(dir)
+		outFile = filepath.Join(dir, "default-branch")
+		args = append(args, "-out", outFile, "-execution-events")
+	}
+	cmd := exec.CommandContext(ctx, d.publisher, args...)
+	cmd.Dir = "/"
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "TMPDIR=" + os.TempDir()}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 15 * time.Second
+	if !d.structured {
+		var stdout bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return "", err
+		}
+		branch := strings.TrimSpace(stdout.String())
+		if len(stdout.Bytes()) > 512 || strings.ContainsAny(branch, "\r\n") || publish.ValidateBranchName(branch) != nil {
+			return "", errors.New("pinned publisher returned an invalid default branch")
+		}
+		return branch, nil
+	}
+	stream := publisherEvents{ctx: ctx, preflight: true, resolveOnly: true}
+	cmd.Stdout = &stream
+	err := cmd.Run()
+	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
+		return "", err
+	}
+	if err != nil || !stream.complete || stream.failed || len(stream.line) != 0 {
+		return failed(errors.Join(err, ctx.Err(), errors.New("pinned publisher did not complete default branch resolution")))
+	}
+	f, err := openPrivate(outFile, os.O_RDONLY)
+	if err != nil {
+		return failed(errors.New("pinned publisher did not produce a valid default branch file"))
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 513))
+	closeErr := f.Close()
+	if readErr != nil || closeErr != nil || len(data) > 512 {
+		return failed(errors.New("pinned publisher returned an invalid default branch"))
+	}
+	branch := strings.TrimSpace(string(data))
+	if strings.ContainsAny(branch, "\r\n") || publish.ValidateBranchName(branch) != nil {
+		return failed(errors.New("pinned publisher returned an invalid default branch"))
+	}
+	if err := execution.Mark(ctx, execution.PublishingPreflight, execution.Passed); err != nil {
+		return "", err
+	}
+	return branch, nil
 }
 
 func (d draftOptions) verifyPublisher() error {
@@ -80,19 +165,8 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 		review, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		a := d.assignment
-		if a.TaskID == "" {
-			targetBranch := req.TargetBranch
-			if targetBranch == "" {
-				targetBranch = "main"
-			}
-			a = publish.TaskAssignment{
-				TaskID:        req.JobID,
-				Repository:    req.Repository,
-				RepositoryID:  req.RepositoryID,
-				TargetBranch:  targetBranch,
-				StartCommit:   req.Base,
-				PublishBranch: "basecamp/" + req.JobID,
-			}
+		if err := publish.ValidateTaskAssignment(a); err != nil {
+			return err
 		}
 		if _, err := fmt.Fprintf(terminal,
 			"Worker destroyed. Review the unapplied patch at %q in a separate terminal.\n"+
@@ -178,14 +252,13 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 		"-app-key-dir", r.KeyDir,
 	}
 	if preflight {
-		targetBranch := r.TargetBranch
-		if targetBranch == "" {
-			targetBranch = "main"
-		}
 		args = append(args,
 			"-repo", r.Repository, "-repo-id", strconv.FormatInt(r.RepositoryID, 10),
-			"-target-branch", targetBranch, "-base", r.Base,
+			"-base", r.Base,
 		)
+		if r.TargetBranch != "" {
+			args = append(args, "-target-branch", r.TargetBranch)
+		}
 	} else {
 		if d.taskRecordPath == "" {
 			return failed(errors.New("publishing requires a trusted task record established before worker execution"))
@@ -225,7 +298,8 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 type publisherEvents struct {
 	ctx                                          context.Context
 	line                                         []byte
-	preflight, complete, failed, detailedFailure bool
+	preflight, resolveOnly                       bool
+	complete, failed, detailedFailure            bool
 	signing, scope, base, revoked, branch, draft bool
 	count                                        int
 }
@@ -284,7 +358,8 @@ func (s *publisherEvents) record() error {
 				e.Stage = execution.PublishingPreflight
 			}
 		case execution.Passed:
-			if s.detailedFailure || !s.signing || !s.scope || !s.base || !s.revoked ||
+			if s.detailedFailure || !s.signing || !s.scope || !s.revoked ||
+				(!s.resolveOnly && !s.base) ||
 				(!s.preflight && (!s.branch || !s.draft)) {
 				return errors.New("publisher omitted required evidence")
 			}

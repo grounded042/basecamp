@@ -56,13 +56,6 @@ type standingPolicy struct {
 	Subscription      siwc.Config `json:"subscription"`
 }
 
-func (p standingPolicy) targetBranch() string {
-	if p.TargetBranch == "" {
-		return "main"
-	}
-	return p.TargetBranch
-}
-
 func runUnattended(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("basecamp unattended", flag.ContinueOnError)
 	file := flags.String("policy", "", "absolute owner-only standing policy JSON")
@@ -162,9 +155,10 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
 		return failPolicy(errors.New("standing policy requires an absolute subscription store separate from app_key_dir"))
 	}
-	targetBranch := p.targetBranch()
-	if err := publish.ValidateBranchName(targetBranch); err != nil {
-		return failPolicy(err)
+	if p.TargetBranch != "" {
+		if err := publish.ValidateBranchName(p.TargetBranch); err != nil {
+			return failPolicy(err)
+		}
 	}
 	digest, err := hex.DecodeString(p.ImageSHA256)
 	if err != nil || len(digest) != 32 {
@@ -177,42 +171,76 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err := diskio.ValidateTask(task); err != nil {
 		return failPolicy(err)
 	}
-	base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
-	if err != nil {
-		return failPolicy(fmt.Errorf("approved source has no committed %s ref", targetBranch))
-	}
 	if options.id == "" {
 		var nonce [12]byte
 		rand.Read(nonce[:])
 		options.id = hex.EncodeToString(nonce[:])
 	}
-	startCommit := strings.TrimSpace(string(base))
-	assignment, err := publish.NewTaskAssignment(options.id, p.Repository, p.RepositoryID, targetBranch, startCommit)
-	if err != nil {
-		return failPolicy(err)
-	}
 	d := draftOptions{
 		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true,
-		assignment: assignment,
 		request: publish.Request{
-			Repository: assignment.Repository, RepositoryID: assignment.RepositoryID,
-			TargetBranch: assignment.TargetBranch, Source: p.Source,
-			Base: assignment.StartCommit, JobID: assignment.TaskID, AppID: p.AppID,
+			Repository: p.Repository, RepositoryID: p.RepositoryID,
+			TargetBranch: p.TargetBranch, Source: p.Source,
+			JobID: options.id, AppID: p.AppID,
 			InstallationID: p.InstallationID, KeyDir: p.AppKeyDir,
 		},
 	}
 	if err := publish.ValidateTarget(d.request); err != nil {
 		return failPolicy(err)
 	}
-	source, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, assignment.StartCommit)
-	if err != nil {
+	if _, err := publish.PublishBranchForTask(options.id); err != nil {
 		return failPolicy(err)
+	}
+
+	var assignment publish.TaskAssignment
+	var source job.Source
+	pinTarget := func(targetBranch string) error {
+		base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
+		if err != nil {
+			return fmt.Errorf("approved source has no committed %s ref", targetBranch)
+		}
+		startCommit := strings.TrimSpace(string(base))
+		a, err := publish.NewTaskAssignment(options.id, p.Repository, p.RepositoryID, targetBranch, startCommit)
+		if err != nil {
+			return err
+		}
+		src, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, a.StartCommit)
+		if err != nil {
+			return err
+		}
+		assignment = a
+		source = src
+		d.assignment = a
+		d.request.TargetBranch = a.TargetBranch
+		d.request.Base = a.StartCommit
+		return nil
+	}
+	if p.TargetBranch != "" {
+		if err := pinTarget(p.TargetBranch); err != nil {
+			return failPolicy(err)
+		}
 	}
 	if err := execution.Mark(ctx, execution.Policy, execution.Passed); err != nil {
 		return err
 	}
 
 	preflight, stopPreflight := context.WithTimeout(ctx, 90*time.Second)
+	defer stopPreflight()
+	if p.TargetBranch == "" {
+		resolvedBranch, err := d.resolveDefaultBranch(preflight)
+		if err != nil {
+			return err
+		}
+		if err := execution.Mark(ctx, execution.Base, execution.Started); err != nil {
+			return err
+		}
+		if err := pinTarget(resolvedBranch); err != nil {
+			return execution.Finish(ctx, execution.Base, execution.BaseFailed, err)
+		}
+		if err := execution.Mark(ctx, execution.Base, execution.Passed); err != nil {
+			return err
+		}
+	}
 	err = d.runPublisher(preflight, d.request, true)
 	stopPreflight()
 	if err != nil {

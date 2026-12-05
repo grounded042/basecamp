@@ -97,7 +97,7 @@ func run(ctx context.Context, args []string) error {
 		return errors.New("subscription authentication options require -agent codex-subscription")
 	}
 	if draft != nil {
-		if err := draft.validate(); err != nil {
+		if err := draft.validate(ctx); err != nil {
 			return err
 		}
 	} else {

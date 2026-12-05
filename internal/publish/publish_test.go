@@ -1,6 +1,7 @@
 package publish
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -14,10 +15,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,7 +385,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					if tc.name == "PR not draft" {
 						respDraft = false
 					}
-					return jsonReply(201, fmt.Sprintf(`{"number":9,"state":"open","draft":%t,"head":{"ref":%q,"sha":%q},"base":{"ref":%q,"sha":%q}}`,
+					return jsonReply(201, fmt.Sprintf(`{"number":9,"state":"open","draft":%t,"head":{"ref":%q,"sha":%q,"repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":%q,"sha":%q,"repo":{"id":7,"full_name":"owner/repo"}}}`,
 						respDraft, branch, newCommit, respBaseRef, baseSHA)), nil
 				case "DELETE /installation/token":
 					revoke++
@@ -659,7 +665,7 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 			}
 			_ = json.Unmarshal(rawBody, &body)
 			gotPRHead, gotPRBase = body.Head, body.Base
-			return jsonReply(201, fmt.Sprintf(`{"number":11,"state":"open","draft":true,"head":{"ref":"basecamp/task-1","sha":%q},"base":{"ref":"main","sha":%q}}`, c1, base)), nil
+			return jsonReply(201, fmt.Sprintf(`{"number":11,"state":"open","draft":true,"head":{"ref":"basecamp/task-1","sha":%q,"repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":"main","sha":%q,"repo":{"id":7,"full_name":"owner/repo"}}}`, c1, base)), nil
 		case "DELETE /installation/token":
 			return jsonReply(204, ""), nil
 		default:
@@ -682,6 +688,7 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 }
 
 type syntheticRepoState struct {
+	mu            sync.Mutex
 	repoID        int64
 	fullName      string
 	defaultBranch string
@@ -689,11 +696,23 @@ type syntheticRepoState struct {
 	commits       map[string]syntheticCommit
 	prs           map[int64]pullRequestResponse
 	nextPR        int64
+	nextToken     int64
+	activeTokens  map[string]bool
 
-	// Fault injection hooks for interruption & race tests.
-	onPostRef  func(ref, sha string) error
-	onPatchRef func(branch, sha string) error
-	onPostPR   func(head, base string) error
+	// Operation counters for regression assertions.
+	treeCreates   int
+	commitCreates int
+	refCreates    int
+	refUpdates    int
+	prCreates     int
+	totalCalls    int
+
+	// Fault injection / synchronization hooks for interruption & race tests.
+	onGetApp     func()
+	onPostCommit func(tree string, parents []string) error
+	onPostRef    func(ref, sha string) error
+	onPatchRef   func(branch, sha string) error
+	onPostPR     func(head, base string) error
 }
 
 type syntheticCommit struct {
@@ -702,195 +721,294 @@ type syntheticCommit struct {
 	parents []string
 }
 
-func (s *syntheticRepoState) newAPI(t *testing.T, key *rsa.PrivateKey) githubAPI {
+func (s *syntheticRepoState) repoObj() *pullRequestRepo {
+	return &pullRequestRepo{ID: s.repoID, FullName: s.fullName}
+}
+
+func (s *syntheticRepoState) newPullRequest(number int64, state string, draft bool, headRef, headSHA, baseRef, baseSHA string) pullRequestResponse {
+	pr := pullRequestResponse{Number: number, State: state, Draft: draft}
+	pr.Head.Ref = headRef
+	pr.Head.SHA = headSHA
+	pr.Head.Repo = s.repoObj()
+	pr.Base.Ref = baseRef
+	pr.Base.SHA = baseSHA
+	pr.Base.Repo = s.repoObj()
+	return pr
+}
+
+func (s *syntheticRepoState) handleRequest(t *testing.T, key *rsa.PrivateKey, req *http.Request) (*http.Response, error) {
 	t.Helper()
 	const (
-		repo        = "/repos/owner/repo"
 		token       = "synthetic-installation-token"
 		permissions = `"metadata":"read","contents":"write","pull_requests":"write"`
 	)
+	var rawBody []byte
+	if req.Body != nil {
+		rawBody, _ = io.ReadAll(req.Body)
+		req.Body = io.NopCloser(strings.NewReader(string(rawBody)))
+	}
+	assertNoForbiddenOperation(t, req.Method, req.URL.Path, rawBody)
+
+	s.mu.Lock()
+	repo := "/repos/" + s.fullName
+	s.totalCalls++
+	onGetApp := s.onGetApp
+	onPostCommit := s.onPostCommit
+	onPostRef := s.onPostRef
+	onPatchRef := s.onPatchRef
+	onPostPR := s.onPostPR
+	s.mu.Unlock()
+
+	auth := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if req.URL.Path == "/app" || req.URL.Path == repo+"/installation" || req.URL.Path == "/app/installations/6/access_tokens" {
+		checkJWT(t, auth, &key.PublicKey)
+	} else {
+		s.mu.Lock()
+		valid := s.activeTokens[auth]
+		s.mu.Unlock()
+		if !valid {
+			return jsonReply(401, `{}`), nil
+		}
+	}
+
+	switch {
+	case req.Method == http.MethodGet && req.URL.Path == "/app":
+		if onGetApp != nil {
+			onGetApp()
+		}
+		return jsonReply(200, `{"id":5,"permissions":{`+permissions+`}}`), nil
+	case req.Method == http.MethodGet && req.URL.Path == repo+"/installation":
+		return jsonReply(200, `{"id":6,"app_id":5,"repository_selection":"selected","permissions":{`+permissions+`}}`), nil
+	case req.Method == http.MethodPost && req.URL.Path == "/app/installations/6/access_tokens":
+		s.mu.Lock()
+		s.nextToken++
+		tok := fmt.Sprintf("%s-%d", token, s.nextToken)
+		if s.activeTokens == nil {
+			s.activeTokens = make(map[string]bool)
+		}
+		s.activeTokens[tok] = true
+		s.mu.Unlock()
+		return jsonReply(201, fmt.Sprintf(`{"token":%q,"expires_at":%q,"permissions":{%s}}`,
+			tok, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), permissions)), nil
+	case req.Method == http.MethodGet && req.URL.Path == "/installation/repositories":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return jsonReply(200, fmt.Sprintf(`{"total_count":1,"repositories":[{"id":%d,"full_name":%q}]}`, s.repoID, s.fullName)), nil
+	case req.Method == http.MethodGet && req.URL.Path == repo:
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return jsonReply(200, fmt.Sprintf(`{"id":%d,"full_name":%q,"default_branch":%q}`, s.repoID, s.fullName, s.defaultBranch)), nil
+	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/git/ref/heads/"):
+		branch := strings.TrimPrefix(req.URL.Path, repo+"/git/ref/heads/")
+		s.mu.Lock()
+		sha, ok := s.refs[branch]
+		s.mu.Unlock()
+		if !ok {
+			return jsonReply(404, `{}`), nil
+		}
+		return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, sha)), nil
+	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/git/commits/"):
+		sha := strings.TrimPrefix(req.URL.Path, repo+"/git/commits/")
+		s.mu.Lock()
+		c, ok := s.commits[sha]
+		s.mu.Unlock()
+		if !ok {
+			return jsonReply(404, `{}`), nil
+		}
+		parents := make([]map[string]string, len(c.parents))
+		for i, p := range c.parents {
+			parents[i] = map[string]string{"sha": p}
+		}
+		b, _ := json.Marshal(map[string]any{"sha": c.sha, "tree": map[string]string{"sha": c.tree}, "parents": parents})
+		return jsonReply(200, string(b)), nil
+	case req.Method == http.MethodPost && req.URL.Path == repo+"/git/trees":
+		var body struct {
+			BaseTree string `json:"base_tree"`
+		}
+		_ = json.Unmarshal(rawBody, &body)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.treeCreates++
+		for _, c := range s.commits {
+			if len(c.parents) == 1 {
+				if p, ok := s.commits[c.parents[0]]; ok && p.tree == body.BaseTree {
+					return jsonReply(201, fmt.Sprintf(`{"sha":%q}`, c.tree)), nil
+				}
+			}
+		}
+		return jsonReply(422, `{}`), nil
+	case req.Method == http.MethodPost && req.URL.Path == repo+"/git/commits":
+		var body struct {
+			Tree    string   `json:"tree"`
+			Parents []string `json:"parents"`
+		}
+		_ = json.Unmarshal(rawBody, &body)
+		if onPostCommit != nil {
+			if err := onPostCommit(body.Tree, body.Parents); err != nil {
+				return nil, err
+			}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.commitCreates++
+		for _, c := range s.commits {
+			if c.tree == body.Tree && reflect.DeepEqual(c.parents, body.Parents) {
+				parents := make([]map[string]string, len(c.parents))
+				for i, p := range c.parents {
+					parents[i] = map[string]string{"sha": p}
+				}
+				b, _ := json.Marshal(map[string]any{"sha": c.sha, "tree": map[string]string{"sha": c.tree}, "parents": parents})
+				return jsonReply(201, string(b)), nil
+			}
+		}
+		return jsonReply(422, `{}`), nil
+	case req.Method == http.MethodPost && req.URL.Path == repo+"/git/refs":
+		var body struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		}
+		_ = json.Unmarshal(rawBody, &body)
+		branch := strings.TrimPrefix(body.Ref, "refs/heads/")
+		if onPostRef != nil {
+			if err := onPostRef(body.Ref, body.SHA); err != nil {
+				return nil, err
+			}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.refCreates++
+		if _, exists := s.refs[branch]; exists {
+			return jsonReply(422, `{}`), nil
+		}
+		s.refs[branch] = body.SHA
+		return jsonReply(201, fmt.Sprintf(`{"ref":%q,"object":{"type":"commit","sha":%q}}`, body.Ref, body.SHA)), nil
+	case req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, repo+"/git/refs/heads/"):
+		branch := strings.TrimPrefix(req.URL.Path, repo+"/git/refs/heads/")
+		var body struct {
+			SHA   string `json:"sha"`
+			Force *bool  `json:"force"`
+		}
+		if err := json.Unmarshal(rawBody, &body); err != nil || body.Force == nil || *body.Force {
+			t.Fatalf("PATCH ref must explicitly pass force=false: %s", rawBody)
+		}
+		if onPatchRef != nil {
+			if err := onPatchRef(branch, body.SHA); err != nil {
+				return nil, err
+			}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.refUpdates++
+		cur, ok := s.refs[branch]
+		if !ok {
+			return jsonReply(422, `{}`), nil
+		}
+		next, exists := s.commits[body.SHA]
+		if !exists || len(next.parents) != 1 || next.parents[0] != cur {
+			return jsonReply(422, `{"message":"Update is not a fast forward"}`), nil
+		}
+		s.refs[branch] = body.SHA
+		for num, pr := range s.prs {
+			if pr.State == "open" && pr.Head.Ref == branch {
+				pr.Head.SHA = body.SHA
+				s.prs[num] = pr
+			}
+		}
+		return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, body.SHA)), nil
+	case req.Method == http.MethodPost && req.URL.Path == repo+"/pulls":
+		var body struct {
+			Head  string `json:"head"`
+			Base  string `json:"base"`
+			Draft bool   `json:"draft"`
+		}
+		_ = json.Unmarshal(rawBody, &body)
+		if !body.Draft {
+			t.Fatal("POST /pulls must always create a draft PR")
+		}
+		if onPostPR != nil {
+			if err := onPostPR(body.Head, body.Base); err != nil {
+				return nil, err
+			}
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.prCreates++
+		s.nextPR++
+		pr := s.newPullRequest(s.nextPR, "open", true, body.Head, s.refs[body.Head], body.Base, s.refs[body.Base])
+		s.prs[pr.Number] = pr
+		b, _ := json.Marshal(pr)
+		return jsonReply(201, string(b)), nil
+	case req.Method == http.MethodGet && req.URL.Path == repo+"/pulls":
+		headQ := req.URL.Query().Get("head")
+		baseQ := req.URL.Query().Get("base")
+		stateQ := req.URL.Query().Get("state")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		owner, _, _ := strings.Cut(s.fullName, "/")
+		var matches []pullRequestResponse
+		for _, pr := range s.prs {
+			if (stateQ == "" || stateQ == "all" || pr.State == stateQ) &&
+				(headQ == "" || owner+":"+pr.Head.Ref == headQ) &&
+				(baseQ == "" || pr.Base.Ref == baseQ) {
+				matches = append(matches, pr)
+			}
+		}
+		b, _ := json.Marshal(matches)
+		return jsonReply(200, string(b)), nil
+	case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/pulls/"):
+		var num int64
+		_, _ = fmt.Sscanf(strings.TrimPrefix(req.URL.Path, repo+"/pulls/"), "%d", &num)
+		s.mu.Lock()
+		pr, ok := s.prs[num]
+		s.mu.Unlock()
+		if !ok {
+			return jsonReply(404, `{}`), nil
+		}
+		b, _ := json.Marshal(pr)
+		return jsonReply(200, string(b)), nil
+	case req.Method == http.MethodDelete && req.URL.Path == "/installation/token":
+		s.mu.Lock()
+		delete(s.activeTokens, auth)
+		s.mu.Unlock()
+		return jsonReply(204, ""), nil
+	default:
+		t.Fatalf("unexpected synthetic GitHub call: %s %s", req.Method, req.URL.Path)
+		return nil, nil
+	}
+}
+
+func (s *syntheticRepoState) newAPI(t *testing.T, key *rsa.PrivateKey) githubAPI {
+	t.Helper()
 	api := newGitHubAPI()
 	api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
-		var rawBody []byte
-		if req.Body != nil {
-			rawBody, _ = io.ReadAll(req.Body)
-			req.Body = io.NopCloser(strings.NewReader(string(rawBody)))
-		}
-		assertNoForbiddenOperation(t, req.Method, req.URL.Path, rawBody)
-
-		auth := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
-		if req.URL.Path == "/app" || req.URL.Path == repo+"/installation" || req.URL.Path == "/app/installations/6/access_tokens" {
-			checkJWT(t, auth, &key.PublicKey)
-		} else if auth != token {
-			t.Fatal("request did not use scoped installation token")
-		}
-		switch {
-		case req.Method == http.MethodGet && req.URL.Path == "/app":
-			return jsonReply(200, `{"id":5,"permissions":{`+permissions+`}}`), nil
-		case req.Method == http.MethodGet && req.URL.Path == repo+"/installation":
-			return jsonReply(200, `{"id":6,"app_id":5,"repository_selection":"selected","permissions":{`+permissions+`}}`), nil
-		case req.Method == http.MethodPost && req.URL.Path == "/app/installations/6/access_tokens":
-			return jsonReply(201, fmt.Sprintf(`{"token":%q,"expires_at":%q,"permissions":{%s}}`,
-				token, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), permissions)), nil
-		case req.Method == http.MethodGet && req.URL.Path == "/installation/repositories":
-			return jsonReply(200, fmt.Sprintf(`{"total_count":1,"repositories":[{"id":%d,"full_name":%q}]}`, s.repoID, s.fullName)), nil
-		case req.Method == http.MethodGet && req.URL.Path == repo:
-			return jsonReply(200, fmt.Sprintf(`{"id":%d,"full_name":%q,"default_branch":%q}`, s.repoID, s.fullName, s.defaultBranch)), nil
-		case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/git/ref/heads/"):
-			branch := strings.TrimPrefix(req.URL.Path, repo+"/git/ref/heads/")
-			sha, ok := s.refs[branch]
-			if !ok {
-				return jsonReply(404, `{}`), nil
-			}
-			return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, sha)), nil
-		case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/git/commits/"):
-			sha := strings.TrimPrefix(req.URL.Path, repo+"/git/commits/")
-			c, ok := s.commits[sha]
-			if !ok {
-				return jsonReply(404, `{}`), nil
-			}
-			parents := make([]map[string]string, len(c.parents))
-			for i, p := range c.parents {
-				parents[i] = map[string]string{"sha": p}
-			}
-			b, _ := json.Marshal(map[string]any{"sha": c.sha, "tree": map[string]string{"sha": c.tree}, "parents": parents})
-			return jsonReply(200, string(b)), nil
-		case req.Method == http.MethodPost && req.URL.Path == repo+"/git/trees":
-			var body struct {
-				BaseTree string `json:"base_tree"`
-			}
-			_ = json.Unmarshal(rawBody, &body)
-			// Return the pre-registered result tree matching this base_tree.
-			for _, c := range s.commits {
-				if len(c.parents) == 1 {
-					if p, ok := s.commits[c.parents[0]]; ok && p.tree == body.BaseTree {
-						return jsonReply(201, fmt.Sprintf(`{"sha":%q}`, c.tree)), nil
-					}
-				}
-			}
-			return jsonReply(422, `{}`), nil
-		case req.Method == http.MethodPost && req.URL.Path == repo+"/git/commits":
-			var body struct {
-				Tree    string   `json:"tree"`
-				Parents []string `json:"parents"`
-			}
-			_ = json.Unmarshal(rawBody, &body)
-			for _, c := range s.commits {
-				if c.tree == body.Tree && reflect.DeepEqual(c.parents, body.Parents) {
-					parents := make([]map[string]string, len(c.parents))
-					for i, p := range c.parents {
-						parents[i] = map[string]string{"sha": p}
-					}
-					b, _ := json.Marshal(map[string]any{"sha": c.sha, "tree": map[string]string{"sha": c.tree}, "parents": parents})
-					return jsonReply(201, string(b)), nil
-				}
-			}
-			return jsonReply(422, `{}`), nil
-		case req.Method == http.MethodPost && req.URL.Path == repo+"/git/refs":
-			var body struct {
-				Ref string `json:"ref"`
-				SHA string `json:"sha"`
-			}
-			_ = json.Unmarshal(rawBody, &body)
-			branch := strings.TrimPrefix(body.Ref, "refs/heads/")
-			if s.onPostRef != nil {
-				if err := s.onPostRef(body.Ref, body.SHA); err != nil {
-					return nil, err
-				}
-			}
-			if _, exists := s.refs[branch]; exists {
-				return jsonReply(422, `{}`), nil
-			}
-			s.refs[branch] = body.SHA
-			return jsonReply(201, fmt.Sprintf(`{"ref":%q,"object":{"type":"commit","sha":%q}}`, body.Ref, body.SHA)), nil
-		case req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, repo+"/git/refs/heads/"):
-			branch := strings.TrimPrefix(req.URL.Path, repo+"/git/refs/heads/")
-			var body struct {
-				SHA   string `json:"sha"`
-				Force *bool  `json:"force"`
-			}
-			if err := json.Unmarshal(rawBody, &body); err != nil || body.Force == nil || *body.Force {
-				t.Fatalf("PATCH ref must explicitly pass force=false: %s", rawBody)
-			}
-			if s.onPatchRef != nil {
-				if err := s.onPatchRef(branch, body.SHA); err != nil {
-					return nil, err
-				}
-			}
-			cur, ok := s.refs[branch]
-			if !ok {
-				return jsonReply(422, `{}`), nil
-			}
-			// Enforce fast-forward: current tip must be an ancestor of body.SHA.
-			next, exists := s.commits[body.SHA]
-			if !exists || len(next.parents) != 1 || next.parents[0] != cur {
-				return jsonReply(422, `{"message":"Update is not a fast forward"}`), nil
-			}
-			s.refs[branch] = body.SHA
-			// Update any open PR head SHA for this branch (matching GitHub behavior).
-			for num, pr := range s.prs {
-				if pr.State == "open" && pr.Head.Ref == branch {
-					pr.Head.SHA = body.SHA
-					s.prs[num] = pr
-				}
-			}
-			return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, body.SHA)), nil
-		case req.Method == http.MethodPost && req.URL.Path == repo+"/pulls":
-			var body struct {
-				Head  string `json:"head"`
-				Base  string `json:"base"`
-				Draft bool   `json:"draft"`
-			}
-			_ = json.Unmarshal(rawBody, &body)
-			if !body.Draft {
-				t.Fatal("POST /pulls must always create a draft PR")
-			}
-			if s.onPostPR != nil {
-				if err := s.onPostPR(body.Head, body.Base); err != nil {
-					return nil, err
-				}
-			}
-			s.nextPR++
-			pr := pullRequestResponse{Number: s.nextPR, State: "open", Draft: true}
-			pr.Head.Ref = body.Head
-			pr.Head.SHA = s.refs[body.Head]
-			pr.Base.Ref = body.Base
-			pr.Base.SHA = s.refs[body.Base]
-			s.prs[pr.Number] = pr
-			b, _ := json.Marshal(pr)
-			return jsonReply(201, string(b)), nil
-		case req.Method == http.MethodGet && req.URL.Path == repo+"/pulls":
-			headQ := req.URL.Query().Get("head")
-			baseQ := req.URL.Query().Get("base")
-			stateQ := req.URL.Query().Get("state")
-			owner, _, _ := strings.Cut(s.fullName, "/")
-			var matches []pullRequestResponse
-			for _, pr := range s.prs {
-				if (stateQ == "" || pr.State == stateQ) &&
-					(headQ == "" || owner+":"+pr.Head.Ref == headQ) &&
-					(baseQ == "" || pr.Base.Ref == baseQ) {
-					matches = append(matches, pr)
-				}
-			}
-			b, _ := json.Marshal(matches)
-			return jsonReply(200, string(b)), nil
-		case req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, repo+"/pulls/"):
-			var num int64
-			_, _ = fmt.Sscanf(strings.TrimPrefix(req.URL.Path, repo+"/pulls/"), "%d", &num)
-			pr, ok := s.prs[num]
-			if !ok {
-				return jsonReply(404, `{}`), nil
-			}
-			b, _ := json.Marshal(pr)
-			return jsonReply(200, string(b)), nil
-		case req.Method == http.MethodDelete && req.URL.Path == "/installation/token":
-			return jsonReply(204, ""), nil
-		default:
-			t.Fatalf("unexpected synthetic GitHub call: %s %s", req.Method, req.URL.Path)
-			return nil, nil
-		}
+		return s.handleRequest(t, key, req)
 	})
 	return api
+}
+
+func (s *syntheticRepoState) newHTTPServer(t *testing.T, key *rsa.PrivateKey) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := s.handleRequest(t, key, r)
+		if err != nil {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
 }
 
 // linearRepoFixture creates a real local Git repo with a 3-commit linear chain
@@ -1178,10 +1296,9 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-after-pr")
 		st.onPostPR = func(head, baseRef string) error {
 			// Server creates draft PR #7, then response is dropped.
-			pr := pullRequestResponse{Number: 7, State: "open", Draft: true}
-			pr.Head.Ref, pr.Head.SHA = head, st.refs[head]
-			pr.Base.Ref, pr.Base.SHA = baseRef, st.refs[baseRef]
-			st.prs[7] = pr
+			st.mu.Lock()
+			st.prs[7] = st.newPullRequest(7, "open", true, head, st.refs[head], baseRef, st.refs[baseRef])
+			st.mu.Unlock()
 			return io.ErrUnexpectedEOF
 		}
 		if _, err := api.publish(t.Context(), git, Request{
@@ -1267,10 +1384,9 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 	t.Run("interrupted with non-draft existing PR refuses adoption", func(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-nondraft-pr")
 		st.onPostPR = func(head, baseRef string) error {
-			pr := pullRequestResponse{Number: 12, State: "open", Draft: false}
-			pr.Head.Ref, pr.Head.SHA = head, st.refs[head]
-			pr.Base.Ref, pr.Base.SHA = baseRef, st.refs[baseRef]
-			st.prs[12] = pr
+			st.mu.Lock()
+			st.prs[12] = st.newPullRequest(12, "open", false, head, st.refs[head], baseRef, st.refs[baseRef])
+			st.mu.Unlock()
 			return errors.New("dropped")
 		}
 		if _, err := api.publish(t.Context(), git, Request{
@@ -1286,6 +1402,744 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 			AppID: 5, InstallationID: 6, KeyDir: keyDir,
 		}); err == nil {
 			t.Fatal("reconciliation adopted a non-draft pull request")
+		}
+	})
+}
+
+func TestExistingPRVerifiedBeforeBranchMutation(t *testing.T) {
+	git, source, b0, c1, c2, _, p1, p2, _, trees := linearRepoFixture(t)
+	files := evalTempSecretsDir(t)
+	keyDir := filepath.Join(files, "github-app")
+	key := enrollFixtureKey(t, keyDir)
+
+	p1Path := filepath.Join(files, "p1.patch")
+	p2Path := filepath.Join(files, "p2.patch")
+	if err := os.WriteFile(p1Path, []byte(p1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2Path, []byte(p2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p1Sum, p2Sum := patchDigest(p1), patchDigest(p2)
+
+	setupPublishedTask := func(t *testing.T, taskID string) (string, *syntheticRepoState, githubAPI) {
+		t.Helper()
+		recPath := filepath.Join(privateTaskDir(t), "task.json")
+		a, err := NewTaskAssignment(taskID, "owner/repo", 7, "main", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recPath, a); err != nil {
+			t.Fatal(err)
+		}
+		st := &syntheticRepoState{
+			repoID: 7, fullName: "owner/repo", defaultBranch: "main",
+			refs: map[string]string{"main": b0},
+			commits: map[string]syntheticCommit{
+				b0: {sha: b0, tree: trees["b0"]},
+				c1: {sha: c1, tree: trees["c1"], parents: []string{b0}},
+				c2: {sha: c2, tree: trees["c2"], parents: []string{c1}},
+			},
+			prs: make(map[int64]pullRequestResponse),
+		}
+		api := st.newAPI(t, key)
+		res, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil || res.Commit != c1 || res.PullRequest != 1 {
+			t.Fatalf("initial publish failed: res=%+v err=%v", res, err)
+		}
+		// Reset write counters after initial publish so we can verify zero writes on refusal.
+		st.mu.Lock()
+		st.treeCreates, st.commitCreates, st.refCreates, st.refUpdates, st.prCreates = 0, 0, 0, 0, 0
+		st.mu.Unlock()
+		return recPath, st, api
+	}
+
+	mergedAt := "2026-12-05T10:00:00Z"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*pullRequestResponse)
+	}{
+		{name: "marked ready for review", mutate: func(pr *pullRequestResponse) { pr.Draft = false }},
+		{name: "closed", mutate: func(pr *pullRequestResponse) { pr.State = "closed" }},
+		{name: "merged", mutate: func(pr *pullRequestResponse) {
+			pr.State = "closed"
+			pr.Draft = false
+			pr.Merged = true
+			pr.MergedAt = &mergedAt
+		}},
+		{name: "retargeted to different base branch", mutate: func(pr *pullRequestResponse) { pr.Base.Ref = "release/other" }},
+		{name: "wrong head repository ID", mutate: func(pr *pullRequestResponse) { pr.Head.Repo = &pullRequestRepo{ID: 999, FullName: "owner/repo"} }},
+		{name: "deleted head repository", mutate: func(pr *pullRequestResponse) { pr.Head.Repo = nil }},
+		{name: "wrong base repository full_name", mutate: func(pr *pullRequestResponse) { pr.Base.Repo = &pullRequestRepo{ID: 7, FullName: "other/repo"} }},
+		{name: "wrong head branch ref", mutate: func(pr *pullRequestResponse) { pr.Head.Ref = "basecamp/other" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recPath, st, api := setupPublishedTask(t, "pr-check")
+			st.mu.Lock()
+			pr := st.prs[1]
+			tc.mutate(&pr)
+			st.prs[1] = pr
+			st.mu.Unlock()
+
+			_, err := api.publish(t.Context(), git, Request{
+				Source: source, TaskRecordPath: recPath, PatchFile: p2Path, PatchSHA256: p2Sum,
+				AppID: 5, InstallationID: 6, KeyDir: keyDir,
+			})
+			if err == nil {
+				t.Fatalf("expected refusal when existing PR is %s", tc.name)
+			}
+			st.mu.Lock()
+			gotRef := st.refs["basecamp/pr-check"]
+			treesWritten, commitsWritten, refsCreated, refsUpdated, prsCreated := st.treeCreates, st.commitCreates, st.refCreates, st.refUpdates, st.prCreates
+			st.mu.Unlock()
+			if gotRef != c1 {
+				t.Fatalf("branch was mutated despite %s PR: ref=%s want=%s", tc.name, gotRef, c1)
+			}
+			if treesWritten != 0 || commitsWritten != 0 || refsCreated != 0 || refsUpdated != 0 || prsCreated != 0 {
+				t.Fatalf("expected zero remote writes when existing PR is %s, got trees=%d commits=%d refCreates=%d refUpdates=%d prCreates=%d",
+					tc.name, treesWritten, commitsWritten, refsCreated, refsUpdated, prsCreated)
+			}
+			rec, loadErr := LoadTaskRecord(recPath)
+			if loadErr != nil || rec.LastPublishedCommit != c1 || rec.PullRequest != 1 || rec.PendingIntent != nil {
+				t.Fatalf("task record should remain clean after pre-mutation refusal: rec=%+v err=%v", rec, loadErr)
+			}
+		})
+	}
+
+	t.Run("PR marked ready during commit upload stops before PATCH", func(t *testing.T) {
+		recPath, st, api := setupPublishedTask(t, "pr-midflight")
+		st.onPostCommit = func(_ string, _ []string) error {
+			st.mu.Lock()
+			pr := st.prs[1]
+			pr.Draft = false
+			st.prs[1] = pr
+			st.mu.Unlock()
+			return nil
+		}
+		_, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recPath, PatchFile: p2Path, PatchSHA256: p2Sum,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err == nil {
+			t.Fatal("expected refusal when PR became ready for review before PATCH")
+		}
+		st.mu.Lock()
+		gotRef, refsUpdated := st.refs["basecamp/pr-midflight"], st.refUpdates
+		st.mu.Unlock()
+		if gotRef != c1 || refsUpdated != 0 {
+			t.Fatalf("expected zero branch mutations when PR changed before PATCH, got ref=%s updates=%d", gotRef, refsUpdated)
+		}
+		// Reconciliation sees remote branch still at c1 and clears the unapplied PendingIntent.
+		st.onPostCommit = nil
+		res, recErr := api.publish(t.Context(), git, Request{
+			TaskRecordPath: recPath, ReconcileOnly: true,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if recErr != nil || res.Commit != c1 || res.PullRequest != 1 {
+			t.Fatalf("reconcile after unapplied pre-PATCH refusal failed: res=%+v err=%v", res, recErr)
+		}
+		rec, loadErr := LoadTaskRecord(recPath)
+		if loadErr != nil || rec.PendingIntent != nil || rec.LastPublishedCommit != c1 {
+			t.Fatalf("expected cleared PendingIntent after reconcile: rec=%+v err=%v", rec, loadErr)
+		}
+	})
+
+	t.Run("reconcile refuses duplicate PR when earlier PR was closed or retargeted", func(t *testing.T) {
+		for _, sub := range []struct {
+			name string
+			mod  func(*pullRequestResponse)
+		}{
+			{"closed", func(pr *pullRequestResponse) { pr.State = "closed" }},
+			{"retargeted", func(pr *pullRequestResponse) { pr.Base.Ref = "release/other" }},
+		} {
+			t.Run(sub.name, func(t *testing.T) {
+				recPath := filepath.Join(privateTaskDir(t), "task.json")
+				a, err := NewTaskAssignment("rec-"+sub.name, "owner/repo", 7, "main", b0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := CreateTaskRecord(recPath, a); err != nil {
+					t.Fatal(err)
+				}
+				st := &syntheticRepoState{
+					repoID: 7, fullName: "owner/repo", defaultBranch: "main",
+					refs: map[string]string{"main": b0},
+					commits: map[string]syntheticCommit{
+						b0: {sha: b0, tree: trees["b0"]},
+						c1: {sha: c1, tree: trees["c1"], parents: []string{b0}},
+					},
+					prs: make(map[int64]pullRequestResponse),
+				}
+				st.onPostPR = func(head, baseRef string) error {
+					st.mu.Lock()
+					pr := st.newPullRequest(7, "open", true, head, st.refs[head], baseRef, st.refs[baseRef])
+					sub.mod(&pr)
+					st.prs[7] = pr
+					st.mu.Unlock()
+					return io.ErrUnexpectedEOF
+				}
+				api := st.newAPI(t, key)
+				if _, err := api.publish(t.Context(), git, Request{
+					Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+					AppID: 5, InstallationID: 6, KeyDir: keyDir,
+				}); err == nil {
+					t.Fatal("expected dropped POST /pulls failure")
+				}
+				st.onPostPR = nil
+				if _, err := api.publish(t.Context(), git, Request{
+					TaskRecordPath: recPath, ReconcileOnly: true,
+					AppID: 5, InstallationID: 6, KeyDir: keyDir,
+				}); err == nil {
+					t.Fatalf("expected reconciliation to refuse %s existing PR without opening duplicate", sub.name)
+				}
+				st.mu.Lock()
+				prCount := len(st.prs)
+				st.mu.Unlock()
+				if prCount != 1 {
+					t.Fatalf("expected zero duplicate PRs created, got %d PRs", prCount)
+				}
+			})
+		}
+	})
+}
+
+func TestPublishSubprocessHelper(t *testing.T) {
+	endpoint := os.Getenv("BASECAMP_TEST_PUBLISH_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("helper test invoked only by cross-process serialization tests")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatalf("parse endpoint: %v", err)
+	}
+	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport.Proxy = nil
+	api := newGitHubAPI()
+	api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		if cloned.URL.Scheme == "https" && cloned.URL.Host == "api.github.com" {
+			cloned.URL.Scheme = u.Scheme
+			cloned.URL.Host = u.Host
+			cloned.Host = u.Host
+		}
+		return baseTransport.RoundTrip(cloned)
+	})
+
+	req := Request{
+		Source:         os.Getenv("BASECAMP_TEST_SOURCE"),
+		TaskRecordPath: os.Getenv("BASECAMP_TEST_TASK_RECORD"),
+		PatchFile:      os.Getenv("BASECAMP_TEST_PATCH_FILE"),
+		PatchSHA256:    os.Getenv("BASECAMP_TEST_PATCH_SHA256"),
+		AppID:          5,
+		InstallationID: 6,
+		KeyDir:         os.Getenv("BASECAMP_TEST_KEY_DIR"),
+		ReconcileOnly:  os.Getenv("BASECAMP_TEST_RECONCILE") == "1",
+	}
+	gitBin := os.Getenv("BASECAMP_TEST_GIT")
+	res, err := api.publish(t.Context(), gitBin, req)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "PUBLISH_ERR: %v\n", err)
+		os.Exit(2)
+	}
+	fmt.Printf("PUBLISH_OK %s %s %d\n", res.Branch, res.Commit, res.PullRequest)
+}
+
+func TestPublishingTransactionSerializationAndCrashRecovery(t *testing.T) {
+	git, source, b0, c1, c2, _, p1, p2, _, trees := linearRepoFixture(t)
+	files := evalTempSecretsDir(t)
+	keyDir := filepath.Join(files, "github-app")
+	key := enrollFixtureKey(t, keyDir)
+
+	p1Path := filepath.Join(files, "p1.patch")
+	p2Path := filepath.Join(files, "p2.patch")
+	if err := os.WriteFile(p1Path, []byte(p1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2Path, []byte(p2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p1Sum, p2Sum := patchDigest(p1), patchDigest(p2)
+
+	startChild := func(endpoint, taskRecord, patchFile, patchSum string, reconcile bool) (*exec.Cmd, *bytes.Buffer) {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPublishSubprocessHelper$")
+		env := append(os.Environ(),
+			"BASECAMP_TEST_PUBLISH_ENDPOINT="+endpoint,
+			"BASECAMP_TEST_GIT="+git,
+			"BASECAMP_TEST_KEY_DIR="+keyDir,
+			"BASECAMP_TEST_TASK_RECORD="+taskRecord,
+		)
+		if reconcile {
+			env = append(env, "BASECAMP_TEST_RECONCILE=1")
+		} else {
+			env = append(env,
+				"BASECAMP_TEST_SOURCE="+source,
+				"BASECAMP_TEST_PATCH_FILE="+patchFile,
+				"BASECAMP_TEST_PATCH_SHA256="+patchSum,
+			)
+		}
+		cmd.Env = env
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start child publisher: %v", err)
+		}
+		return cmd, &out
+	}
+
+	newState := func() *syntheticRepoState {
+		return &syntheticRepoState{
+			repoID: 7, fullName: "owner/repo", defaultBranch: "main",
+			refs: map[string]string{"main": b0},
+			commits: map[string]syntheticCommit{
+				b0: {sha: b0, tree: trees["b0"]},
+				c1: {sha: c1, tree: trees["c1"], parents: []string{b0}},
+				c2: {sha: c2, tree: trees["c2"], parents: []string{c1}},
+			},
+			prs: make(map[int64]pullRequestResponse),
+		}
+	}
+
+	t.Run("concurrent publisher processes for the same task serialize cleanly", func(t *testing.T) {
+		recPath := filepath.Join(privateTaskDir(t), "task-same.json")
+		a, err := NewTaskAssignment("same-task", "owner/repo", 7, "main", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recPath, a); err != nil {
+			t.Fatal(err)
+		}
+		st := newState()
+		enteredPostRef := make(chan struct{})
+		releasePostRef := make(chan struct{})
+		var appCalls atomic.Int32
+		st.onGetApp = func() { appCalls.Add(1) }
+		st.onPostRef = func(_, _ string) error {
+			close(enteredPostRef)
+			<-releasePostRef
+			return nil
+		}
+		srv := st.newHTTPServer(t, key)
+		defer srv.Close()
+
+		// Process 1 publishes p1 (b0 -> c1) and pauses inside POST /git/refs while holding task lock.
+		cmd1, out1 := startChild(srv.URL, recPath, p1Path, p1Sum, false)
+		select {
+		case <-enteredPostRef:
+		case <-time.After(10 * time.Second):
+			_ = cmd1.Process.Kill()
+			t.Fatalf("child 1 did not reach POST /git/refs: %s", out1.String())
+		}
+
+		// Confirm PendingIntent is persisted by Process 1 before Process 2 starts.
+		midRec, err := LoadTaskRecord(recPath)
+		if err != nil || midRec.PendingIntent == nil || midRec.PendingIntent.CommitSHA != c1 {
+			close(releasePostRef)
+			_ = cmd1.Wait()
+			t.Fatalf("expected persisted PendingIntent from child 1: rec=%+v err=%v", midRec, err)
+		}
+		callsBeforeProc2 := appCalls.Load()
+
+		// Process 2 attempts to publish p2 (c1 -> c2) concurrently for the SAME task.
+		cmd2, out2 := startChild(srv.URL, recPath, p2Path, p2Sum, false)
+		time.Sleep(150 * time.Millisecond)
+
+		// While Process 1 holds the per-task lock, Process 2 must not enter remote validation or overwrite PendingIntent.
+		if got := appCalls.Load(); got != callsBeforeProc2 {
+			close(releasePostRef)
+			_ = cmd1.Wait()
+			_ = cmd2.Wait()
+			t.Fatalf("concurrent publisher entered GitHub API while task lock was held: appCalls=%d want=%d", got, callsBeforeProc2)
+		}
+		midRec2, err := LoadTaskRecord(recPath)
+		if err != nil || !reflect.DeepEqual(midRec2, midRec) {
+			close(releasePostRef)
+			_ = cmd1.Wait()
+			_ = cmd2.Wait()
+			t.Fatalf("concurrent publisher modified task record while lock was held: got=%+v want=%+v err=%v", midRec2, midRec, err)
+		}
+
+		// Release Process 1; Process 1 finishes c1 + PR #1, then Process 2 acquires the lock,
+		// reads LastPublishedCommit=c1 + PR #1, and appends c2 linearly without duplicating the PR.
+		close(releasePostRef)
+		if err := cmd1.Wait(); err != nil {
+			t.Fatalf("child 1 failed: %v\n%s", err, out1.String())
+		}
+		if err := cmd2.Wait(); err != nil {
+			t.Fatalf("child 2 failed: %v\n%s", err, out2.String())
+		}
+
+		finalRec, err := LoadTaskRecord(recPath)
+		if err != nil || finalRec.LastPublishedCommit != c2 || !reflect.DeepEqual(finalRec.PublishedCommits, []string{c1, c2}) ||
+			finalRec.PullRequest != 1 || finalRec.PendingIntent != nil {
+			t.Fatalf("unexpected final task record after serialized concurrent publishers: rec=%+v err=%v", finalRec, err)
+		}
+		st.mu.Lock()
+		prCount, gotRef := len(st.prs), st.refs["basecamp/same-task"]
+		st.mu.Unlock()
+		if prCount != 1 || gotRef != c2 {
+			t.Fatalf("unexpected remote state after serialized publishers: prs=%d ref=%s", prCount, gotRef)
+		}
+	})
+
+	t.Run("concurrent publishing and reconciliation serialize without overwriting intent", func(t *testing.T) {
+		recPath := filepath.Join(privateTaskDir(t), "task-pub-rec.json")
+		a, err := NewTaskAssignment("pub-rec", "owner/repo", 7, "main", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recPath, a); err != nil {
+			t.Fatal(err)
+		}
+		st := newState()
+		enteredPostPR := make(chan struct{})
+		releasePostPR := make(chan struct{})
+		var appCalls atomic.Int32
+		st.onGetApp = func() { appCalls.Add(1) }
+		st.onPostPR = func(_, _ string) error {
+			close(enteredPostPR)
+			<-releasePostPR
+			return nil
+		}
+		srv := st.newHTTPServer(t, key)
+		defer srv.Close()
+
+		cmdPub, outPub := startChild(srv.URL, recPath, p1Path, p1Sum, false)
+		select {
+		case <-enteredPostPR:
+		case <-time.After(10 * time.Second):
+			_ = cmdPub.Process.Kill()
+			t.Fatalf("publisher child did not reach POST /pulls: %s", outPub.String())
+		}
+		callsBeforeRec := appCalls.Load()
+
+		// Start concurrent reconciler subprocess for the SAME task.
+		cmdRec, outRec := startChild(srv.URL, recPath, "", "", true)
+		time.Sleep(150 * time.Millisecond)
+
+		if got := appCalls.Load(); got != callsBeforeRec {
+			close(releasePostPR)
+			_ = cmdPub.Wait()
+			_ = cmdRec.Wait()
+			t.Fatalf("reconciler entered GitHub API while publisher held task lock: appCalls=%d want=%d", got, callsBeforeRec)
+		}
+
+		close(releasePostPR)
+		if err := cmdPub.Wait(); err != nil {
+			t.Fatalf("publisher child failed: %v\n%s", err, outPub.String())
+		}
+		if err := cmdRec.Wait(); err != nil {
+			t.Fatalf("reconciler child failed: %v\n%s", err, outRec.String())
+		}
+		if !strings.Contains(outRec.String(), fmt.Sprintf("PUBLISH_OK basecamp/pub-rec %s 1", c1)) {
+			t.Fatalf("unexpected reconciler output: %s", outRec.String())
+		}
+		st.mu.Lock()
+		prCount := len(st.prs)
+		st.mu.Unlock()
+		if prCount != 1 {
+			t.Fatalf("expected exactly 1 PR, got %d", prCount)
+		}
+	})
+
+	t.Run("SIGKILL while holding task lock releases flock for safe recovery", func(t *testing.T) {
+		for _, refLanded := range []bool{true, false} {
+			name := "ref_not_landed"
+			if refLanded {
+				name = "ref_landed"
+			}
+			t.Run(name, func(t *testing.T) {
+				taskDir := privateTaskDir(t)
+				recPath := filepath.Join(taskDir, "task-kill.json")
+				a, err := NewTaskAssignment("kill-"+strings.ReplaceAll(name, "_", "-"), "owner/repo", 7, "main", b0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := CreateTaskRecord(recPath, a); err != nil {
+					t.Fatal(err)
+				}
+				// Plant a stale temp file for this task to confirm lock recovery cleans it up.
+				staleTmp := filepath.Join(taskDir, ".task-kill.json-deadbeef.tmp")
+				if err := os.WriteFile(staleTmp, []byte("partial"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				st := newState()
+				readyToKill := make(chan struct{})
+				unblockServer := make(chan struct{})
+				st.onPostRef = func(ref, sha string) error {
+					if refLanded {
+						st.mu.Lock()
+						st.refs[strings.TrimPrefix(ref, "refs/heads/")] = sha
+						st.mu.Unlock()
+					}
+					close(readyToKill)
+					<-unblockServer
+					return io.ErrUnexpectedEOF
+				}
+				srv := st.newHTTPServer(t, key)
+				defer srv.Close()
+
+				cmdKill, outKill := startChild(srv.URL, recPath, p1Path, p1Sum, false)
+				select {
+				case <-readyToKill:
+				case <-time.After(10 * time.Second):
+					close(unblockServer)
+					_ = cmdKill.Process.Kill()
+					t.Fatalf("child did not reach kill point: %s", outKill.String())
+				}
+
+				// Abruptly terminate the publisher while it holds the per-task OS flock.
+				if err := cmdKill.Process.Kill(); err != nil {
+					close(unblockServer)
+					t.Fatalf("SIGKILL child: %v", err)
+				}
+				_ = cmdKill.Wait()
+				close(unblockServer)
+
+				st.mu.Lock()
+				st.onPostRef = nil
+				st.mu.Unlock()
+
+				// Confirm PendingIntent remained durable on disk after SIGKILL.
+				afterKill, err := LoadTaskRecord(recPath)
+				if err != nil || afterKill.PendingIntent == nil || afterKill.PendingIntent.Phase != IntentRefWrite {
+					t.Fatalf("expected durable IntentRefWrite after SIGKILL: rec=%+v err=%v", afterKill, err)
+				}
+
+				// Fresh reconciler process must acquire the released flock cleanly and recover safely.
+				cmdRec, outRec := startChild(srv.URL, recPath, "", "", true)
+				if err := cmdRec.Wait(); err != nil {
+					t.Fatalf("recovery reconcile failed after SIGKILL: %v\n%s", err, outRec.String())
+				}
+				if _, err := os.Lstat(staleTmp); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected stale per-task temp file to be cleaned on recovery: %v", err)
+				}
+				recovered, err := LoadTaskRecord(recPath)
+				if err != nil || recovered.PendingIntent != nil {
+					t.Fatalf("expected PendingIntent cleared after recovery: rec=%+v err=%v", recovered, err)
+				}
+				if refLanded {
+					if recovered.LastPublishedCommit != c1 || recovered.PullRequest != 1 {
+						t.Fatalf("expected recovery to adopt landed commit and open PR #1: %+v", recovered)
+					}
+				} else {
+					if recovered.LastPublishedCommit != "" || recovered.PullRequest != 0 {
+						t.Fatalf("expected clean state when ref never landed: %+v", recovered)
+					}
+					// Subsequent publish must now succeed cleanly.
+					cmdRetry, outRetry := startChild(srv.URL, recPath, p1Path, p1Sum, false)
+					if err := cmdRetry.Wait(); err != nil {
+						t.Fatalf("retry after SIGKILL recovery failed: %v\n%s", err, outRetry.String())
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("independent tasks in the same directory do not serialize globally", func(t *testing.T) {
+		sharedDir := privateTaskDir(t)
+		recAlpha := filepath.Join(sharedDir, "task-alpha.json")
+		recBeta := filepath.Join(sharedDir, "task-beta.json")
+		aAlpha, err := NewTaskAssignment("alpha", "owner/repo", 7, "main", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		aBeta, err := NewTaskAssignment("beta", "owner/repo", 7, "main", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recAlpha, aAlpha); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recBeta, aBeta); err != nil {
+			t.Fatal(err)
+		}
+
+		st := newState()
+		alphaLocked := make(chan struct{})
+		releaseAlpha := make(chan struct{})
+		st.onPostRef = func(ref, _ string) error {
+			if ref == "refs/heads/basecamp/alpha" {
+				close(alphaLocked)
+				<-releaseAlpha
+			}
+			return nil
+		}
+		srv := st.newHTTPServer(t, key)
+		defer srv.Close()
+
+		// Start task-alpha and hold its lock mid-transaction.
+		cmdAlpha, outAlpha := startChild(srv.URL, recAlpha, p1Path, p1Sum, false)
+		select {
+		case <-alphaLocked:
+		case <-time.After(10 * time.Second):
+			_ = cmdAlpha.Process.Kill()
+			t.Fatalf("alpha did not reach POST /git/refs: %s", outAlpha.String())
+		}
+
+		// While alpha holds its lock, beta in the SAME directory must publish completely without waiting!
+		cmdBeta, outBeta := startChild(srv.URL, recBeta, p1Path, p1Sum, false)
+		betaDone := make(chan error, 1)
+		go func() { betaDone <- cmdBeta.Wait() }()
+		select {
+		case err := <-betaDone:
+			if err != nil {
+				close(releaseAlpha)
+				_ = cmdAlpha.Wait()
+				t.Fatalf("independent task beta failed while alpha held its lock: %v\n%s", err, outBeta.String())
+			}
+		case <-time.After(10 * time.Second):
+			close(releaseAlpha)
+			_ = cmdAlpha.Wait()
+			_ = cmdBeta.Process.Kill()
+			t.Fatalf("independent task beta blocked behind alpha (unnecessary global lock): %s", outBeta.String())
+		}
+
+		// Release alpha and verify both completed cleanly.
+		close(releaseAlpha)
+		if err := cmdAlpha.Wait(); err != nil {
+			t.Fatalf("alpha failed after release: %v\n%s", err, outAlpha.String())
+		}
+		for _, check := range []struct {
+			name, path string
+		}{{"alpha", recAlpha}, {"beta", recBeta}} {
+			rec, err := LoadTaskRecord(check.path)
+			if err != nil || rec.LastPublishedCommit != c1 || rec.PullRequest == 0 || rec.PendingIntent != nil {
+				t.Fatalf("unexpected final record for %s: rec=%+v err=%v", check.name, rec, err)
+			}
+		}
+	})
+}
+
+func TestDefaultBranchResolutionAndExplicitTargetSelection(t *testing.T) {
+	git, source, b0, c1, c2, _, p1, p2, _, trees := linearRepoFixture(t)
+	files := evalTempSecretsDir(t)
+	keyDir := filepath.Join(files, "github-app")
+	key := enrollFixtureKey(t, keyDir)
+
+	p1Path := filepath.Join(files, "p1.patch")
+	p2Path := filepath.Join(files, "p2.patch")
+	if err := os.WriteFile(p1Path, []byte(p1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2Path, []byte(p2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p1Sum, p2Sum := patchDigest(p1), patchDigest(p2)
+
+	t.Run("non-main default branch resolved without assuming main", func(t *testing.T) {
+		// Repository has default_branch="trunk" and NO "main" branch at all.
+		st := &syntheticRepoState{
+			repoID: 7, fullName: "owner/repo", defaultBranch: "trunk",
+			refs: map[string]string{"trunk": b0},
+			commits: map[string]syntheticCommit{
+				b0: {sha: b0, tree: trees["b0"]},
+				c1: {sha: c1, tree: trees["c1"], parents: []string{b0}},
+				c2: {sha: c2, tree: trees["c2"], parents: []string{c1}},
+			},
+			prs: make(map[int64]pullRequestResponse),
+		}
+		api := st.newAPI(t, key)
+
+		// 1. ResolveDefaultBranch returns "trunk".
+		resolved, err := api.resolveDefaultBranch(t.Context(), Request{
+			Repository: "owner/repo", RepositoryID: 7,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil || resolved != "trunk" {
+			t.Fatalf("resolveDefaultBranch: got (%q, %v), want (%q, nil)", resolved, err, "trunk")
+		}
+
+		// 2. verifyOnly with empty TargetBranch resolves "trunk" (not "main") and verifies trunk exists.
+		if _, err := api.publish(t.Context(), git, Request{
+			Repository: "owner/repo", RepositoryID: 7,
+			Source: source, Base: b0,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true,
+		}); err != nil {
+			t.Fatalf("verifyOnly failed on non-main default branch repo: %v", err)
+		}
+
+		// 3. Immutable task assignment established from resolved default branch publishes PRs targeting "trunk".
+		recPath := filepath.Join(privateTaskDir(t), "task-trunk.json")
+		a, err := NewTaskAssignment("trunk-task", "owner/repo", 7, resolved, b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recPath, a); err != nil {
+			t.Fatal(err)
+		}
+		res1, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil || res1.Commit != c1 || res1.PullRequest != 1 {
+			t.Fatalf("initial publish to non-main default branch failed: res=%+v err=%v", res1, err)
+		}
+		res2, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recPath, PatchFile: p2Path, PatchSHA256: p2Sum,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil || res2.Commit != c2 || res2.PullRequest != 1 {
+			t.Fatalf("subsequent publish to non-main default branch failed: res=%+v err=%v", res2, err)
+		}
+		st.mu.Lock()
+		pr := st.prs[1]
+		st.mu.Unlock()
+		if pr.Base.Ref != "trunk" || pr.Head.Ref != "basecamp/trunk-task" {
+			t.Fatalf("unexpected draft PR targeting: base=%q head=%q", pr.Base.Ref, pr.Head.Ref)
+		}
+	})
+
+	t.Run("explicit non-default target branch selection preserved", func(t *testing.T) {
+		// Repository default branch is "trunk", owner explicitly targets "release/2026".
+		st := &syntheticRepoState{
+			repoID: 7, fullName: "owner/repo", defaultBranch: "trunk",
+			refs: map[string]string{
+				"trunk":        strings.Repeat("d", 40),
+				"release/2026": b0,
+			},
+			commits: map[string]syntheticCommit{
+				b0: {sha: b0, tree: trees["b0"]},
+				c1: {sha: c1, tree: trees["c1"], parents: []string{b0}},
+			},
+			prs: make(map[int64]pullRequestResponse),
+		}
+		api := st.newAPI(t, key)
+
+		// verifyOnly preserves explicit TargetBranch "release/2026".
+		if _, err := api.publish(t.Context(), git, Request{
+			Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/2026",
+			Source: source, Base: b0,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true,
+		}); err != nil {
+			t.Fatalf("verifyOnly failed with explicit non-default target branch: %v", err)
+		}
+
+		// Task assignment preserves explicit TargetBranch "release/2026" and opens draft PR against it.
+		recPath := filepath.Join(privateTaskDir(t), "task-release.json")
+		a, err := NewTaskAssignment("rel-task", "owner/repo", 7, "release/2026", b0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recPath, a); err != nil {
+			t.Fatal(err)
+		}
+		res, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil || res.Commit != c1 || res.PullRequest != 1 {
+			t.Fatalf("publish to explicit non-default target branch failed: res=%+v err=%v", res, err)
+		}
+		st.mu.Lock()
+		pr := st.prs[1]
+		st.mu.Unlock()
+		if pr.Base.Ref != "release/2026" || pr.Head.Ref != "basecamp/rel-task" {
+			t.Fatalf("expected PR base=release/2026, got base=%q head=%q", pr.Base.Ref, pr.Head.Ref)
 		}
 	})
 }

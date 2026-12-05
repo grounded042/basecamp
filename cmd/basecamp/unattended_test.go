@@ -152,16 +152,26 @@ test -z "${ACCESS_TOKEN-}${GH_TOKEN-}${HOME-}"
 test "$1" = publish
 mode=$2
 shift 2
+out=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -base) test "$2" = %q ;;
     -repo) test "$2" = 'owner/repo' ;;
+    -out) out=$2 ;;
     -task-record) test "$2" = %q ;;
     -patch) /bin/cat "$2" > %q ;;
     -patch-sha256) sum=$(/usr/bin/shasum -a 256 %q); test "${sum%%%% *}" = "$2" ;;
   esac
   if [ "$1" = -execution-events ]; then shift; else shift 2; fi
 done
+if [ "$mode" = -resolve-default-branch ]; then
+  umask 077
+  printf 'main\n' > "$out"
+  for stage in app_signing app_scope installation_token_cleanup publisher; do
+    printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
+  done
+  exit 0
+fi
 for stage in app_signing app_scope repository_base installation_token_cleanup; do
   printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
 done
@@ -251,20 +261,43 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 			git("init", "--quiet", "--template=", "--initial-branch=main")
 			git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base")
 			path, seen := filepath.Join(dir, "publisher"), filepath.Join(dir, "publisher.calls")
-			script := fmt.Sprintf("#!/bin/sh\nset -eu\n[ \"$1 $2\" = 'publish -verify-app' ]\nprintf 'verify\n' >> %q\n", seen)
+			script := fmt.Sprintf(`#!/bin/sh
+set -eu
+test "$1" = publish
+mode=$2
+shift 2
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -out) out=$2; shift 2 ;;
+    -execution-events) shift ;;
+    *) shift 2 ;;
+  esac
+done
+if [ "$mode" = -resolve-default-branch ]; then
+`)
 			if tc.publisherFailure {
-				script += `printf '%s
-' '{"stage":"app_signing","outcome":"failed","reason":"check_app_key_and_signing_authorization","os_status":-25308}' '{"stage":"publisher","outcome":"failed","reason":"check_publisher_pin_or_child_protocol"}'
-printf 'synthetic-publisher-secret' >&2
-exit 1
+				script += fmt.Sprintf("  printf 'verify\\n' >> %q\n", seen)
+				script += `  printf '%s\n' '{"stage":"app_signing","outcome":"failed","reason":"check_app_key_and_signing_authorization","os_status":-25308}' '{"stage":"publisher","outcome":"failed","reason":"check_publisher_pin_or_child_protocol"}'
+  printf 'synthetic-publisher-secret' >&2
+  exit 1
+fi
 `
 			} else {
-				script += `for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
-  printf '{"stage":"%s","outcome":"passed"}
-' "$stage"
-done
+				script += `  umask 077
+  printf 'main\n' > "$out"
+  for stage in app_signing app_scope installation_token_cleanup publisher; do
+    printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+  done
+  exit 0
+fi
 `
 			}
+			script += fmt.Sprintf("[ \"$mode\" = -verify-app ]\nprintf 'verify\\n' >> %q\n", seen)
+			script += `for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
+  printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+done
+`
 			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -392,6 +425,24 @@ func TestStandingPreflightWithFileStoreRefusesBeforeAdmission(t *testing.T) {
 	pubPath := filepath.Join(dir, "publisher")
 	pubScript := `#!/bin/sh
 set -eu
+mode=$2
+shift 2
+out=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -out) out=$2; shift 2 ;;
+    -execution-events) shift ;;
+    *) shift 2 ;;
+  esac
+done
+if [ "$mode" = -resolve-default-branch ]; then
+  umask 077
+  printf 'main\n' > "$out"
+  for stage in app_signing app_scope installation_token_cleanup publisher; do
+    printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+  done
+  exit 0
+fi
 for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
   printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
 done
@@ -463,5 +514,130 @@ done
 	last = events[len(events)-1]
 	if last.Stage != execution.Policy || last.Outcome != execution.Failed || last.Reason != execution.PolicyUnavailable {
 		t.Fatalf("unexpected evidence for overlapping stores: %+v", events)
+	}
+}
+
+func TestStandingDefaultBranchResolutionAndExplicitTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		policyTargetBranch string
+		resolvedDefault    string
+		wantTargetBranch   string
+		wantResolveCalls   int
+	}{
+		{
+			name:               "resolves non-main default branch without main ref",
+			policyTargetBranch: "",
+			resolvedDefault:    "trunk",
+			wantTargetBranch:   "trunk",
+			wantResolveCalls:   1,
+		},
+		{
+			name:               "preserves explicit non-default target branch",
+			policyTargetBranch: "release/2026",
+			resolvedDefault:    "trunk",
+			wantTargetBranch:   "release/2026",
+			wantResolveCalls:   0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			git := func(args ...string) string {
+				t.Helper()
+				out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("fixture git %v: %v %s", args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			// Initialize repository with default branch "trunk" (NO "main" branch exists).
+			git("init", "--quiet", "--template=", "--object-format=sha1", "--initial-branch=trunk")
+			git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "trunk base")
+			trunkSHA := git("rev-parse", "refs/heads/trunk")
+			git("checkout", "-qb", "release/2026")
+			git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "release base")
+			releaseSHA := git("rev-parse", "refs/heads/release/2026")
+			git("checkout", "-q", "trunk")
+
+			wantBase := trunkSHA
+			if tc.wantTargetBranch == "release/2026" {
+				wantBase = releaseSHA
+			}
+
+			pubPath := filepath.Join(dir, "publisher")
+			callsLog := filepath.Join(dir, "calls.log")
+			pubScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+mode=$2
+shift 2
+out=""
+target=""
+base=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -out) out=$2; shift 2 ;;
+    -target-branch) target=$2; shift 2 ;;
+    -base) base=$2; shift 2 ;;
+    -execution-events) shift ;;
+    *) shift 2 ;;
+  esac
+done
+printf '%%s %%s %%s\n' "$mode" "$target" "$base" >> %q
+if [ "$mode" = -resolve-default-branch ]; then
+  umask 077
+  printf '%%s\n' %q > "$out"
+  for stage in app_signing app_scope installation_token_cleanup publisher; do
+    printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
+  done
+  exit 0
+fi
+[ "$mode" = -verify-app ]
+[ "$target" = %q ]
+[ "$base" = %q ]
+for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
+  printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
+done
+`, callsLog, tc.resolvedDefault, tc.wantTargetBranch, wantBase)
+			if err := os.WriteFile(pubPath, []byte(pubScript), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			p := standingPolicy{
+				ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
+				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
+				Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 7,
+				TargetBranch: tc.policyTargetBranch, AppID: 2, InstallationID: 3,
+				AppKeyDir: filepath.Join(dir, "github-app"), Publisher: pubPath,
+				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))),
+				AllowedPaths:    []string{"README.md"},
+			}
+			session := func(context.Context, string) (string, error) {
+				payload := fmt.Sprintf(`{"iss":"https://auth.openai.com","aud":"https://api.openai.com/v1","client_id":"oaiapp_fixture","scope":"chatgpt.tokens.use.direct resource.invoke","exp":%d}`, time.Now().Add(time.Hour).Unix())
+				return "e30." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".eA", nil
+			}
+			// Fails at Provision because Image is absent, after establishing the immutable TaskRecord.
+			if err := p.executeJob(t.Context(), dir, "Check default branch assignment", session, nil, standingExecution{id: "branch-test"}); err == nil {
+				t.Fatal("expected failure at worker provisioning")
+			}
+
+			rec, err := publish.LoadTaskRecord(filepath.Join(dir, "task-branch-test.json"))
+			if err != nil {
+				t.Fatalf("load task record: %v", err)
+			}
+			if rec.Assignment.TargetBranch != tc.wantTargetBranch || rec.Assignment.StartCommit != wantBase ||
+				rec.Assignment.PublishBranch != "basecamp/branch-test" {
+				t.Fatalf("unexpected task assignment: %+v (want target=%q base=%q)", rec.Assignment, tc.wantTargetBranch, wantBase)
+			}
+			calls, err := os.ReadFile(callsLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(calls), "-resolve-default-branch"); got != tc.wantResolveCalls {
+				t.Fatalf("resolve-default-branch calls=%d want=%d:\n%s", got, tc.wantResolveCalls, calls)
+			}
+		})
 	}
 }

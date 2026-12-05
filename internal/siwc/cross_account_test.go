@@ -332,6 +332,7 @@ done
 		"source":              repoDir,
 		"repository":          "owner/repo",
 		"repository_id":       1,
+		"target_branch":       "main",
 		"app_id":              2,
 		"installation_id":     3,
 		"app_key_dir":         filepath.Join(workDir, "github-app"),
