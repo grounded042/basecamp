@@ -41,13 +41,12 @@
             # standing policy are enrolled and explicitly authorized.
             allowStanding = false;
 
-            # Optional dedicated headless Rex LaunchDaemon. Requires the locally
-            # staged, vendor-signed /Library/Basecamp/RexServer.rex helper bundle
-            # and its owner-verified SHA-256 digest.
-            # rex = {
-            #   enable = true;
-            #   sha256 = "da5c8d4e3fc4ffbe9c0443091fef9e31491ce49dd599da741f3f8d685aa9b2a9";
-            # };
+            # Dedicated headless Rex LaunchDaemon (org.basecamp.rex) is enabled
+            # by default using Basecamp's pinned, vendor-signed rex-server
+            # package (Rex 1.0.1, API revision 31). It runs strictly under the
+            # dedicated basecamp account and private socket and never touches
+            # your personal Rex installation. Set rex.enable = false to opt out.
+            # rex.enable = false;
           };
         }
       ];

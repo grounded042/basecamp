@@ -1,6 +1,7 @@
 {
   basecamp,
   tartOffline,
+  rexServer,
 }: {
   config,
   lib,
@@ -10,9 +11,8 @@
   cfg = config.services.basecamp;
   user = "basecamp";
   home = "/private/var/db/basecamp";
-  rexBundle = "/Library/Basecamp/RexServer.rex";
+  rexBundle = "${cfg.rex.package}/libexec/RexServer.rex";
   rex = "${rexBundle}/Contents/MacOS/rex";
-  sha256 = lib.types.strMatching "[0-9a-f]{64}";
   id = toString cfg.accountId;
 
   requiredDirs =
@@ -59,7 +59,6 @@
 
   startRex = pkgs.writeShellScript "basecamp-start-rex" ''
     set -eu
-    printf '%s  %s\n' ${lib.optionalString (cfg.rex.sha256 != null) cfg.rex.sha256} ${rex} | /usr/bin/shasum -a 256 -c - >/dev/null
     mkdir -p -m 0700 "$REX_HOME" "$REX_RUNTIME_DIR" ${home}/rex-state
     exec ${rex} --autostart=false server run --listen unix://${home}/rex.sock \
       --socket-mode 0600 --state-dir ${home}/rex-state --config ${rexConfig} \
@@ -84,12 +83,16 @@ in {
     allowStanding = lib.mkEnableOption "standing job execution using explicitly registered, SHA-256-pinned standing policies";
 
     rex = {
-      enable = lib.mkEnableOption "the dedicated headless Rex server LaunchDaemon";
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Whether to enable the dedicated headless Rex server LaunchDaemon when Basecamp is enabled.";
+      };
 
-      sha256 = lib.mkOption {
-        type = lib.types.nullOr sha256;
-        default = null;
-        description = "Reviewed SHA-256 digest of the locally staged /Library/Basecamp/RexServer.rex/Contents/MacOS/rex executable.";
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = rexServer;
+        description = "Pinned Basecamp Rex server package providing the vendor-signed RexServer.rex bundle.";
       };
     };
   };
@@ -103,10 +106,6 @@ in {
       {
         assertion = config.system.primaryUser != user;
         message = "The dedicated Basecamp service account must not be configured as system.primaryUser.";
-      }
-      {
-        assertion = !cfg.rex.enable || cfg.rex.sha256 != null;
-        message = "services.basecamp.rex.enable requires services.basecamp.rex.sha256 matching the staged /Library/Basecamp/RexServer.rex executable.";
       }
     ];
 
@@ -189,13 +188,8 @@ in {
           done
         fi
         ${lib.optionalString cfg.rex.enable ''
-          # Rex is an existing proprietary signed helper bundle. Keep it outside the public Nix store.
-          for path in /Library /Library/Basecamp ${rexBundle} ${rexBundle}/Contents ${rexBundle}/Contents/MacOS ${rexBundle}/Contents/_CodeSignature ${rexBundle}/Contents/Resources ${rex} ${rexBundle}/Contents/Info.plist ${rexBundle}/Contents/_CodeSignature/CodeResources "${rexBundle}/Contents/Resources/App Icon.icns"; do
-            check_root_path "$path"
-          done
-          [[ -f ${rex} && -x ${rex} ]]
-          printf '%s  %s\n' ${cfg.rex.sha256} ${rex} | /usr/bin/shasum -a 256 -c -
-          /usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' ${rexBundle}
+          [[ -f ${lib.escapeShellArg rex} && -x ${lib.escapeShellArg rex} ]]
+          /usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' ${lib.escapeShellArg rexBundle}
         ''}
       )
     '';

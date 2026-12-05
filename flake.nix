@@ -7,7 +7,7 @@
     system = "aarch64-darwin";
     pkgs = import nixpkgs {
       inherit system;
-      config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) ["tart" "softnet"];
+      config.allowUnfreePredicate = pkg: builtins.elem (nixpkgs.lib.getName pkg) ["tart" "softnet" "rex-server"];
     };
     linuxBuilder = pkgs.darwin.linux-builder-vz.override {
       modules = [./nix/linux-builder-vm.nix];
@@ -55,13 +55,14 @@
         hash = "sha256-hGl1n5zfqrpSoVC2KYd5hRKTCEYXArwHTDrXcng324I=";
       };
     });
+    rexServer = pkgs.callPackage ./nix/rex-server.nix {};
   in {
     devShells.${system}.default = pkgs.mkShellNoCC {
       packages = [pkgs.tart pkgs.softnet pkgs.go pkgs.git];
     };
 
     darwinModules.default = import ./nix/darwin-basecamp.nix {
-      inherit basecamp tartOffline;
+      inherit basecamp tartOffline rexServer;
     };
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;
@@ -80,6 +81,7 @@
       inherit basecamp;
       tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
+      rex-server = rexServer;
       smokescreen = pkgs.stdenvNoCC.mkDerivation {
         pname = "smokescreen";
         version = "1.0.1";
