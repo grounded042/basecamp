@@ -351,3 +351,50 @@ func TestStandingCancellationPrecedesReservation(t *testing.T) {
 		t.Fatal("job did not finish canceled")
 	}
 }
+
+type diagnosticFixture struct {
+	fixtureRunner
+	diag Diagnostics
+}
+
+func (d diagnosticFixture) Diagnostics() Diagnostics { return d.diag }
+
+func TestStatusEndpointDiagnostics(t *testing.T) {
+	dir := shortTestDir(t)
+	runner := diagnosticFixture{
+		diag: Diagnostics{
+			AllowStanding: false,
+			SecretsDir:    "/private/var/db/basecamp/secrets",
+			Credentials: &CredentialStatus{
+				SIWC:         "not_enrolled",
+				GitHubAppKey: "not_enrolled",
+			},
+		},
+	}
+	stop := startControl(t, dir, runner)
+	defer stop()
+
+	st := request[Status](t, dir, "GET", "/status", nil)
+	if st.Service != "basecamp" || st.StateDir != dir || st.AllowStanding || st.StandingReady {
+		t.Fatalf("unexpected initial status: %+v", st)
+	}
+	if st.Credentials == nil || st.Credentials.SIWC != "not_enrolled" || st.Credentials.GitHubAppKey != "not_enrolled" {
+		t.Fatalf("unexpected credential diagnostics: %+v", st.Credentials)
+	}
+	wantReasons := []string{
+		"standing_execution_disabled",
+		"siwc_not_enrolled",
+		"github_app_key_not_enrolled",
+	}
+	if len(st.StandingBlockedReasons) != len(wantReasons) {
+		t.Fatalf("blocked reasons = %v, want %v", st.StandingBlockedReasons, wantReasons)
+	}
+	for i, want := range wantReasons {
+		if st.StandingBlockedReasons[i] != want {
+			t.Fatalf("blocked reasons[%d] = %q, want %q", i, st.StandingBlockedReasons[i], want)
+		}
+	}
+	if st.Projects != 0 || st.Jobs != 0 || st.ActiveJobs != 0 || st.PendingReviews != 0 {
+		t.Fatalf("expected zero counts on fresh daemon: %+v", st)
+	}
+}

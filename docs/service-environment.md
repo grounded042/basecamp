@@ -1,8 +1,199 @@
-# Dedicated macOS service feasibility
+# Dedicated macOS service environment
 
-The owner approved a dedicated non-admin `basecamp` account, conditional on runtime evidence. This candidate exercises only synthetic data. Owner review of the exact host generation, staged Rex executable, selected UID/GID, image and rollback target is required before account creation or activation. The previous standing allowance is exhausted.
+The owner approved a dedicated non-admin `basecamp` account (UID/GID `5500`) managed through `nix-darwin` and system `launchd` daemons, with Basecamp-managed owner-only file storage for SIWC and GitHub App credentials and an optional dedicated headless Rex server.
 
-## Read-only host inspection
+This document covers:
+
+1. The **production-ready reusable `nix-darwin` module** (`basecamp.darwinModules.default`, [nix/darwin-basecamp.nix](../nix/darwin-basecamp.nix)), configuration, owner-operated activation/upgrade/rollback, backup decision, and runtime acceptance procedure.
+2. The **preserved historical feasibility candidate** (`basecamp.darwinModules.service-feasibility`, [nix/darwin-service-feasibility.nix](../nix/darwin-service-feasibility.nix)) and its 2026-12-04/2026-12-05 runtime verification evidence.
+
+## Production `nix-darwin` module (`darwinModules.default`)
+
+Basecamp exports `darwinModules.default` from [flake.nix](../flake.nix) for consumption by an Apple Silicon host running Determinate Nix and `nix-darwin`. Host-specific configuration remains in the owner's dotfiles; Basecamp contains no host inventory, credentials, standalone host config, or separate installer.
+
+### Service design and options
+
+Enabling `services.basecamp.enable = true` reuses the verified dedicated-account architecture:
+
+- **Dedicated account and group:** Hidden non-admin `basecamp` user and primary group with default UID/GID `5500` (`services.basecamp.accountId`, range `502..59999`), `/usr/bin/false` shell, and private home `/private/var/db/basecamp`. `preActivation` checks `.` and `/Search` Directory Services nodes and refuses conflicting UIDs, GIDs, homes, shells, privileged group memberships (`admin`, `wheel`, `com.apple.access_ssh`), or unsafe existing directory ownership/modes/ACLs instead of silently modifying them.
+- **Initialized private directories (`basecamp:basecamp`, mode `0700`, zero symlinks, zero extended ACLs):**
+  - `/private/var/db/basecamp` — service home
+  - `/private/var/db/basecamp/control` and `/private/var/db/basecamp/control/profiles` — daemon state (`state.json`), exclusive lock (`control.lock`), private Unix socket (`control.sock`, `0600`), and owner-written project profiles
+  - `/private/var/db/basecamp/secrets`, `/private/var/db/basecamp/secrets/siwc`, and `/private/var/db/basecamp/secrets/github-app` — separate restricted credential stores outside `/nix/store`
+  - `/private/var/db/basecamp/standing` — standing policy files, durable attempt ledger (`attempt-*`), and immutable trusted task records (`task-*.json`)
+  - `/private/var/db/basecamp/rex-home`, `/private/var/db/basecamp/rex-runtime`, and `/private/var/db/basecamp/rex-state` — created only when `services.basecamp.rex.enable = true`
+- **Headless system LaunchDaemons with verified Nix mount boot ordering:**
+  - `org.basecamp.daemon`: launches `/bin/sh -c "/bin/wait4path /nix/store && exec <basecamp>/bin/basecamp serve -state /private/var/db/basecamp/control -secrets /private/var/db/basecamp/secrets"` (appending `-allow-standing` only when `services.basecamp.allowStanding = true`, which defaults to `false`). Runs as `basecamp:basecamp`, `Umask = 63` (`077`), `RunAtLoad = true`, `KeepAlive = true`, `ThrottleInterval = 15`, `ExitTimeOut = 60`, with pinned `tart-offline` (`2.40.1`) in its service `PATH` so it remains GC-rooted without colliding with personal packages.
+  - `org.basecamp.rex` (opt-in via `services.basecamp.rex.enable = true` and `services.basecamp.rex.sha256`): verifies the locally staged, root-owned 4-file signed `/Library/Basecamp/RexServer.rex` bundle (strict `codesign` + Superlogical Team ID `AG92C3PT77` + SHA-256 at activation, and SHA-256 on launch), disables built-in program resume (`rex.set("resume.defaults", false)`), and listens exclusively on `unix:///private/var/db/basecamp/rex.sock` (`0600`) with `--no-fs --max-sessions 1 --max-blocks 1 --max-windows 1 --max-panes 1`.
+- **Distinct from personal services:** System LaunchDaemon labels (`org.basecamp.daemon`, `org.basecamp.rex`) and `/private/var/db/basecamp` never touch personal LaunchAgents (including legacy `org.basecamp.control`), personal Rex state, or personal Home Manager files.
+- **State preservation on upgrade, rollback, or disablement:** Disabling `services.basecamp.enable` or removing the module unloads the Basecamp LaunchDaemons without deleting the `basecamp` account, `/private/var/db/basecamp`, enrolled credentials, project registrations, task history, durable publishing records, attempt ledgers, or authorization files. Upgrades and rollbacks never reset usage allowances, initiate operational inference, or resume exhausted historical authorization.
+
+| Option | Type / Default | Purpose |
+| --- | --- | --- |
+| `services.basecamp.enable` | `bool` (`false`) | Enable the dedicated `basecamp` system service and install the pinned `basecamp` CLI. |
+| `services.basecamp.package` | `package` (`basecamp`) | Pinned production `basecamp` package (`CGO_ENABLED=0`, zero synthetic endpoint overrides, zero Keychain/JS/Node deps). |
+| `services.basecamp.accountId` | `int` (`5500`) | Reserved non-admin UID and GID for `basecamp`. |
+| `services.basecamp.allowStanding` | `bool` (`false`) | Pass `-allow-standing` to `basecamp serve` (fail-closed default; still requires registered SHA-256-pinned policies, unexpired allowance, and enrolled credentials). |
+| `services.basecamp.rex.enable` | `bool` (`false`) | Enable the dedicated headless Rex server LaunchDaemon (`org.basecamp.rex`). |
+| `services.basecamp.rex.sha256` | `nullOr sha256` (`null`) | Required when `rex.enable = true`; reviewed SHA-256 of `/Library/Basecamp/RexServer.rex/Contents/MacOS/rex`. |
+
+### Owner-operated dotfiles integration
+
+See the minimal working integration example in [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix). Keep all host-specific values in your existing dotfiles flake:
+
+1. **Add Basecamp as a flake input** (pinned to a reviewed commit):
+   ```nix
+   inputs.basecamp.url = "github:grounded042/basecamp";
+   ```
+2. **Import the module and enable it** in your host's `darwinSystem` modules (leaving `allowStanding = false` until credentials and a reviewed standing policy are enrolled):
+   ```nix
+   {
+     imports = [inputs.basecamp.darwinModules.default];
+
+     services.basecamp = {
+       enable = true;
+       allowStanding = false;
+       # Optional: enable only after staging /Library/Basecamp/RexServer.rex.
+       # rex = {
+       #   enable = true;
+       #   sha256 = "da5c8d4e3fc4ffbe9c0443091fef9e31491ce49dd599da741f3f8d685aa9b2a9";
+       # };
+     };
+   }
+   ```
+   If migrating off the legacy personal LaunchAgent (`services.basecamp.control.enable`), disable `services.basecamp.control.enable` in the same or a subsequent reviewed generation so only one `basecamp` package occupies `/run/current-system/sw/bin/basecamp`.
+3. **Build and inspect before activation** (without modifying the running host):
+   ```bash
+   before=$(readlink /run/current-system)
+   darwin-rebuild build --flake ".#<host>"
+   candidate=$(realpath ./result)
+   nix store diff-closures "$before" "$candidate"
+   diff -r "$before/user/Library/LaunchAgents" "$candidate/user/Library/LaunchAgents"
+   diff -r "$before/Library/LaunchAgents" "$candidate/Library/LaunchAgents"
+   for plist in "$candidate"/Library/LaunchDaemons/org.basecamp.*.plist; do
+     /usr/bin/plutil -lint "$plist"
+     /usr/bin/plutil -p "$plist"
+   done
+   ```
+4. **Install and upgrade** through your normal `darwin-rebuild` workflow once the closure diff and plists pass review:
+   ```bash
+   sudo darwin-rebuild switch --flake ".#<host>"
+   # To upgrade Basecamp later:
+   nix flake update basecamp
+   # Rebuild and inspect as in step 3, then activate:
+   sudo darwin-rebuild switch --flake ".#<host>"
+   ```
+5. **Check service status and diagnostics** (starts cleanly without enrolled credentials and reports a clear fail-closed diagnostic state):
+   ```bash
+   sudo /bin/launchctl print system/org.basecamp.daemon
+   sudo -u basecamp -- /usr/bin/env -i HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp \
+     SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+     /run/current-system/sw/bin/basecamp status -state /private/var/db/basecamp/control
+   # If services.basecamp.rex.enable = true:
+   sudo /bin/launchctl print system/org.basecamp.rex
+   sudo -u basecamp -- /usr/bin/env -i HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp \
+     SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+     REX_HOME=/private/var/db/basecamp/rex-home REX_RUNTIME_DIR=/private/var/db/basecamp/rex-runtime \
+     /Library/Basecamp/RexServer.rex/Contents/MacOS/rex --autostart=false --timeout 2s \
+     -S /private/var/db/basecamp/rex.sock api call server.status
+   ```
+   Without enrolled credentials, `basecamp status` returns JSON with `"allow_standing": false`, `"credentials": {"siwc": "not_enrolled", "github_app_key": "not_enrolled"}`, `"standing_ready": false`, and `"standing_blocked_reasons": ["standing_execution_disabled", "siwc_not_enrolled", "github_app_key_not_enrolled"]`. `status` is strictly read-only metadata inspection (it never reads secret file bytes, mutates state, or performs network calls or inference).
+6. **Owner-operated credential enrollment (separate approval; never stored in Nix):**
+   When separately approved to enroll real credentials, run enrollment explicitly as the dedicated `basecamp` account from an interactive owner Mac terminal (keeping all credentials under `/private/var/db/basecamp/secrets` outside `/nix/store`):
+   - **GitHub App RSA signing key** ([publishing runbook](github-publishing.md#file-backed-rsa-signing-key)): supply the downloaded PEM over a private stdin pipe to `sudo -u basecamp -- ... /run/current-system/sw/bin/basecamp app-key -dir /private/var/db/basecamp/secrets/github-app enroll`, then delete the temporary download file.
+   - **OpenAI SIWC subscription session** ([unattended runbook](unattended.md#one-time-owner-setup)): place the owner-only policy and `siwc-registration.json` under `/private/var/db/basecamp/standing` (`0700` dir, `0600` files, pointing `subscription.store_dir` to `/private/var/db/basecamp/secrets/siwc` and `app_key_dir` to `/private/var/db/basecamp/secrets/github-app`), then run `sudo -u basecamp -- ... /run/current-system/sw/bin/basecamp subscription -policy /private/var/db/basecamp/standing/policy.json enroll` and complete the printed `https://auth.openai.com` link in your personal Mac browser.
+7. **Rollback and service disablement:**
+   - **Immediate generation rollback:** `sudo darwin-rebuild --rollback` (or switch to a recorded generation via `sudo darwin-rebuild switch --switch-generation <N>`).
+   - **Clean service disablement:** set `services.basecamp.enable = false;` (or remove the module import) and run `sudo darwin-rebuild switch --flake ".#<host>"`.
+   - Both operations stop and unload `org.basecamp.daemon` (and `org.basecamp.rex` if enabled) and remove their plists from `/Library/LaunchDaemons/`, while preserving `/private/var/db/basecamp`, all enrolled credentials, project registrations, task history, durable publishing records, attempt ledgers, and the reserved `basecamp` UID/GID `5500` account. Complete account/home retirement remains a separate explicit manual action (see the retirement steps in [Rollback](#rollback) below).
+
+### Backup and snapshot observations (2026-12-05)
+
+Owner-provided host inspection recorded the following point-in-time observations for this Mac:
+
+- The owner does not use Time Machine or third-party backup software.
+- FileVault is enabled.
+- No Time Machine destinations are configured.
+- No local Time Machine or APFS Data volume snapshots were reported.
+
+**Operational caveat:** These are point-in-time observations, not permanent system guarantees. If local APFS snapshots, Time Machine, or third-party backups are enabled in the future (or created transiently during macOS updates), historical file-backed credentials under `/private/var/db/basecamp/secrets` may survive in those snapshots or backups. Deleting local files is therefore insufficient when retiring or rotating credentials: **remote revocation remains necessary** (disconnect Basecamp in ChatGPT Settings for SIWC, and delete or revoke the private key in GitHub App settings). No backup exclusions, snapshot management tooling, separate encrypted volumes, or additional backup investigation are implemented.
+
+### Build and evaluation evidence (2026-12-05, no host activation)
+
+The following build and evaluation checks were run on Apple Silicon (`aarch64-darwin`, Determinate Nix `3.21.0` / Nix `2.34.6`, cached `nix-darwin 26.05` + `nixpkgs 26.05`) without activating the host, using zero sudo, zero real credentials, and zero operational inference:
+
+- **Production Go & Nix binary:** `GOPROXY=off GOTOOLCHAIN=local go test -race -count=1 ./...` and `go vet` (default, `siwcsynthetic`, `publishsynthetic`, and `keychainfixture` tags) passed; `nix build --no-link path:.#basecamp` produced a deterministic `CGO_ENABLED=0` `darwin/arm64` binary (`go version -m` confirmed only `github.com/ebitengine/purego v0.11.1`, zero `github.com/tmc/apple` / Keychain deps, zero synthetic build tags, and `strings` confirmed zero `BASECAMP_SIWC_SYNTHETIC_ENDPOINT` / `BASECAMP_GITHUB_SYNTHETIC_ENDPOINT` overrides).
+- **Unprivileged startup without credentials:** Running the Nix-built `basecamp serve -state "$tmp/control" -secrets "$tmp/secrets"` started cleanly and `basecamp status -state "$tmp/control"` reported `"allow_standing": false`, `"credentials": {"siwc": "not_enrolled", "github_app_key": "not_enrolled"}`, `"standing_ready": false`, and `"standing_blocked_reasons": ["standing_execution_disabled", "siwc_not_enrolled", "github_app_key_not_enrolled"]`.
+- **External `nix-darwin` flake evaluation and full system closure builds:** Consumed `basecamp.darwinModules.default` from an external flake defining a personal LaunchAgent (`com.example.personal-agent`) across four built system closures (`disabled`, `enabled-default`, `enabled-with-rex`, `enabled-standing`) and two negative configurations:
+  - `disabled`: `users.knownUsers = []`, `users.knownGroups = []`, zero Basecamp LaunchDaemons, zero `basecamp` references in `activate`, personal LaunchAgent intact.
+  - `enabled-default` / `enabled-with-rex` / `enabled-standing`: passed `nix-darwin`'s built-in `shellcheck` and `/bin/bash -n` on `activate`; all generated `org.basecamp.daemon.plist` and `org.basecamp.rex.plist` files passed `/usr/bin/plutil -lint`; `user/Library/LaunchAgents` and `Library/LaunchAgents` were byte-for-byte identical to `disabled`; `org.basecamp.daemon` runs `/bin/wait4path /nix/store && exec .../bin/basecamp serve -state /private/var/db/basecamp/control -secrets /private/var/db/basecamp/secrets` (adding `-allow-standing` only in `enabled-standing`), with `Umask = 63`, `UserName/GroupName = basecamp`, `SHELL = /usr/bin/false`, and pinned `tart-2.40.1` in service `PATH`; `nix store diff-closures` confirmed only `basecamp`, `tart-2.40.1`, `bash`, `tzdata`/`iana-etc`/`mailcap`, and plist/script derivations were added, with zero credentials, mutable state, or proprietary Rex bundle in `/nix/store`.
+  - Negative assertions failed closed at eval time when `rex.enable = true` lacked `rex.sha256` and when `system.primaryUser = "basecamp"`.
+  - [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix) parsed cleanly with `nix-instantiate --parse`.
+
+### Owner-operated runtime acceptance procedure
+
+Run this procedure only after reviewing the built host closure diff and approving host activation. Keep `services.basecamp.allowStanding = false` and do not enroll real credentials during acceptance. Reuse the `as_service`, `pid_for`, `expect_denied`, and `wait_for_new_pid` helpers below (adapted from the previously verified feasibility helpers, targeting `org.basecamp.daemon` and optional `org.basecamp.rex`).
+
+```bash
+umask 077
+service_home=/private/var/db/basecamp
+daemon=org.basecamp.daemon
+rex_job=org.basecamp.rex
+as_service() {
+  sudo -u basecamp -- /usr/bin/env -i HOME="$service_home" USER=basecamp LOGNAME=basecamp \
+    SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"
+}
+bc() { as_service /run/current-system/sw/bin/basecamp "$1" -state "$service_home/control" "${@:2}"; }
+rx() {
+  as_service /usr/bin/env REX_HOME="$service_home/rex-home" REX_RUNTIME_DIR="$service_home/rex-runtime" \
+    /Library/Basecamp/RexServer.rex/Contents/MacOS/rex --autostart=false --timeout 2s -S "$service_home/rex.sock" "$@"
+}
+pid_for() { sudo /bin/launchctl print "system/$1" | /usr/bin/awk '$1=="pid" && $2=="=" { print $3 }'; }
+expect_denied() { if "$@" >/dev/null 2>&1; then printf '%s\n' 'Unexpected access' >&2; return 1; fi; }
+wait_for_new_pid() {
+  local label=$1 prior=$2 current
+  for ((i=0; i<40; i++)); do
+    current=$(pid_for "$label")
+    if [[ -n "$current" && "$current" != "$prior" ]]; then printf '%s\n' "$current"; return; fi
+    sleep 1
+  done
+  return 1
+}
+```
+
+1. **Initial activation without credentials:**
+   - Record current generation (`before=$(readlink /run/current-system)`). Build and inspect via `darwin-rebuild build --flake ".#<host>"`, `nix store diff-closures`, LaunchAgent `diff -r`, and `plutil -lint`.
+   - Activate with `sudo darwin-rebuild switch --flake ".#<host>"`. Confirm activation safely reuses the existing UID/GID `5500` `basecamp` account and initializes `control`, `control/profiles`, `secrets`, `secrets/siwc`, `secrets/github-app`, and `standing` (plus `rex-*` if enabled) as `basecamp:basecamp:700` with zero ACLs (`as_service /bin/ls -lde ...`).
+2. **Service startup and diagnostics:**
+   - Run `sudo /bin/launchctl print "system/$daemon"`, `ps -p "$(pid_for "$daemon")" -o pid=,uid=,gid=,tty=,comm=`, and `sudo lsof -nP -a -p "$(pid_for "$daemon")" -iTCP -sTCP:LISTEN` (require `5500:5500`, `tty=??`, zero TCP listeners). Repeat for `system/$rex_job` if `rex.enable = true`.
+   - Run `bc status` and confirm `"allow_standing": false`, `"credentials": {"siwc": "not_enrolled", "github_app_key": "not_enrolled"}`, `"standing_ready": false`, and clear `standing_blocked_reasons`. Confirm personal services (and personal Rex) remain unaffected.
+3. **`SIGTERM` and `SIGKILL` recovery + persistent state across restarts:**
+   - Register a synthetic mock project (`printf '%s\n' '{"mode":"mock"}' | as_service /usr/bin/tee "$service_home/control/profiles/acceptance.json" >/dev/null && as_service /bin/chmod 600 "$service_home/control/profiles/acceptance.json"`), submit one mock job (`job=$(bc job submit acceptance 'Service acceptance mock' | /usr/bin/plutil -extract id raw -)`), and wait for completion (`bc job watch acceptance "$job"`).
+   - Send `sudo /bin/launchctl kill SIGTERM "system/$daemon"`, wait via `wait_for_new_pid "$daemon" "$prior"`, and verify `bc status` and `bc job logs acceptance "$job"` still return the saved job and events.
+   - Repeat with `sudo /bin/launchctl kill SIGKILL "system/$daemon"`, verify replacement PID, `last terminating signal = Killed: 9`, responsive socket, and intact project/job history.
+   - If `rex.enable = true`, run `rx api call server.status`, stop Rex (`rx server stop`), wait for replacement PID, and verify unchanged `host_id` and `tailscale.state = "disabled"`.
+4. **Reboot without logging into `basecamp`:**
+   - Reboot the Mac and log in only as the personal owner account (never as `basecamp`).
+   - Verify `sudo /bin/launchctl print "system/$daemon"` (and `system/$rex_job` if enabled) started automatically (`runs = 1`, `5500:5500`, `tty=??`, zero TCP listeners, no `gui/5500` domain), `bc status` succeeds, and `bc job logs acceptance "$job"` preserves the pre-reboot mock job (and Rex `host_id` is unchanged if enabled).
+5. **Sleep and wake recovery:**
+   - Put the Mac to sleep (`pmset sleepnow` or Apple menu Sleep), wait at least 30 seconds, wake the Mac, and verify `system/$daemon` (and `system/$rex_job` if enabled) remain healthy on their private Unix sockets (`bc status`, `bc project inspect acceptance`, optional `rx api call server.status`) with no unexpected exits, job replays, or outbound inference.
+6. **Credential and account isolation:**
+   - Confirm ordinary personal access to `$service_home`, `$service_home/control/control.sock`, and `$service_home/rex.sock` is denied (`expect_denied /run/current-system/sw/bin/basecamp status -state "$service_home/control"`), and `basecamp` is denied personal `~/.config/gh/hosts.yml`, `~/.ssh`, and a `0600` personal canary.
+   - Re-run the existing zero-inference synthetic dedicated-account verification scripts (`./scripts/verify-siwc-dedicated-account.sh` and `./scripts/verify-github-app-key-dedicated-account.sh`) if desired to confirm isolation alongside the active service; verify zero temporary directories remain afterward.
+7. **Upgrade and rollback behavior:**
+   - Make a small benign config change (or build a new Basecamp revision), inspect the diff, and activate via `sudo darwin-rebuild switch --flake ".#<host>"`. Confirm `bc project inspect acceptance`, `bc job logs acceptance "$job"`, and any synthetic files under `secrets/` or `standing/` survive untouched.
+   - Roll back via `sudo darwin-rebuild --rollback` and confirm the prior generation is active and state under `/private/var/db/basecamp` is preserved.
+   - Optionally verify disablement by setting `services.basecamp.enable = false`, switching, confirming `system/org.basecamp.daemon` (and `system/org.basecamp.rex`) are unloaded while `/private/var/db/basecamp` and its state remain intact, then switching back to the enabled generation.
+8. **No unintended operational inference:**
+   - Verify `bc status` reports `"allow_standing": false` throughout, zero real credentials are enrolled, zero standing attempts were created (`as_service /bin/ls -la "$service_home/standing"`), and zero historical/exhausted allowances were modified. Remove the synthetic `acceptance.json` profile if desired once acceptance completes (history remains auditable in `state.json`).
+
+---
+
+## Historical feasibility candidate (`service-feasibility`)
+
+The sections below preserve the original 2026-12-04/2026-12-05 synthetic feasibility candidate, host inspection, activation/rollback commands, and runtime verification evidence.
+
+### Read-only host inspection (2026-12-04)
 
 - The Mac is Apple Silicon on macOS 27.2.1 (26B131). Determinate Nix 3.21.0 and nix-darwin generation 20 (revision `c3e90c8`) are active. The generation and installed plist place `org.basecamp.control` in the personal account's LaunchAgents. The private host checkout has pending changes and an untracked Rex compatibility file. Reconcile the approved baseline with the activated generation before building an activation candidate.
 - The private host configuration already pins agenix and exposes its CLI. Its Darwin configuration disables nix-darwin's Nix management in favor of Determinate. The service candidate references Nix store executables directly and needs no Nix daemon access, trusted-user status, personal shell environment or private builder key.
@@ -398,18 +589,23 @@ All deterministic synthetic checks in this runbook passed under the activated de
 
 ## Acceptance matrix
 
-| Requirement | Verified evidence (through 2026-12-05 synthetic trial, reboot, rollback, native Go SIWC & GitHub App key UID 5500 passes & deterministic PR-only publisher) | Remaining runtime acceptance |
+Distinguishes **previously verified** runtime evidence (2026-12-04/2026-12-05 feasibility, reboot, rollback, offline Tart worker matrix, native Go SIWC UID 5500, file-backed GitHub App RSA signing UID 5500, and deterministic PR-only publishing), **newly verified** production module build/configuration evidence (2026-12-05), and **remaining runtime acceptance** gated on owner host activation or separate approval.
+
+| Requirement | Verified evidence | Remaining runtime acceptance |
 | --- | --- | --- |
-| Declarative non-admin account and launchd | Activated on dedicated UID/GID `5500` (`IsHidden: 1`, `/usr/bin/false`, no `admin`/sudo/SSH group, no `gui/5500` domain). Both persistent system LaunchDaemons started automatically at boot via `/bin/sh -c '/bin/wait4path /nix/store && exec ...'` (`runs = 1`, `tty=??`, zero TCP listeners) before any Basecamp login; personal LaunchAgents and host config stayed identical to generation 20; clean rollback restored generation 20 with zero remaining feasibility jobs or processes. | None for the synthetic dedicated-account/launchd slice (optional retirement remains gated on cleanup approval). |
-| Tart create, execute and clean up headless | Built `worker-job-image` through the approved VZ builder and ran `system/org.basecamp.feasibility.worker` (`runs = 1`, `last exit code = 0`). Verified success patch, guest conflict (`stage 4`), 1s timeout, live `SIGTERM` cancellation, pre/post image SHA-256 match, untouched host canaries, and empty temporary VM/disk directory. (Worker plist unchanged in the `wait4path` revision.) | None for the offline mock matrix on this pin; repeat on worker image or Tart upgrades. |
-| Nix tools and worker image | Service opened the reviewed 40 GiB store image and ran pinned `basecamp`, `tart-offline` (2.40.1), and `git` (2.56.0) under the reduced launchd environment with no Nix daemon privilege or personal profile. | None for this synthetic trial. |
-| Local Rex startup and session management | Staged 4-file signed `RexServer.rex` bundle verified (`codesign --verify --strict` + SHA-256) and started automatically on boot from system launchd (`unix:///private/var/db/basecamp/rex.sock`, zero TCP listeners, Tailscale disabled). Across `rx server stop` and reboot, `host_id` stayed stable, session survived restart, and `/usr/bin/false` caused Rex's shell fallback to exit immediately (`exit_code: 1`) with no running shell. Personal Rex remained reachable after rollback. | Production session contract still needs explicit handling of unrelated sessions, restore, terminal input, and backend restart. |
-| No agent shell, host credential or publishing bypass | Verified private Unix endpoints denied to ordinary personal user before and after reboot, no TCP listeners, and no interactive shell fallback on Rex restart. Existing offline isolation, broker and publishing code paths unchanged. | Before enabling agent attachment, prove worker isolation and end-to-end scoped relay access, including unrelated session and arbitrary program denial. |
-| Filesystem separation and synthetic secret | Verified `0700` home/state, `0600` sockets/secrets, zero ACLs under UID/GID `5500`; `basecamp` read/write and atomic rename succeeded; ordinary personal reads and socket access failed before and after reboot; `basecamp` was denied personal `~/.config/gh/hosts.yml`, personal Rex/Basecamp/SSH paths, `/Users/<owner>` working directory, and a `0600` personal canary. Production `internal/siwc/store.go` verified `0700`/`0600`, ownership, ancestor/file symlink rejection, `/nix/store` rejection, `O_EXCL` temp + `F_FULLFSYNC`/`fsync` + atomic rename + dir sync, `flock` serialization, orphan `.tmp` cleanup, checkpoint recovery, and fail-closed invalidation—including live UID/GID `5500` persistence, rotation, and ordinary personal `EACCES`/`EPERM` denial via `scripts/verify-siwc-dedicated-account.sh`. | Backup/snapshot exclusion review before introducing real credentials. |
-| Launchd restart and failure | Verified mock job completion, `SIGTERM` restart, `SIGKILL` recovery (`last terminating signal = Killed: 9`, `runs = 3`), post-reboot persistence of project and job logs with responsive sockets, and clean rollback to generation 20. | None for this synthetic trial. |
-| SIWC browser approval and renewable storage | **Pass (native Go synthetic, subprocess crash-recovery, local CLI PTY & owner-run UID 5500 ↔ Safari 27.2):** Native Go `internal/siwc` (zero JavaScript/TypeScript/Node/npm/DevKit, zero new Go deps) passed full `go test -race -count=1 ./...`, `go vet` across default/`siwcsynthetic`/`publishsynthetic`/`keychainfixture` tags, and `CGO_ENABLED=0` Darwin/Linux ARM64 builds (six-state durable credential transactions across `connected`/`access_check_in_progress`/`refresh_in_progress`/`replacement_pending_verification`/`revocation_in_progress`/`reauth_required`, JavaScript-free `303` → `/auth/complete` callback, PKCE `S256`, RS256 JWKS verification & outage recovery, failed-enrollment bounded remote revocation cleanup, actual `SIGKILL` crash-recovery matrix, concurrent refresh & cross-process `flock`, macOS extended ACL rejection via `internal/secretstore`, 24/24 probe cases, and local PTY CLI flow). **Owner-run 2026-12-05:** `scripts/verify-siwc-dedicated-account.sh` (`TestDedicatedAccountCrossContext`) passed using the native Go implementation, dedicated UID/GID `5500`, and personal Safari 27.2. Historical 2026-12-04 pinned-DevKit UID/GID `5500` evidence retained above. | Launchd standing-daemon recovery under `basecamp`, backup/snapshot exclusion review, and separately approved real-credential enrollment, live renewal across expiry, and revocation. |
-| GitHub App file-backed RSA signing | **Pass (deterministic synthetic, compiled CLI & owner-run UID 5500):** Replaced Keychain signing with Basecamp-managed file-backed RSA signing (`internal/publish/keystore.go`, `cmd/basecamp/publish.go`, shared `internal/secretstore`) using Go stdlib `crypto/rsa` with zero Keychain/`tmc/apple` deps in production builds (`go list -deps ./cmd/basecamp` verified), zero new deps, zero `agenix`/JS/Node. **Owner-run 2026-12-05:** `./scripts/verify-github-app-key-dedicated-account.sh` (`TestDedicatedAccountAppKeySigning`) passed in `0.69s` under dedicated UID/GID `5500` with verified cleanup, confirming private stdin pipe enrollment, `0700`/`0600` permissions, zero ACLs, ordinary personal-account read denial, RS256 App JWT signing, atomic replacement, explicit local removal, and post-removal fail-closed refusal. Deterministic race suite (`internal/publish`, `cmd/basecamp`) additionally verified Unix socketpair enrollment, TTY/regular-file/`/dev/null`/group-world FIFO rejection, RSA strength/format validation, symlink/`/nix/store`/ACL rejection, interrupted writes, concurrent `flock`, and zero secret leakage. Accepted trade-off documented: file-backed keys are exportable by the `basecamp` service identity. | Backup/snapshot exclusion review, launchd standing execution verification, and separately approved real App enrollment. |
-| Rex Tailscale enrollment and identity | Confirmed embedded Tailscale stayed disabled before and after restart and reboot; inspected version-matched `server.tailscale.enable` schema read-only. | No enrollment in this slice. Verify dedicated enrolled node persistence and access denials only after separate authorization. |
-| Deterministic PR-only GitHub publishing (supersedes mandatory GitHub governance verification & personal `gh` lookup) | **Pass (deterministic synthetic & cross-process crash-recovery; mandatory ruleset verification superseded):** Removed `internal/publish/rules.go`, `internal/publish/owner_gh.go`, `-owner-gh`, `-ci-check`, `-ci-app-id`, `-owner-review-ruleset-id`, and standing-policy governance fields (`required_check`, `ci_app_id`, `ruleset_gh`, `github_home`, `owner_review_ruleset_id`). Implemented immutable trusted task assignments (`internal/publish/task.go`, established before worker execution), actual GitHub default-branch resolution when target branch is omitted (`ResolveDefaultBranch` / `-resolve-default-branch`, preserving explicit non-default target selection with zero `main` assumption), per-task cross-process publishing transaction serialization (`internal/secretstore.AcquireLock` held across trusted state reads, remote validation, intent persistence, remote mutations, and outcome recording without a global lock), pre-mutation verification of existing PRs (open, draft, unmerged, matching repository and branches; zero branch mutations if marked ready, closed, merged, or retargeted; never auto-reopening or reverting to draft), deterministic PR-only publishing (`internal/publish/publish.go`), durable intent reconciliation, and explicit trust-boundary documentation. `go test -race -count=1 ./internal/publish ./cmd/basecamp ./internal/control ./internal/execution` verified: publishing to repos without rulesets or branch protections, zero personal `gh` dependency, worker/caller override rejection, repo numeric ID & `full_name` mismatch rejection, default-branch & target-branch write refusal, mid-task default-branch changes, initial commit parent & linear subsequent commit ancestry verification, pre-mutation existing-PR refusal (ready/closed/merged/retargeted/wrong-repo, including mid-flight before `PATCH`) with zero branch mutations, cross-process concurrent same-task publishers and publisher+reconciler serialization, `SIGKILL` while holding the task lock followed by safe recovery, parallel independent tasks in the same directory without a global lock, non-`main` default branch resolution and explicit non-default target selection, unexpected existing & externally modified task branches, concurrent `POST`/`PATCH` (`force: false`) modification races, normal target-branch advancement, interrupted publishing & safe reconciliation (without adopting unknown commits or duplicating PRs), draft PR destination verification, and absence of merge/force-push/auto-merge/branch-deletion/admin operations. (Prior `-owner-gh` and ruleset evidence preserved as historical record.) | Launchd standing-daemon execution and separately approved live real-repository draft trial. |
+| Reusable `nix-darwin` module (`darwinModules.default`) | **Newly verified (build & eval, 2026-12-05, no host activation):** Exported `darwinModules.default` (`services.basecamp`) from [flake.nix](../flake.nix) with minimal example [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix). Consumed via an external `nix-darwin 26.05` flake on Apple Silicon (`aarch64-darwin`, `nix.enable = false`). Built full `disabled`, `enabled-default`, `enabled-with-rex`, and `enabled-standing` system closures: `disabled` introduces zero Basecamp services/accounts/activate refs; enabled builds pass `shellcheck`, `bash -n`, and `plutil -lint`; personal LaunchAgents stay byte-for-byte identical; `org.basecamp.daemon` and optional `org.basecamp.rex` preserve UID/GID `5500`, `/private/var/db/basecamp`, `0700` state/credential/standing dirs, `Umask = 63`, `/bin/wait4path /nix/store`, and pinned `basecamp` + `tart-2.40.1`; negative assertions fail closed (`rex.enable` without `sha256`, `primaryUser = "basecamp"`); zero secrets/mutable state/Rex bundle enter `/nix/store`; production `basecamp` binary has zero synthetic endpoint overrides, zero Keychain/`tmc/apple` deps, and zero JS/Node deps. | Owner-operated host activation, live `darwin-rebuild` upgrade/rollback/disablement, and sleep/wake recovery per [Owner-operated runtime acceptance procedure](#owner-operated-runtime-acceptance-procedure). |
+| Startup without credentials and read-only diagnostics | **Newly verified (unit tests + Nix-built binary smoke, 2026-12-05):** Added read-only `GET /v1/status` and `basecamp status` (`-secrets` metadata-only `Lstat` + ACL check; never reads secret bytes, mutates state, or invokes network/inference). Passed `TestStatusEndpointDiagnostics` and `TestControlDiagnosticsAndStatusRoute` (covering `not_enrolled`, `present`, `0644`/symlink/`/nix/store` `"unsafe"`, and fail-closed `standing_ready: false`). Nix-built `basecamp serve` started cleanly without enrolled credentials and `basecamp status` reported `allow_standing: false`, `siwc: not_enrolled`, `github_app_key: not_enrolled`, and `standing_ready: false`. | Confirm `basecamp status` against activated `system/org.basecamp.daemon` after host activation, restart, reboot, and sleep/wake. |
+| Backup and snapshot decision | **Recorded (point-in-time owner host inspection, 2026-12-05):** Owner confirmed no Time Machine or third-party backup software, FileVault enabled, no Time Machine destinations configured, and no local Time Machine or APFS Data volume snapshots reported. Documented caveat that historical credentials may survive in future snapshots/backups and remote revocation remains necessary on credential retirement. No backup tooling or exclusions implemented. | None (re-evaluate only if the owner later enables backups or snapshots). |
+| Declarative non-admin account and launchd | **Previously verified (feasibility trial, 2026-12-04):** Activated on dedicated UID/GID `5500` (`IsHidden: 1`, `/usr/bin/false`, no `admin`/sudo/SSH group, no `gui/5500` domain). Both persistent system LaunchDaemons started automatically at boot via `/bin/sh -c '/bin/wait4path /nix/store && exec ...'` (`runs = 1`, `tty=??`, zero TCP listeners) before any Basecamp login; personal LaunchAgents and host config stayed identical to generation 20; clean rollback restored generation 20 with zero remaining feasibility jobs or processes. | Reconfirm under production labels (`org.basecamp.daemon`, optional `org.basecamp.rex`) on owner activation, reboot, and sleep/wake. |
+| Tart create, execute and clean up headless | **Previously verified (2026-12-04):** Built `worker-job-image` through the approved VZ builder and ran `system/org.basecamp.feasibility.worker` (`runs = 1`, `last exit code = 0`). Verified success patch, guest conflict (`stage 4`), 1s timeout, live `SIGTERM` cancellation, pre/post image SHA-256 match, untouched host canaries, and empty temporary VM/disk directory. (Worker plist unchanged in the `wait4path` revision.) | None for the offline mock matrix on this pin; repeat on worker image or Tart upgrades. |
+| Nix tools and worker image | **Previously verified (2026-12-04) & preserved (2026-12-05):** Service opened the reviewed 40 GiB store image and ran pinned `basecamp`, `tart-offline` (`2.40.1`), and `git` (`2.56.0`) under the reduced launchd environment with no Nix daemon privilege or personal profile. Production `darwinModules.default` keeps pinned `basecamp` and `tart-2.40.1` in the service closure. | Repeat worker checks on worker image or Tart upgrades. |
+| Local Rex startup and session management | **Previously verified (2026-12-04) & preserved (2026-12-05):** Staged 4-file signed `RexServer.rex` bundle verified (`codesign --verify --strict` + SHA-256) and started automatically on boot from system launchd (`unix:///private/var/db/basecamp/rex.sock`, zero TCP listeners, Tailscale disabled). Across `rx server stop` and reboot, `host_id` stayed stable, session survived restart, and `/usr/bin/false` caused Rex's shell fallback to exit immediately (`exit_code: 1`) with no running shell. Personal Rex remained reachable after rollback. Production `darwinModules.default` preserves the exact Rex bundle checks, `resume.defaults = false`, and `0600` Unix socket under `org.basecamp.rex`. | Confirm `org.basecamp.rex` on production activation and sleep/wake; production session contract still needs explicit handling of unrelated sessions, restore, terminal input, and backend restart. |
+| No agent shell, host credential or publishing bypass | **Previously verified (2026-12-04):** Verified private Unix endpoints denied to ordinary personal user before and after reboot, no TCP listeners, and no interactive shell fallback on Rex restart. Existing offline isolation, broker and publishing code paths unchanged. | Before enabling agent attachment, prove worker isolation and end-to-end scoped relay access, including unrelated session and arbitrary program denial. |
+| Filesystem separation and synthetic secret | **Previously verified (2026-12-04/2026-12-05) & extended (2026-12-05):** Verified `0700` home/state, `0600` sockets/secrets, zero ACLs under UID/GID `5500`; `basecamp` read/write and atomic rename succeeded; ordinary personal reads and socket access failed before and after reboot; `basecamp` was denied personal `~/.config/gh/hosts.yml`, personal Rex/Basecamp/SSH paths, `/Users/<owner>` working directory, and a `0600` personal canary. Production `internal/siwc/store.go` and `internal/secretstore` verified `0700`/`0600`, ownership, ancestor/file symlink rejection, `/nix/store` rejection, `O_EXCL` temp + `F_FULLFSYNC`/`fsync` + atomic rename + dir sync, `flock` serialization, orphan `.tmp` cleanup, checkpoint recovery, and fail-closed invalidation—including live UID/GID `5500` persistence, rotation, and ordinary personal `EACCES`/`EPERM` denial via `scripts/verify-siwc-dedicated-account.sh`. Production module additionally refuses unsafe existing directories on activation rather than modifying ownership/modes. | Confirm initialized `secrets/siwc`, `secrets/github-app`, and `standing` directory permissions/ACLs after production activation. |
+| Launchd restart, reboot, and sleep/wake | **Previously verified (2026-12-04):** Verified mock job completion, `SIGTERM` restart, `SIGKILL` recovery (`last terminating signal = Killed: 9`, `runs = 3`), post-reboot persistence of project and job logs with responsive sockets, and clean rollback to generation 20. | Verify `SIGTERM`/`SIGKILL`, reboot, sleep/wake recovery, and `darwin-rebuild` upgrade/rollback on activated `org.basecamp.daemon` (and optional `org.basecamp.rex`). |
+| SIWC browser approval and renewable storage | **Previously verified (native Go synthetic, subprocess crash-recovery, local CLI PTY & owner-run UID 5500 ↔ Safari 27.2, 2026-12-05):** Native Go `internal/siwc` (zero JavaScript/TypeScript/Node/npm/DevKit, zero new Go deps) passed full `go test -race -count=1 ./...`, `go vet` across default/`siwcsynthetic`/`publishsynthetic`/`keychainfixture` tags, and `CGO_ENABLED=0` Darwin/Linux ARM64 builds (six-state durable credential transactions, JavaScript-free `303` → `/auth/complete` callback, PKCE `S256`, RS256 JWKS verification & outage recovery, failed-enrollment bounded remote revocation cleanup, actual `SIGKILL` crash-recovery matrix, concurrent refresh & cross-process `flock`, macOS extended ACL rejection via `internal/secretstore`, 24/24 probe cases, and local PTY CLI flow). **Owner-run 2026-12-05:** `scripts/verify-siwc-dedicated-account.sh` (`TestDedicatedAccountCrossContext`) passed using the native Go implementation, dedicated UID/GID `5500`, and personal Safari 27.2. Historical 2026-12-04 pinned-DevKit UID/GID `5500` evidence retained above. Unchanged in this slice. | Launchd standing-daemon recovery under `basecamp` and separately approved real-credential enrollment, live renewal across expiry, and revocation. |
+| GitHub App file-backed RSA signing | **Previously verified (deterministic synthetic, compiled CLI & owner-run UID 5500, 2026-12-05):** Replaced Keychain signing with Basecamp-managed file-backed RSA signing (`internal/publish/keystore.go`, `cmd/basecamp/publish.go`, shared `internal/secretstore`) using Go stdlib `crypto/rsa` with zero Keychain/`tmc/apple` deps in production builds (`go list -deps ./cmd/basecamp` verified), zero new deps, zero `agenix`/JS/Node. **Owner-run 2026-12-05:** `./scripts/verify-github-app-key-dedicated-account.sh` (`TestDedicatedAccountAppKeySigning`) passed in `0.69s` under dedicated UID/GID `5500` with verified cleanup, confirming private stdin pipe enrollment, `0700`/`0600` permissions, zero ACLs, ordinary personal-account read denial, RS256 App JWT signing, atomic replacement, explicit local removal, and post-removal fail-closed refusal. Accepted trade-off documented: file-backed keys are exportable by the `basecamp` service identity. Unchanged in this slice. | Launchd standing execution verification and separately approved real App enrollment. |
+| Rex Tailscale enrollment and identity | **Previously verified (2026-12-04):** Confirmed embedded Tailscale stayed disabled before and after restart and reboot; inspected version-matched `server.tailscale.enable` schema read-only. | No enrollment in this slice. Verify dedicated enrolled node persistence and access denials only after separate authorization. |
+| Deterministic PR-only GitHub publishing (supersedes mandatory GitHub governance verification & personal `gh` lookup) | **Previously verified (deterministic synthetic & cross-process crash-recovery, 2026-12-05; mandatory ruleset verification superseded):** Removed `internal/publish/rules.go`, `internal/publish/owner_gh.go`, `-owner-gh`, `-ci-check`, `-ci-app-id`, `-owner-review-ruleset-id`, and standing-policy governance fields. Implemented immutable trusted task assignments (`internal/publish/task.go`), actual GitHub default-branch resolution when target branch is omitted, per-task cross-process publishing transaction serialization (`internal/secretstore.AcquireLock`), pre-mutation verification of existing PRs (open, draft, unmerged, matching repo/branches), deterministic PR-only publishing (`internal/publish/publish.go`), durable intent reconciliation, and explicit trust-boundary documentation. Unchanged in this slice. (Prior `-owner-gh` and ruleset evidence preserved as historical record.) | Launchd standing-daemon execution and separately approved live real-repository draft trial. |
 | Outpost uses only Basecamp | Approved architecture and existing disposable relay evidence. | Production auth and task-scoped relay remain gated. |
-| Zero operational inference, enrollment and production changes | All preparation, runtime, reboot, and rollback checks were deterministic and synthetic with zero operational inference, no Tailscale enrollment, and legacy personal `org.basecamp.control` and personal Rex intact through rollback. | Keep future trials synthetic until separately approved. |
+| Zero operational inference, enrollment and production changes | **Verified (2026-12-04/2026-12-05):** All preparation, runtime, reboot, rollback, and production-module build/evaluation checks were deterministic and synthetic with zero operational inference, no real credential enrollment, no Tailscale enrollment, no dotfiles edits, and no host activation in this slice. | Keep future trials synthetic until separately approved. |

@@ -60,6 +60,9 @@
       packages = [pkgs.tart pkgs.softnet pkgs.go pkgs.git];
     };
 
+    darwinModules.default = import ./nix/darwin-basecamp.nix {
+      inherit basecamp tartOffline;
+    };
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;
     };

@@ -31,6 +31,7 @@ Use the printed path as `state` in a second terminal. The daemon creates `profil
 basecamp=/tmp/basecamp
 state=/tmp/bc-control.REPLACE
 (umask 077; printf '%s\n' '{"mode":"mock"}' > "$state/profiles/demo.json")
+"$basecamp" status -state "$state"
 "$basecamp" project -state "$state" register demo
 "$basecamp" project -state "$state" list
 "$basecamp" project -state "$state" inspect demo
@@ -79,9 +80,9 @@ The daemon job ID carries through to the immutable `task-<job-id>.json` trusted 
 
 ## Opt-in nix-darwin service
 
-The [dedicated service environment candidate](service-environment.md) uses distinct system LaunchDaemons and a fresh synthetic state directory. The personal LaunchAgent below describes the deployed pilot path.
+For the dedicated non-admin `basecamp` system service (recommended production path), import `basecamp.darwinModules.default` and configure `services.basecamp` as documented in [the dedicated service runbook](service-environment.md#production-nix-darwin-module-darwinmodulesdefault) and [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix). That module runs `basecamp serve -state /private/var/db/basecamp/control -secrets /private/var/db/basecamp/secrets` under system LaunchDaemon `org.basecamp.daemon` (UID/GID `5500`), starts cleanly without enrolled credentials, and exposes read-only status diagnostics through `basecamp status -state /private/var/db/basecamp/control`.
 
-Import `basecamp.darwinModules.control` into the owner's configuration. The user LaunchAgent runs as the nix-darwin primary user. It starts in that user's login session and uses the same local CLI and owner-private state directory. Confirm `system.primaryUser` and the state path before activating an owner-reviewed host configuration. [nix-darwin LaunchAgent options](https://nix-darwin.github.io/nix-darwin/manual/#opt-launchd.user.agents)
+The legacy personal LaunchAgent below describes the earlier deployed pilot path (`basecamp.darwinModules.control`). Import `basecamp.darwinModules.control` into the owner's configuration only if maintaining that personal LaunchAgent. The user LaunchAgent runs as the nix-darwin primary user. It starts in that user's login session and uses the same local CLI and owner-private state directory. Confirm `system.primaryUser` and the state path before activating an owner-reviewed host configuration. [nix-darwin LaunchAgent options](https://nix-darwin.github.io/nix-darwin/manual/#opt-launchd.user.agents)
 
 ```nix
 services.basecamp.control = {
