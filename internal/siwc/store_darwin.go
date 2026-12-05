@@ -1,3 +1,5 @@
+//go:build darwin && keychainfixture
+
 package siwc
 
 import (
@@ -13,20 +15,18 @@ import (
 	"github.com/tmc/apple/security"
 )
 
-const (
-	service = "dev.basecamp.siwc"
-	account = "subscription"
-)
+type legacyKeychainStore interface {
+	read() ([]byte, error)
+	write([]byte) error
+	remove() error
+	close() error
+}
 
 var storeInteraction sync.Mutex
 
-// Only the host process reads this item. File-based Keychain uses the item's
-// ACL and the current login session. A locked store must fail without a prompt.
-func openStore(path string) (sessionStore, error) {
-	return openNamedStore(path, service, account)
-}
-
-func openNamedStore(path, service, account string) (sessionStore, error) {
+// Historical login-Keychain probe helper retained only under the opt-in
+// keychainfixture build tag for experiments/login-keychain.
+func openNamedStore(path, service, account string) (legacyKeychainStore, error) {
 	storeInteraction.Lock()
 	runtime.LockOSThread()
 	var allowed bool

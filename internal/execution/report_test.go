@@ -20,4 +20,8 @@ func TestReportUsesOnlyAllowlistedFields(t *testing.T) {
 	if e.Valid() {
 		t.Fatal("accepted a draft receipt from the provider stage")
 	}
+	legacy := Event{Stage: Subscription, Outcome: Failed, Reason: legacySessionUnavailable}
+	if !legacy.Valid() {
+		t.Fatal("rejected historical Keychain subscription failure reason in version 1 snapshot")
+	}
 }

@@ -1,5 +1,5 @@
 // Host-only bridge to the pinned SIWC DevKit. stdin/stdout are private pipes
-// owned by Basecamp. Only the parent can read or replace the Keychain record.
+// owned by Basecamp. Only the parent can read or replace the credential file.
 import { join, isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -7,6 +7,16 @@ import { pathToFileURL } from "node:url";
 const model = "gpt-6.1-sol";
 const scopes = ["chatgpt.tokens.use.direct", "resource.invoke"];
 const minimumLifetime = 4 * 60_000; // leaves room for the Go adapter's 3m preflight
+const permanentRefreshErrors = new Set([
+  "invalid_grant",
+  "invalid_refresh_token",
+  "token_expired",
+  "refresh_token_expired",
+  "refresh_token_invalidated",
+  "refresh_token_reused",
+  "account_mismatch",
+  "invalid_id_token",
+]);
 
 // Exit codes are the only failure detail sent to the Go parent.
 class SessionFailure extends Error {
@@ -36,6 +46,9 @@ export async function useSession({ record, registration }, action, sdk, emit, si
   if (action === "enroll" && !record) {
     const issued = await sdk.authorize({
       appName: "basecamp", appId: "basecamp", redirectPort: 0, sendHostId: true,
+      openBrowser: async (url) => {
+        await emit({ authorizeUrl: url });
+      },
     }, { clientId: registration.clientId, subject: registration.subject }, registration.hostId, signal);
     try {
       if (!usable(issued, registration)) throw new Error("unexpected subscription grant");
@@ -68,9 +81,12 @@ export async function useSession({ record, registration }, action, sdk, emit, si
       record = await sdk.refreshConnection(record, signal, (pendingRefresh) => save({ ...record, pendingRefresh }));
     } catch (cause) {
       if (cause instanceof SessionFailure) throw cause;
+      if (permanentRefreshErrors.has(cause?.code)) {
+        throw new SessionFailure(8, "subscription session revoked or invalid", { cause });
+      }
       throw new SessionFailure(5, "subscription renewal failed", { cause });
     }
-    if (!usable(record, registration) || record.pendingRefresh) throw new SessionFailure(5, "unexpected renewed subscription grant");
+    if (!usable(record, registration) || record.pendingRefresh) throw new SessionFailure(8, "unexpected renewed subscription grant");
     await save(record);
   }
   const { accessToken, expiresAt } = record.credentials;
@@ -81,6 +97,9 @@ export async function useSession({ record, registration }, action, sdk, emit, si
   try {
     models = await sdk.listModels(accessToken, signal);
   } catch (cause) {
+    if (cause?.status === 401 || cause?.code === "invalid_token") {
+      throw new SessionFailure(3, "subscription credentials rejected", { cause });
+    }
     throw new SessionFailure(7, "subscription eligibility check failed", { cause });
   }
   if (!models.some(({ slug }) => slug === model)) throw new SessionFailure(7, "configured model is unavailable");
@@ -102,7 +121,12 @@ if (import.meta.main) {
       await new Promise((resolve, reject) => {
         process.stdout.write(JSON.stringify(message) + "\n", (error) => error ? reject(error) : resolve());
       });
-      if (message.record && (await lines.next()).value !== "stored") throw new Error("Keychain rejected the record");
+      if (message.authorizeUrl && (await lines.next()).value !== "opened") {
+        throw new Error("host rejected browser authorization handoff");
+      }
+      if (message.record && (await lines.next()).value !== "stored") {
+        throw new Error("credential store rejected the record");
+      }
     }, AbortSignal.timeout(action === "enroll" ? 4.5 * 60_000 : 50_000));
   } catch (error) {
     process.exitCode = error instanceof SessionFailure ? error.code : 1;

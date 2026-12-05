@@ -156,8 +156,10 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
 		}
 	}
-	if p.AppKeychain == p.Subscription.Keychain || (p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
-		return failPolicy(errors.New("standing policy requires separate Keychains and an absolute ruleset reader"))
+	if (p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
+		p.AppKeychain == p.Subscription.StoreDir || filepath.Dir(p.AppKeychain) == p.Subscription.StoreDir)) ||
+		(p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
+		return failPolicy(errors.New("standing policy requires a separate subscription store and an absolute ruleset reader"))
 	}
 	digest, err := hex.DecodeString(p.ImageSHA256)
 	if err != nil || len(digest) != 32 {
@@ -309,20 +311,24 @@ func runSubscription(ctx context.Context, args []string) error {
 		if err := p.checkUsage(time.Now()); err != nil {
 			return err
 		}
-		terminal, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+		terminal, closeTerminal, err := openOwnerTerminal()
 		if err != nil {
-			return errors.New("owner enrollment requires an interactive Mac terminal")
+			return err
 		}
-		defer terminal.Close()
+		defer closeTerminal()
 		fmt.Fprintln(terminal, "In https://chatgpt.com/settings/usage, verify Basecamp may use your included plan and that app credit use, automatic reload and any workspace paid overage are off.")
+		p.Subscription.Authorize = func(_ context.Context, authorizeURL string) error {
+			_, err := fmt.Fprintf(terminal, "\nOpen this authorization URL in your personal browser on this Mac to complete sign-in:\n%s\n\nWaiting for the local loopback callback...\n", authorizeURL)
+			return err
+		}
 	}
 	if _, err := p.Subscription.Action(ctx, action); err != nil {
 		return err
 	}
 	if action == "enroll" {
-		fmt.Println("Standing ChatGPT session enrolled in the dedicated Mac Keychain.")
+		fmt.Println("Standing ChatGPT session enrolled in the private Basecamp credential store.")
 	} else {
-		fmt.Println("Standing ChatGPT session revocation confirmed and the Keychain record removed.")
+		fmt.Println("Standing ChatGPT session revocation confirmed and the local credential record removed.")
 	}
 	return nil
 }
@@ -347,8 +353,8 @@ func standingDir(name string) (string, error) {
 	}
 	dir := filepath.Dir(name)
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || !privateOwner(info) {
-		return "", errors.New("standing policy directory must be owner-only")
+	if err != nil || !info.IsDir() || !privateOwner(info) || info.Mode().Perm() != 0o700 {
+		return "", errors.New("standing policy directory must be owner-only mode 0700")
 	}
 	return dir, nil
 }
@@ -388,8 +394,20 @@ func readStandingPolicy(name, dir, pin string) (standingPolicy, error) {
 	if pin != "" && p.policyDigest != pin {
 		return p, errors.New("standing policy no longer matches the registered SHA-256")
 	}
-	p.Subscription.Keychain = filepath.Join(dir, "siwc.keychain-db")
+	if p.Subscription.StoreDir == "" {
+		p.Subscription.StoreDir = filepath.Join(dir, "siwc")
+	}
 	return p, nil
+}
+
+func openOwnerTerminal() (*os.File, func(), error) {
+	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
+		return tty, func() { _ = tty.Close() }, nil
+	}
+	if isTerminal(os.Stdin) && isTerminal(os.Stderr) {
+		return os.Stderr, func() {}, nil
+	}
+	return nil, nil, errors.New("owner enrollment requires an interactive Mac terminal")
 }
 
 func privateOwner(info os.FileInfo) bool {

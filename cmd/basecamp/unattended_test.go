@@ -227,7 +227,7 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 		{name: "exhausted", exhausted: true, wantStage: execution.Policy, wantReason: execution.AllowanceExhausted, wantAttempts: 1},
 		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
 		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
-		{name: "Keychain refuses subscription", sessionErr: execution.OSStatus(-25308), wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
+		{name: "unsafe subscription store", sessionErr: siwc.ErrUnsafeStore, wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revoked", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevokedAfterStorageFailure), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "invalid access token", invalidToken: true, wantStage: execution.Subscription, wantReason: execution.SessionInvalid, wantPublisher: 1, wantSession: 1},
 		{name: "policy changed during preflight", changePolicy: true, wantStage: execution.Admission, wantReason: execution.PolicyUnavailable, wantPublisher: 1, wantSession: 1},
@@ -337,5 +337,103 @@ done
 				}
 			}
 		})
+	}
+}
+
+func TestStandingPreflightWithFileStoreRefusesBeforeAdmission(t *testing.T) {
+	rawDir := t.TempDir()
+	realDir, err := filepath.EvalSymlinks(rawDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(realDir, "standing")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(dir, -1, os.Getegid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, "init", "--quiet", "--template=", "--initial-branch=main").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "base").CombinedOutput(); err != nil {
+		t.Fatalf("git commit: %v %s", err, out)
+	}
+
+	pubPath := filepath.Join(dir, "publisher")
+	pubScript := `#!/bin/sh
+set -eu
+for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup publisher; do
+  printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+done
+`
+	if err := os.WriteFile(pubPath, []byte(pubScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(dir, "helper.mjs")
+	helperBytes := []byte("export {};\n")
+	if err := os.WriteFile(helperPath, helperBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regPath := filepath.Join(dir, "registration.json")
+	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_fixture","subject":"acct-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(dir, "siwc")
+
+	p := standingPolicy{
+		ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
+		Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
+		Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
+		InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
+		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: pubPath,
+		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))), AllowedPaths: []string{"README.md"},
+		Subscription: siwc.Config{
+			Node:         "/usr/bin/false",
+			Helper:       helperPath,
+			HelperSHA256: fmt.Sprintf("%x", sha256.Sum256(helperBytes)),
+			DevKit:       dir,
+			Registration: regPath,
+			StoreDir:     storeDir,
+		},
+	}
+
+	// Case 1: Missing store directory fails with SessionMissing and charges zero attempts.
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	if err := p.executeJob(ctx, dir, "Check missing store", p.Subscription.Action, nil, standingExecution{id: "missing-store"}); err == nil {
+		t.Fatal("expected failure for missing credential store")
+	}
+	if n, _ := countAttempts(dir); n != 0 {
+		t.Fatalf("charged %d attempts despite missing store", n)
+	}
+	last := events[len(events)-1]
+	if last.Stage != execution.Subscription || last.Outcome != execution.Failed || last.Reason != execution.SessionMissing {
+		t.Fatalf("unexpected evidence for missing store: %+v", events)
+	}
+
+	// Case 2: Overly permissive store directory (0755) fails with SessionUnavailable and charges zero attempts.
+	if err := os.Mkdir(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	events = nil
+	if err := p.executeJob(ctx, dir, "Check unsafe store", p.Subscription.Action, nil, standingExecution{id: "unsafe-store"}); err == nil {
+		t.Fatal("expected failure for 0755 store directory")
+	}
+	if n, _ := countAttempts(dir); n != 0 {
+		t.Fatalf("charged %d attempts despite unsafe store", n)
+	}
+	last = events[len(events)-1]
+	if last.Stage != execution.Subscription || last.Outcome != execution.Failed || last.Reason != execution.SessionUnavailable {
+		t.Fatalf("unexpected evidence for unsafe store: %+v", events)
 	}
 }
