@@ -141,6 +141,50 @@ func (s *server) schedule() {
 	}
 }
 
+func (s *server) status() Status {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	activeJobs := 0
+	pending := 0
+	for _, job := range s.state.Jobs {
+		if active(job.Status) {
+			activeJobs++
+		}
+		if job.Review != nil && job.Review.Acknowledged.IsZero() {
+			pending++
+		}
+	}
+	st := Status{
+		Service:        "basecamp",
+		StateDir:       s.dir,
+		Projects:       len(s.state.Projects),
+		Jobs:           len(s.state.Jobs),
+		ActiveJobs:     activeJobs,
+		PendingReviews: pending,
+	}
+	if dp, ok := s.runner.(DiagnosticsProvider); ok {
+		d := dp.Diagnostics()
+		st.AllowStanding = d.AllowStanding
+		st.SecretsDir = d.SecretsDir
+		st.Credentials = d.Credentials
+	}
+	if !st.AllowStanding {
+		st.StandingBlockedReasons = append(st.StandingBlockedReasons, "standing_execution_disabled")
+	}
+	if st.Credentials != nil {
+		if st.Credentials.SIWC != "present" {
+			st.StandingBlockedReasons = append(st.StandingBlockedReasons, "siwc_"+st.Credentials.SIWC)
+		}
+		if st.Credentials.GitHubAppKey != "present" {
+			st.StandingBlockedReasons = append(st.StandingBlockedReasons, "github_app_key_"+st.Credentials.GitHubAppKey)
+		}
+	} else if st.SecretsDir == "" {
+		st.StandingBlockedReasons = append(st.StandingBlockedReasons, "secrets_dir_unconfigured")
+	}
+	st.StandingReady = len(st.StandingBlockedReasons) == 0
+	return st
+}
+
 func (s *server) view(p Project) ProjectView {
 	v := ProjectView{Project: p}
 	profile, err := s.runner.Profile(p.ID, p.Pin)

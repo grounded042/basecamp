@@ -23,13 +23,21 @@ func controlFlags(name string) (*flag.FlagSet, *string) {
 func runControlServer(ctx context.Context, args []string) error {
 	flags, dir := controlFlags("serve")
 	standing := flags.Bool("allow-standing", false, "allow jobs with a registered standing policy")
+	secrets := flags.String("secrets", "", "optional absolute private secrets root directory for read-only status diagnostics")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
-		return errors.New("usage: basecamp serve [-state DIR] [-allow-standing]")
+		return errors.New("usage: basecamp serve [-state DIR] [-secrets DIR] [-allow-standing]")
 	}
-	return control.Serve(ctx, *dir, projectRunner{dir: filepath.Join(*dir, "profiles"), allowStanding: *standing})
+	if *secrets != "" && (!filepath.IsAbs(*secrets) || filepath.Clean(*secrets) != *secrets) {
+		return errors.New("expected a clean absolute secrets path")
+	}
+	return control.Serve(ctx, *dir, projectRunner{
+		dir:           filepath.Join(*dir, "profiles"),
+		secretsDir:    *secrets,
+		allowStanding: *standing,
+	})
 }
 
 func runControlClient(ctx context.Context, kind string, args []string) error {
@@ -60,7 +68,10 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 }
 
 func controlRoute(kind string, args []string) (method, path string, body any, watch bool, err error) {
-	usage := errors.New("use project list|register|inspect|pause|resume|jobs|reviews, job submit|inspect|logs|watch|cancel|ack, or reviews. Put -state before the subcommand")
+	usage := errors.New("use status, project list|register|inspect|pause|resume|jobs|reviews, job submit|inspect|logs|watch|cancel|ack, or reviews. Put -state before the subcommand")
+	if kind == "status" && len(args) == 0 {
+		return "GET", "/status", nil, false, nil
+	}
 	if kind == "reviews" && len(args) == 0 {
 		return "GET", "/reviews", nil, false, nil
 	}

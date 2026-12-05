@@ -124,3 +124,73 @@ func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T
 		}
 	}
 }
+
+func TestControlDiagnosticsAndStatusRoute(t *testing.T) {
+	method, path, body, watch, err := controlRoute("status", nil)
+	if err != nil || method != "GET" || path != "/status" || body != nil || watch {
+		t.Fatalf("unexpected status route: %s %s %v %v %v", method, path, body, watch, err)
+	}
+	if _, _, _, _, err := controlRoute("status", []string{"extra"}); err == nil {
+		t.Fatal("status route accepted unexpected argument")
+	}
+
+	root := t.TempDir()
+	secrets := filepath.Join(root, "secrets")
+	if err := os.Mkdir(secrets, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := projectRunner{dir: filepath.Join(root, "profiles"), secretsDir: secrets, allowStanding: false}
+	d := r.Diagnostics()
+	if d.AllowStanding || d.SecretsDir != secrets || d.Credentials == nil ||
+		d.Credentials.SIWC != "not_enrolled" || d.Credentials.GitHubAppKey != "not_enrolled" {
+		t.Fatalf("unexpected empty diagnostics: %+v", d)
+	}
+
+	// Present valid 0700/0600 files (metadata only; never read secret contents).
+	for _, sub := range []string{"siwc", "github-app"} {
+		if err := os.Mkdir(filepath.Join(secrets, sub), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(secrets, "siwc", "session.json"), []byte("unreadable-canary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secrets, "github-app", "app-key.pem"), []byte("unreadable-canary"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d = r.Diagnostics()
+	if d.Credentials.SIWC != "present" || d.Credentials.GitHubAppKey != "present" {
+		t.Fatalf("expected present credentials, got %+v", d.Credentials)
+	}
+
+	// Unsafe mode on credential file fails closed to "unsafe".
+	if err := os.Chmod(filepath.Join(secrets, "github-app", "app-key.pem"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d = r.Diagnostics()
+	if d.Credentials.GitHubAppKey != "unsafe" || d.Credentials.SIWC != "present" {
+		t.Fatalf("expected unsafe github-app key on 0644, got %+v", d.Credentials)
+	}
+
+	// Symlink credential file fails closed to "unsafe".
+	if err := os.Remove(filepath.Join(secrets, "github-app", "app-key.pem")); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "outside.pem")
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(secrets, "github-app", "app-key.pem")); err != nil {
+		t.Fatal(err)
+	}
+	d = r.Diagnostics()
+	if d.Credentials.GitHubAppKey != "unsafe" {
+		t.Fatalf("expected unsafe on symlink, got %+v", d.Credentials)
+	}
+
+	// /nix/store secrets root fails closed to "unsafe".
+	nixRunner := projectRunner{secretsDir: "/nix/store/basecamp-secrets"}
+	if got := nixRunner.Diagnostics().Credentials; got.SIWC != "unsafe" || got.GitHubAppKey != "unsafe" {
+		t.Fatalf("expected unsafe for /nix/store path, got %+v", got)
+	}
+}

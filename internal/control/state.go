@@ -101,6 +101,35 @@ type Runner interface {
 	Run(context.Context, Project, Job, func(string) error) (*Review, error)
 }
 
+type CredentialStatus struct {
+	SIWC         string `json:"siwc"`
+	GitHubAppKey string `json:"github_app_key"`
+}
+
+type Diagnostics struct {
+	AllowStanding bool              `json:"allow_standing"`
+	SecretsDir    string            `json:"secrets_dir,omitempty"`
+	Credentials   *CredentialStatus `json:"credentials,omitempty"`
+}
+
+type Status struct {
+	Service                string            `json:"service"`
+	StateDir               string            `json:"state_dir"`
+	AllowStanding          bool              `json:"allow_standing"`
+	SecretsDir             string            `json:"secrets_dir,omitempty"`
+	Credentials            *CredentialStatus `json:"credentials,omitempty"`
+	Projects               int               `json:"projects"`
+	Jobs                   int               `json:"jobs"`
+	ActiveJobs             int               `json:"active_jobs"`
+	PendingReviews         int               `json:"pending_reviews"`
+	StandingReady          bool              `json:"standing_ready"`
+	StandingBlockedReasons []string          `json:"standing_blocked_reasons,omitempty"`
+}
+
+type DiagnosticsProvider interface {
+	Diagnostics() Diagnostics
+}
+
 type snapshot struct {
 	Version  int                `json:"version"`
 	Projects map[string]Project `json:"projects"`

@@ -10,18 +10,82 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/secretstore"
 )
 
 const mockTimeout = 10 * time.Second
 
 type projectRunner struct {
 	dir           string
+	secretsDir    string
 	allowStanding bool
+}
+
+func (r projectRunner) Diagnostics() control.Diagnostics {
+	d := control.Diagnostics{
+		AllowStanding: r.allowStanding,
+		SecretsDir:    r.secretsDir,
+	}
+	if r.secretsDir != "" {
+		d.Credentials = &control.CredentialStatus{
+			SIWC:         inspectCredentialMetadata(r.secretsDir, "siwc", "session.json"),
+			GitHubAppKey: inspectCredentialMetadata(r.secretsDir, "github-app", "app-key.pem"),
+		}
+	}
+	return d
+}
+
+// inspectCredentialMetadata performs a strictly read-only metadata check on a
+// credential store path without reading secret contents or modifying disk state.
+func inspectCredentialMetadata(root, subDir, fileName string) string {
+	if root == "" || !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		root == "/nix/store" || strings.HasPrefix(root, "/nix/store/") {
+		return "unsafe"
+	}
+	checkDir := func(path string) (exists bool, safe bool) {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, true
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 ||
+			!privateOwner(info) || info.Mode()&secretstore.PermMask != secretstore.DirPerm ||
+			secretstore.CheckNoACLPath(path) != nil {
+			return true, false
+		}
+		return true, true
+	}
+	exists, safe := checkDir(root)
+	if !safe {
+		return "unsafe"
+	}
+	if !exists {
+		return "not_enrolled"
+	}
+	subPath := filepath.Join(root, subDir)
+	exists, safe = checkDir(subPath)
+	if !safe {
+		return "unsafe"
+	}
+	if !exists {
+		return "not_enrolled"
+	}
+	filePath := filepath.Join(subPath, fileName)
+	info, err := os.Lstat(filePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return "not_enrolled"
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 ||
+		!privateOwner(info) || info.Mode()&secretstore.PermMask != secretstore.FilePerm ||
+		secretstore.CheckNoACLPath(filePath) != nil {
+		return "unsafe"
+	}
+	return "present"
 }
 
 type projectGrant struct {

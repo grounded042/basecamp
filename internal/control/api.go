@@ -16,6 +16,9 @@ import (
 
 func (s *server) routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, s.status(), nil)
+	})
 	mux.HandleFunc("GET /v1/projects", func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
 		ids := make([]string, 0, len(s.state.Projects))
