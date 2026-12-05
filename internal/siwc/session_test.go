@@ -64,13 +64,14 @@ type syntheticProvider struct {
 	refreshCount          int
 	modelsCount           int
 	jwksCalls             int
+	revokeAttempts        int
 	revokedTokens         []string
 	seenAccessTokens      []string
 	jwksMode              string // "", "503", "malformed", "empty", "missing-kid", "malformed-key", "rotated"
-	modelsMode            string // "", "401", "500", "empty", "missing-model"
+	modelsMode            string // "", "401", "500", "lost-response", "empty", "missing-model"
 	refreshMode           string // "", "invalid_grant", "refresh_token_reused", "wrong-sub", "wrong-sig", "wrong-iss", "wrong-aud", "expired-id", "no-id-token", "future-earliest-num", "future-earliest-str", "reuse-access"
 	authMode              string // "", "wrong-sub", "wrong-nonce", "missing-scope", "missing-id-token", "wrong-iss", "wrong-aud", "multi-aud-no-azp", "multi-aud-ok-azp", "multi-aud-bad-azp", "alg-none", "nbf-future", "expired-id", "bad-sig"
-	revokeMode            string // "", "400", "500-once", "500-always"
+	revokeMode            string // "", "400", "500-once", "500-always", "202", "204", "lost-response"
 	discoveryMode         string // "", "bad-origin", "redirect", "500"
 	revoke500Attempts     int
 	reissuedAccessToken   string
@@ -409,6 +410,7 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 	case "/api/accounts/oauth/revoke":
+		sp.revokeAttempts++
 		_ = r.ParseForm()
 		tok := r.Form.Get("token")
 		if r.Form.Get("client_id") != sp.clientID || r.Form.Get("token_type_hint") != "refresh_token" {
@@ -428,6 +430,26 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusInternalServerError)
 				return
 			}
+		case "202":
+			delete(sp.activeRefresh, tok)
+			sp.revokedTokens = append(sp.revokedTokens, tok)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		case "204":
+			delete(sp.activeRefresh, tok)
+			sp.revokedTokens = append(sp.revokedTokens, tok)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case "lost-response":
+			delete(sp.activeRefresh, tok)
+			sp.revokedTokens = append(sp.revokedTokens, tok)
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			return
 		}
 		delete(sp.activeRefresh, tok)
 		sp.revokedTokens = append(sp.revokedTokens, tok)
@@ -446,6 +468,14 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case "500":
 			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "lost-response":
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
 			return
 		case "empty", "missing-model":
 			_ = json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
@@ -1749,8 +1779,9 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 		t.Fatalf("expected access_denied ProtocolError, got %v", err)
 	}
 
-	// 3. Access-token 401 under write failure falls back to removing session.json
-	//    so the rejected access token is never reused; without falsely claiming revocation.
+	// 3. Access-token 401 under post-check write failure falls back to removing
+	//    session.json so the rejected access token is never reused, without
+	//    falsely claiming revocation. Pre-check write failure stops before /v1/models.
 	service := evalTempServiceDir(t)
 	storeDir := filepath.Join(service, "siwc")
 	regPath := filepath.Join(service, "registration.json")
@@ -1770,10 +1801,38 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 	sp.modelsMode = "401"
 	sp.seenAccessTokens = nil
 	sp.mu.Unlock()
+	// 3a. Failing write #1 (pre-check safety state) stops before dispatching /v1/models.
+	failPreCheckCfg := cfg
+	failPreCheckCfg.Authorize = nil
+	failPreCheckCfg.hooks = &storeHooks{
+		beforeWrite: func(call int, _ []byte) error {
+			if call == 1 {
+				return errors.New("simulated ENOSPC before models check")
+			}
+			return nil
+		},
+	}
+	if tok, err := failPreCheckCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrRotationStorage) || errors.Is(err, ErrRevocationConfirmed) {
+		t.Fatalf("expected ErrRotationStorage on pre-check write failure, got tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	if len(sp.seenAccessTokens) != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("/v1/models was called despite pre-check persistence failure: %v", sp.seenAccessTokens)
+	}
+	sp.mu.Unlock()
+
+	// 3b. Allowing write #1 (access_check_in_progress) then failing post-401 writes
+	//     falls back to removing session.json without claiming confirmed revocation.
 	failStripCfg := cfg
 	failStripCfg.Authorize = nil
 	failStripCfg.hooks = &storeHooks{
-		beforeWrite: func(int, []byte) error { return errors.New("simulated ENOSPC") },
+		beforeWrite: func(call int, _ []byte) error {
+			if call >= 2 {
+				return errors.New("simulated ENOSPC")
+			}
+			return nil
+		},
 	}
 	if tok, err := failStripCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrSessionInvalid) || errors.Is(err, ErrRevocationConfirmed) {
 		t.Fatalf("expected ErrSessionInvalid without confirmed revocation, got tok=%q err=%v", tok, err)

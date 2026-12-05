@@ -396,6 +396,301 @@ func TestSubprocessCrashRecoveryMatrix(t *testing.T) {
 			})
 		}
 	})
+
+	setupHealthy := func(t *testing.T) (*syntheticProvider, string, string, string) {
+		t.Helper()
+		service := evalTempServiceDir(t)
+		storeDir := filepath.Join(service, "siwc")
+		regPath := filepath.Join(service, "registration.json")
+		if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sp := newSyntheticProvider(t, clientID, subject)
+		cfg := Config{
+			Registration: regPath,
+			StoreDir:     storeDir,
+			Authorize:    sp.browserCallback(t, false),
+			client:       sp.newClient(nil),
+		}
+		if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+			t.Fatalf("initial enroll failed: %v", err)
+		}
+		return sp, regPath, storeDir, filepath.Join(storeDir, "session.json")
+	}
+
+	t.Run("access_rejection_401_simultaneous_persistence_invalidation_removal_failure_fresh_process", func(t *testing.T) {
+		t.Run("recovers_via_refresh_without_reusing_rejected_token", func(t *testing.T) {
+			sp, regPath, storeDir, sessionPath := setupHealthy(t)
+			sp.mu.Lock()
+			sp.modelsMode = "401"
+			sp.seenAccessTokens = nil
+			sp.mu.Unlock()
+
+			// Child 1 persists access_check_in_progress, gets HTTP 401 on /v1/models,
+			// then post-401 stripped persistence, reauth_required invalidation, AND remove() ALL fail.
+			code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "fail-all-after-intent")
+			if code == 0 || !strings.Contains(out, "ERR:session_invalid") || strings.Contains(out, "ERR:revocation_confirmed") {
+				t.Fatalf("child 1 expected ErrSessionInvalid without confirmed revocation: code=%d out=%q err=%q", code, out, errOut)
+			}
+
+			// Verify disk holds access_check_in_progress with NO rejected access token and recorded SHA-256 digest.
+			raw, err := os.ReadFile(sessionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var onDisk SessionRecord
+			if err := json.Unmarshal(raw, &onDisk); err != nil {
+				t.Fatalf("unmarshal session.json: %v %s", err, raw)
+			}
+			if onDisk.Status != StatusAccessCheckInProgress || onDisk.Credentials == nil ||
+				onDisk.Credentials.AccessToken != "" || onDisk.Credentials.ExpiresAt != 0 ||
+				onDisk.RejectedAccessSHA256 != sha256Hex("secret-access-init") ||
+				strings.Contains(string(raw), "secret-access-init") {
+				t.Fatalf("expected stripped access_check_in_progress on disk, got rec=%+v raw=%s", onDisk, raw)
+			}
+
+			// Restore healthy /v1/models and spawn a completely fresh OS subprocess.
+			// Fresh process MUST NOT reuse secret-access-init; it recovers via refresh.
+			sp.mu.Lock()
+			sp.modelsMode = ""
+			sp.seenAccessTokens = nil
+			sp.mu.Unlock()
+			code, out, errOut = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+			if code != 0 || !strings.Contains(out, "TOKEN:secret-access-rot-1") {
+				t.Fatalf("fresh process recovery after 401 failed: code=%d out=%q err=%q", code, out, errOut)
+			}
+			sp.mu.Lock()
+			seen := append([]string(nil), sp.seenAccessTokens...)
+			refreshes := sp.refreshCount
+			sp.mu.Unlock()
+			if refreshes != 1 || len(seen) != 1 || seen[0] != "secret-access-rot-1" {
+				t.Fatalf("fresh process reused rejected token or skipped refresh: refreshes=%d seen=%v", refreshes, seen)
+			}
+		})
+
+		t.Run("fails_closed_when_provider_also_rejects_refresh_token", func(t *testing.T) {
+			sp, regPath, storeDir, sessionPath := setupHealthy(t)
+			sp.mu.Lock()
+			sp.modelsMode = "401"
+			sp.mu.Unlock()
+			code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "fail-all-after-intent")
+			if code == 0 || !strings.Contains(out, "ERR:session_invalid") {
+				t.Fatalf("child 1 expected ErrSessionInvalid: code=%d out=%q err=%q", code, out, errOut)
+			}
+
+			sp.mu.Lock()
+			sp.modelsMode = ""
+			sp.refreshMode = "invalid_grant"
+			sp.seenAccessTokens = nil
+			sp.mu.Unlock()
+			code, out, errOut = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+			if code == 0 || !strings.Contains(out, "ERR:renewal_failed") {
+				t.Fatalf("fresh process expected ErrRenewalFailed on invalid_grant: code=%d out=%q err=%q", code, out, errOut)
+			}
+			sp.mu.Lock()
+			if len(sp.seenAccessTokens) != 0 {
+				sp.mu.Unlock()
+				t.Fatalf("fresh process sent rejected access token to /v1/models: %v", sp.seenAccessTokens)
+			}
+			sp.mu.Unlock()
+			raw, err := os.ReadFile(sessionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv, revConf, reason := inspectInvalidatedRecord(raw)
+			if !inv || revConf || reason != reasonCredentialRejected || strings.Contains(string(raw), "secret-") {
+				t.Fatalf("expected credential_rejected reauth_required, got inv=%v revConf=%v reason=%q raw=%s", inv, revConf, reason, raw)
+			}
+		})
+
+		t.Run("sigkill_after_401_before_post_rejection_write_blocks_reissued_token", func(t *testing.T) {
+			sp, regPath, storeDir, sessionPath := setupHealthy(t)
+			sp.mu.Lock()
+			sp.modelsMode = "401"
+			sp.mu.Unlock()
+
+			cmd, stdout, stderr := runHelper(t, sp.server.URL, regPath, storeDir, "access", "before-post-401-write")
+			waitForMarker(t, stdout, "MARKER:BEFORE_POST_401_WRITE", stderr)
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatalf("SIGKILL child: %v", err)
+			}
+			_ = cmd.Wait()
+
+			raw, err := os.ReadFile(sessionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"status":"access_check_in_progress"`) || strings.Contains(string(raw), "secret-access-init") {
+				t.Fatalf("expected stripped access_check_in_progress after SIGKILL, got: %s", raw)
+			}
+
+			// Even if the provider now accepts /v1/models AND misbehaves by re-issuing
+			// the exact rejected access token during refresh, a fresh subprocess MUST refuse it.
+			sp.mu.Lock()
+			sp.modelsMode = ""
+			sp.refreshMode = "reuse-access"
+			sp.reissuedAccessToken = "secret-access-init"
+			sp.seenAccessTokens = nil
+			sp.mu.Unlock()
+			code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+			if code == 0 || !strings.Contains(out, "ERR:session_invalid") {
+				t.Fatalf("fresh process accepted re-issued rejected token: code=%d out=%q err=%q", code, out, errOut)
+			}
+			sp.mu.Lock()
+			if len(sp.seenAccessTokens) != 0 {
+				sp.mu.Unlock()
+				t.Fatalf("re-issued rejected access token reached /v1/models: %v", sp.seenAccessTokens)
+			}
+			sp.refreshMode = ""
+			sp.reissuedAccessToken = ""
+			sp.mu.Unlock()
+
+			// Subsequent fresh subprocess refreshes cleanly to a brand-new access token.
+			code, out, errOut = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+			if code != 0 || !strings.Contains(out, "TOKEN:secret-access-rot-2") {
+				t.Fatalf("fresh recovery to new access token failed: code=%d out=%q err=%q", code, out, errOut)
+			}
+		})
+	})
+
+	t.Run("revoke_kill_after_local_invalidation_before_remote_revocation", func(t *testing.T) {
+		sp, regPath, storeDir, sessionPath := setupHealthy(t)
+		cmd, stdout, stderr := runHelper(t, sp.server.URL, regPath, storeDir, "revoke", "before-revoke-dispatch")
+		waitForMarker(t, stdout, "MARKER:BEFORE_REVOKE_DISPATCH", stderr)
+
+		// Durable local invalidation MUST already be on disk BEFORE remote revocation dispatch.
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"status":"revocation_in_progress"`) ||
+			strings.Contains(string(raw), "secret-") ||
+			strings.Contains(string(raw), `"revocation_confirmed":true`) {
+			t.Fatalf("expected tokenless revocation_in_progress before dispatch, got: %s", raw)
+		}
+		sp.mu.Lock()
+		if sp.revokeAttempts != 0 || len(sp.revokedTokens) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("remote revocation dispatched before pause: attempts=%d revoked=%v", sp.revokeAttempts, sp.revokedTokens)
+		}
+		sp.mu.Unlock()
+
+		// Terminate child with SIGKILL before POST /api/accounts/oauth/revoke.
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatalf("SIGKILL child: %v", err)
+		}
+		_ = cmd.Wait()
+
+		// Fresh subprocess access MUST fail closed with zero provider calls.
+		code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+		if code == 0 || !strings.Contains(out, "ERR:renewal_failed") {
+			t.Fatalf("fresh access after kill-before-revoke: code=%d out=%q err=%q", code, out, errOut)
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 || sp.modelsCount != 0 || sp.revokeAttempts != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("fresh process contacted provider after interrupted revocation: refreshes=%d models=%d revokes=%d", sp.refreshCount, sp.modelsCount, sp.revokeAttempts)
+		}
+		sp.mu.Unlock()
+		raw, err = os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv, revConf, reason := inspectInvalidatedRecord(raw)
+		if !inv || revConf || reason != reasonRevocationInterrupted || strings.Contains(string(raw), "secret-") {
+			t.Fatalf("expected revocation_interrupted reauth_required, got inv=%v revConf=%v reason=%q raw=%s", inv, revConf, reason, raw)
+		}
+
+		// Fresh enroll MUST be refused until revoke clears unconfirmed state.
+		code, _, _ = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "enroll-noop", "")
+		if code == 0 {
+			t.Fatal("fresh enroll silently overwrote unconfirmed interrupted revocation")
+		}
+		// Fresh revoke clears local file and MUST report ErrRevocationUnconfirmed (never claim confirmed).
+		code, out, errOut = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "revoke", "")
+		if code == 0 || !strings.Contains(out, "ERR:revocation_unconfirmed") || strings.Contains(out, "ERR:revocation_confirmed") {
+			t.Fatalf("fresh revoke expected unconfirmed warning: code=%d out=%q err=%q", code, out, errOut)
+		}
+		if _, err := os.Lstat(sessionPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("session.json remained after fresh revoke cleanup: %v", err)
+		}
+	})
+
+	t.Run("revoke_kill_after_remote_revocation_before_recording_result", func(t *testing.T) {
+		sp, regPath, storeDir, sessionPath := setupHealthy(t)
+		cmd, stdout, stderr := runHelper(t, sp.server.URL, regPath, storeDir, "revoke", "before-revoke-remove")
+		waitForMarker(t, stdout, "MARKER:BEFORE_REVOKE_REMOVE", stderr)
+
+		// Provider HAS confirmed remote revocation, but child has not yet removed/recorded result on disk.
+		sp.mu.Lock()
+		if sp.revokeAttempts != 1 || len(sp.revokedTokens) != 1 || sp.revokedTokens[0] != "secret-refresh-init-1" {
+			sp.mu.Unlock()
+			t.Fatalf("expected 1 remote revocation before remove pause: attempts=%d revoked=%v", sp.revokeAttempts, sp.revokedTokens)
+		}
+		sp.mu.Unlock()
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"status":"revocation_in_progress"`) || strings.Contains(string(raw), "secret-") {
+			t.Fatalf("expected tokenless revocation_in_progress on disk, got: %s", raw)
+		}
+
+		// SIGKILL child before removeOrFailClosed completes.
+		if err := cmd.Process.Kill(); err != nil {
+			t.Fatalf("SIGKILL child: %v", err)
+		}
+		_ = cmd.Wait()
+
+		// Fresh subprocess access MUST fail closed with zero provider calls.
+		code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+		if code == 0 || !strings.Contains(out, "ERR:renewal_failed") {
+			t.Fatalf("fresh access after kill-after-revoke: code=%d out=%q err=%q", code, out, errOut)
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 || sp.modelsCount != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("fresh process contacted provider after kill-after-revoke: refreshes=%d models=%d", sp.refreshCount, sp.modelsCount)
+		}
+		sp.mu.Unlock()
+
+		// Fresh enroll MUST be refused because confirmation was never durably recorded.
+		code, _, _ = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "enroll-noop", "")
+		if code == 0 {
+			t.Fatal("fresh enroll allowed before operator cleared unrecorded revocation outcome")
+		}
+		// Fresh revoke clears local file and honestly reports unconfirmed rather than claiming confirmed.
+		code, out, errOut = runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "revoke", "")
+		if code == 0 || !strings.Contains(out, "ERR:revocation_unconfirmed") || strings.Contains(out, "ERR:revocation_confirmed") {
+			t.Fatalf("fresh revoke after unrecorded outcome expected unconfirmed warning: code=%d out=%q err=%q", code, out, errOut)
+		}
+		if _, err := os.Lstat(sessionPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("session.json remained after revoke cleanup: %v", err)
+		}
+	})
+
+	t.Run("normal_healthy_reuse_across_fresh_subprocesses_without_refresh_or_reauth", func(t *testing.T) {
+		sp, regPath, storeDir, sessionPath := setupHealthy(t)
+		for i := 0; i < 3; i++ {
+			code, out, errOut := runFreshSubprocess(t, sp.server.URL, regPath, storeDir, "access", "")
+			if code != 0 || !strings.Contains(out, "TOKEN:secret-access-init") {
+				t.Fatalf("healthy reuse subprocess %d failed: code=%d out=%q err=%q", i, code, out, errOut)
+			}
+			raw, err := os.ReadFile(sessionPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(raw), `"status":"connected"`) || !strings.Contains(string(raw), `"secret-access-init"`) {
+				t.Fatalf("healthy reuse subprocess %d did not leave connected session on disk: %s", i, raw)
+			}
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 || sp.modelsCount != 3 {
+			sp.mu.Unlock()
+			t.Fatalf("healthy reuse triggered unexpected refresh: refreshes=%d models=%d", sp.refreshCount, sp.modelsCount)
+		}
+		sp.mu.Unlock()
+	})
 }
 
 func runCrashTestHelper() {
@@ -414,6 +709,10 @@ func runCrashTestHelper() {
 	base.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
 		if pauseMode == "before-dispatch" && req.Method == http.MethodPost && req.URL.Path == "/api/accounts/oauth/token" {
 			fmt.Println("MARKER:BEFORE_DISPATCH")
+			select {} // wait for SIGKILL from parent
+		}
+		if pauseMode == "before-revoke-dispatch" && req.Method == http.MethodPost && req.URL.Path == "/api/accounts/oauth/revoke" {
+			fmt.Println("MARKER:BEFORE_REVOKE_DISPATCH")
 			select {} // wait for SIGKILL from parent
 		}
 		cloned := req.Clone(req.Context())
@@ -454,6 +753,23 @@ func runCrashTestHelper() {
 				return nil
 			},
 		}
+	case "before-post-401-write":
+		hooks = &storeHooks{
+			beforeWrite: func(call int, _ []byte) error {
+				if call == 2 {
+					fmt.Println("MARKER:BEFORE_POST_401_WRITE")
+					select {} // wait for SIGKILL from parent
+				}
+				return nil
+			},
+		}
+	case "before-revoke-remove":
+		hooks = &storeHooks{
+			beforeRemove: func() error {
+				fmt.Println("MARKER:BEFORE_REVOKE_REMOVE")
+				select {} // wait for SIGKILL from parent
+			},
+		}
 	case "fail-all-after-intent":
 		hooks = &storeHooks{
 			beforeWrite: func(call int, _ []byte) error {
@@ -483,11 +799,17 @@ func runCrashTestHelper() {
 
 	tok, actErr := cfg.Action(context.Background(), action)
 	if actErr != nil {
+		if errors.Is(actErr, ErrSessionInvalid) {
+			fmt.Println("ERR:session_invalid")
+		}
 		if errors.Is(actErr, ErrRenewalFailed) {
 			fmt.Println("ERR:renewal_failed")
 		}
 		if errors.Is(actErr, ErrRotationStorage) {
 			fmt.Println("ERR:rotation_storage")
+		}
+		if errors.Is(actErr, ErrRevocationFailed) {
+			fmt.Println("ERR:revocation_failed")
 		}
 		if errors.Is(actErr, ErrRevocationConfirmed) {
 			fmt.Println("ERR:revocation_confirmed")
@@ -639,6 +961,12 @@ func TestDurableRefreshTransactionsDeterministic(t *testing.T) {
 						t.Errorf("unexpected replacement_pending_verification payload without id_token: %s", data)
 					}
 				}
+				if r.Status == StatusAccessCheckInProgress {
+					if r.Credentials == nil || r.Credentials.AccessToken != "" || r.Credentials.ExpiresAt != 0 ||
+						r.Credentials.RefreshToken == "" || r.RejectedAccessSHA256 == "" {
+						t.Errorf("unexpected access_check_in_progress payload: %s", data)
+					}
+				}
 				return nil
 			},
 		}
@@ -647,7 +975,7 @@ func TestDurableRefreshTransactionsDeterministic(t *testing.T) {
 		if err != nil || tok != "secret-access-rot-1" {
 			t.Fatalf("refresh without id_token failed: tok=%q err=%v", tok, err)
 		}
-		wantStates := []string{StatusRefreshInProgress, StatusReplacementPendingVerification, StatusConnected}
+		wantStates := []string{StatusRefreshInProgress, StatusReplacementPendingVerification, StatusAccessCheckInProgress, StatusConnected}
 		if strings.Join(observedStates, ",") != strings.Join(wantStates, ",") {
 			t.Fatalf("durable write sequence = %v, want %v", observedStates, wantStates)
 		}
@@ -1112,4 +1440,410 @@ func TestJavaScriptFreeCallbackRedirectAndSecurity(t *testing.T) {
 			t.Fatalf("listener remained open after Authorize returned for %s (status %d)", u, resp.StatusCode)
 		}
 	}
+}
+
+// TestAccessRejectionAndRevocationDurableTransactions verifies deterministic
+// pre-dispatch durable safety state for /v1/models access-token rejection and
+// explicit revocation, lost/ambiguous revocation responses, confirmed vs
+// unconfirmed revocation, and normal healthy reuse without refresh/reauth.
+func TestAccessRejectionAndRevocationDurableTransactions(t *testing.T) {
+	const (
+		hostID   = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
+		clientID = "oaiapp_access_revoke_fixture"
+		subject  = "acct-access-revoke"
+	)
+
+	newHealthyFixture := func(t *testing.T) (*syntheticProvider, Config, string, string) {
+		t.Helper()
+		service := evalTempServiceDir(t)
+		storeDir := filepath.Join(service, "siwc")
+		regPath := filepath.Join(service, "registration.json")
+		if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sp := newSyntheticProvider(t, clientID, subject)
+		cfg := Config{
+			Registration: regPath,
+			StoreDir:     storeDir,
+			Authorize:    sp.browserCallback(t, false),
+			client:       sp.newClient(nil),
+		}
+		if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+			t.Fatalf("enroll failed: %v", err)
+		}
+		cfg.Authorize = nil
+		return sp, cfg, storeDir, filepath.Join(storeDir, "session.json")
+	}
+
+	t.Run("access_check_pre_dispatch_write_failure_stops_without_models_request", func(t *testing.T) {
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+		failPre := cfg
+		failPre.hooks = &storeHooks{
+			beforeWrite: func(call int, data []byte) error {
+				if call == 1 {
+					if !strings.Contains(string(data), `"status":"access_check_in_progress"`) {
+						t.Errorf("first write before /v1/models was not access_check_in_progress: %s", data)
+					}
+					return errors.New("simulated EIO before /v1/models")
+				}
+				return nil
+			},
+		}
+		tok, err := failPre.Action(t.Context(), "access")
+		if tok != "" || !errors.Is(err, ErrRotationStorage) {
+			t.Fatalf("expected ErrRotationStorage, got tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		if sp.modelsCount != 0 || sp.refreshCount != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("provider contacted despite pre-check write failure: models=%d refreshes=%d", sp.modelsCount, sp.refreshCount)
+		}
+		sp.mu.Unlock()
+		// Original connected record remains intact and healthy reuse works next call.
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"status":"connected"`) || !strings.Contains(string(raw), `"secret-access-init"`) {
+			t.Fatalf("connected record corrupted after pre-check failure: %s", raw)
+		}
+		tok, err = cfg.Action(t.Context(), "access")
+		if err != nil || tok != "secret-access-init" {
+			t.Fatalf("healthy reuse after pre-check failure failed: tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("unexpected refresh during healthy reuse: %d", sp.refreshCount)
+		}
+		sp.mu.Unlock()
+	})
+
+	t.Run("access_401_simultaneous_persistence_invalidation_removal_failure_deterministic", func(t *testing.T) {
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+		sp.mu.Lock()
+		sp.modelsMode = "401"
+		sp.seenAccessTokens = nil
+		sp.mu.Unlock()
+
+		failAll := cfg
+		failAll.hooks = &storeHooks{
+			beforeWrite: func(call int, _ []byte) error {
+				if call >= 2 {
+					return errors.New("simulated EROFS post-401 write")
+				}
+				return nil
+			},
+			beforeRemove: func() error { return errors.New("simulated EROFS remove") },
+		}
+		tok, err := failAll.Action(t.Context(), "access")
+		if tok != "" || !errors.Is(err, ErrSessionInvalid) || errors.Is(err, ErrRevocationConfirmed) {
+			t.Fatalf("expected ErrSessionInvalid without confirmed revocation, got tok=%q err=%v", tok, err)
+		}
+
+		// Disk MUST hold access_check_in_progress with NO access token and recorded SHA-256 digest.
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var onDisk SessionRecord
+		if err := json.Unmarshal(raw, &onDisk); err != nil {
+			t.Fatal(err)
+		}
+		if onDisk.Status != StatusAccessCheckInProgress || onDisk.Credentials == nil ||
+			onDisk.Credentials.AccessToken != "" || onDisk.Credentials.ExpiresAt != 0 ||
+			onDisk.RejectedAccessSHA256 != sha256Hex("secret-access-init") ||
+			strings.Contains(string(raw), "secret-access-init") {
+			t.Fatalf("expected stripped access_check_in_progress on disk, got rec=%+v raw=%s", onDisk, raw)
+		}
+
+		// When storage and /v1/models recover, next call refreshes instead of reusing rejected token.
+		sp.mu.Lock()
+		sp.modelsMode = ""
+		sp.seenAccessTokens = nil
+		sp.mu.Unlock()
+		tok, err = cfg.Action(t.Context(), "access")
+		if err != nil || tok != "secret-access-rot-1" {
+			t.Fatalf("recovery after 401 simultaneous failure failed: tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		seen := append([]string(nil), sp.seenAccessTokens...)
+		refreshes := sp.refreshCount
+		sp.mu.Unlock()
+		if refreshes != 1 || len(seen) != 1 || seen[0] != "secret-access-rot-1" {
+			t.Fatalf("reused rejected access token or skipped refresh: refreshes=%d seen=%v", refreshes, seen)
+		}
+	})
+
+	t.Run("access_models_network_error_leaves_safe_state_while_500_preserves_reuse", func(t *testing.T) {
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+
+		// HTTP 500 is a definitive non-rejection response: restores connected and preserves reuse.
+		sp.mu.Lock()
+		sp.modelsMode = "500"
+		sp.mu.Unlock()
+		if tok, err := cfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) {
+			t.Fatalf("expected ErrEligibility on models 500, got tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		sp.modelsMode = ""
+		sp.mu.Unlock()
+		tok, err := cfg.Action(t.Context(), "access")
+		if err != nil || tok != "secret-access-init" {
+			t.Fatalf("expected reuse after transient models 500, got tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("transient models 500 triggered unnecessary refresh: %d", sp.refreshCount)
+		}
+		// Lost/ambiguous /v1/models response leaves access_check_in_progress (does not restore uncertain token).
+		sp.modelsMode = "lost-response"
+		sp.seenAccessTokens = nil
+		sp.mu.Unlock()
+		if tok, err := cfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) {
+			t.Fatalf("expected ErrEligibility on lost models response, got tok=%q err=%v", tok, err)
+		}
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"status":"access_check_in_progress"`) || strings.Contains(string(raw), "secret-access-init") {
+			t.Fatalf("expected access_check_in_progress after lost /v1/models response, got: %s", raw)
+		}
+		// Next call refreshes cleanly without reusing the uncertain access token or forcing reauth.
+		sp.mu.Lock()
+		sp.modelsMode = ""
+		sp.seenAccessTokens = nil
+		sp.mu.Unlock()
+		tok, err = cfg.Action(t.Context(), "access")
+		if err != nil || tok != "secret-access-rot-1" {
+			t.Fatalf("expected refresh recovery after lost models response, got tok=%q err=%v", tok, err)
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 1 || len(sp.seenAccessTokens) != 1 || sp.seenAccessTokens[0] != "secret-access-rot-1" {
+			sp.mu.Unlock()
+			t.Fatalf("unexpected recovery after lost models response: refreshes=%d seen=%v", sp.refreshCount, sp.seenAccessTokens)
+		}
+		sp.mu.Unlock()
+	})
+
+	t.Run("revoke_failure_to_persist_local_invalidation_stops_before_remote_dispatch", func(t *testing.T) {
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+		failRev := cfg
+		failRev.hooks = &storeHooks{
+			beforeWrite: func(call int, data []byte) error {
+				if call == 1 {
+					if !strings.Contains(string(data), `"status":"revocation_in_progress"`) || strings.Contains(string(data), "secret-") {
+						t.Errorf("first write during revoke was not tokenless revocation_in_progress: %s", data)
+					}
+					return errors.New("simulated EROFS before revoke")
+				}
+				return nil
+			},
+		}
+		if _, err := failRev.Action(t.Context(), "revoke"); !errors.Is(err, ErrRotationStorage) || errors.Is(err, ErrRevocationConfirmed) {
+			t.Fatalf("expected ErrRotationStorage without confirmed revocation, got: %v", err)
+		}
+		sp.mu.Lock()
+		if sp.revokeAttempts != 0 || len(sp.revokedTokens) != 0 {
+			sp.mu.Unlock()
+			t.Fatalf("remote revocation dispatched despite local invalidation write failure: attempts=%d revoked=%v", sp.revokeAttempts, sp.revokedTokens)
+		}
+		sp.mu.Unlock()
+		// Original session remains intact so operator can retry once storage is writable.
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil || !strings.Contains(string(raw), `"status":"connected"`) {
+			t.Fatalf("expected original session intact after pre-revoke write failure, got err=%v raw=%s", err, raw)
+		}
+		// Retry explicit revoke when storage is healthy succeeds cleanly.
+		if _, err := cfg.Action(t.Context(), "revoke"); err != nil {
+			t.Fatalf("retry revoke failed: %v", err)
+		}
+		if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("session.json remained after confirmed revoke: %v", statErr)
+		}
+		sp.mu.Lock()
+		if len(sp.revokedTokens) != 1 || sp.revokedTokens[0] != "secret-refresh-init-1" {
+			sp.mu.Unlock()
+			t.Fatalf("unexpected revokedTokens: %v", sp.revokedTokens)
+		}
+		sp.mu.Unlock()
+	})
+
+	t.Run("revoke_lost_and_ambiguous_responses_preserve_unconfirmed_distinction", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			revokeMode      string
+			failPostWrite   bool
+			wantDiskStatus  string
+			wantMinAttempts int
+		}{
+			{name: "lost_response", revokeMode: "lost-response", wantDiskStatus: StatusReauthRequired, wantMinAttempts: 2},
+			{name: "ambiguous_204", revokeMode: "204", wantDiskStatus: StatusReauthRequired, wantMinAttempts: 1},
+			{name: "ambiguous_202", revokeMode: "202", wantDiskStatus: StatusReauthRequired, wantMinAttempts: 1},
+			{name: "http_500_always", revokeMode: "500-always", wantDiskStatus: StatusReauthRequired, wantMinAttempts: 2},
+			{name: "http_400", revokeMode: "400", wantDiskStatus: StatusReauthRequired, wantMinAttempts: 1},
+			{name: "lost_response_plus_post_write_failure", revokeMode: "lost-response", failPostWrite: true, wantDiskStatus: StatusRevocationInProgress, wantMinAttempts: 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sp, cfg, _, sessionPath := newHealthyFixture(t)
+				sp.mu.Lock()
+				sp.revokeMode = tc.revokeMode
+				sp.mu.Unlock()
+
+				revCfg := cfg
+				if tc.failPostWrite {
+					revCfg.hooks = &storeHooks{
+						beforeWrite: func(call int, _ []byte) error {
+							if call >= 2 {
+								return errors.New("simulated EROFS post-revoke write")
+							}
+							return nil
+						},
+					}
+				}
+				_, err := revCfg.Action(t.Context(), "revoke")
+				if !errors.Is(err, ErrRevocationFailed) || !errors.Is(err, ErrRevocationUnconfirmed) || errors.Is(err, ErrRevocationConfirmed) {
+					t.Fatalf("case %q expected ErrRevocationFailed+ErrRevocationUnconfirmed only, got: %v", tc.name, err)
+				}
+				sp.mu.Lock()
+				if sp.revokeAttempts < tc.wantMinAttempts {
+					sp.mu.Unlock()
+					t.Fatalf("case %q revokeAttempts=%d, want >= %d", tc.name, sp.revokeAttempts, tc.wantMinAttempts)
+				}
+				sp.mu.Unlock()
+
+				raw, readErr := os.ReadFile(sessionPath)
+				if readErr != nil {
+					t.Fatalf("case %q session.json unexpectedly missing: %v", tc.name, readErr)
+				}
+				if strings.Contains(string(raw), "secret-") || strings.Contains(string(raw), `"revocation_confirmed":true`) {
+					t.Fatalf("case %q leaked token or falsely claimed confirmed revocation: %s", tc.name, raw)
+				}
+				if !strings.Contains(string(raw), `"status":"`+tc.wantDiskStatus+`"`) {
+					t.Fatalf("case %q expected disk status %q, got: %s", tc.name, tc.wantDiskStatus, raw)
+				}
+
+				// Access fails closed with zero provider calls.
+				if tok, accessErr := cfg.Action(t.Context(), "access"); tok != "" || !errors.Is(accessErr, ErrRenewalFailed) {
+					t.Fatalf("case %q access did not fail closed: tok=%q err=%v", tc.name, tok, accessErr)
+				}
+				sp.mu.Lock()
+				if sp.refreshCount != 0 || sp.modelsCount != 0 {
+					sp.mu.Unlock()
+					t.Fatalf("case %q access contacted provider: refreshes=%d models=%d", tc.name, sp.refreshCount, sp.modelsCount)
+				}
+				sp.mu.Unlock()
+
+				// Enroll is refused until explicit revoke clears unconfirmed local state.
+				enrollCfg := cfg
+				enrollCfg.Authorize = sp.browserCallback(t, false)
+				if _, enrollErr := enrollCfg.Action(t.Context(), "enroll"); enrollErr == nil {
+					t.Fatalf("case %q allowed silent re-enrollment despite unconfirmed revocation", tc.name)
+				}
+
+				// Second revoke clears local file while STILL honestly reporting unconfirmed.
+				if _, clearErr := cfg.Action(t.Context(), "revoke"); !errors.Is(clearErr, ErrRevocationUnconfirmed) || errors.Is(clearErr, ErrRevocationConfirmed) {
+					t.Fatalf("case %q clearing local unconfirmed state expected ErrRevocationUnconfirmed, got: %v", tc.name, clearErr)
+				}
+				if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("case %q session.json remained after local cleanup: %v", tc.name, statErr)
+				}
+			})
+		}
+	})
+
+	t.Run("revoke_confirmed_vs_remove_failure_after_200_and_from_access_check_state", func(t *testing.T) {
+		// A. Confirmed HTTP 200 (after 500-once retry) with failing remove() records revocation_confirmed=true.
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+		sp.mu.Lock()
+		sp.revokeMode = "500-once"
+		sp.mu.Unlock()
+		failRm := cfg
+		failRm.hooks = &storeHooks{
+			beforeRemove: func() error { return errors.New("simulated EROFS remove after 200") },
+		}
+		if _, err := failRm.Action(t.Context(), "revoke"); err == nil {
+			t.Fatal("expected remove error after confirmed 200")
+		}
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inv, revConf, reason := inspectInvalidatedRecord(raw)
+		if !inv || !revConf || reason != reasonRevocationConfirmed || strings.Contains(string(raw), "secret-") {
+			t.Fatalf("expected tokenless confirmed marker after remove failure, got inv=%v revConf=%v reason=%q raw=%s", inv, revConf, reason, raw)
+		}
+		// Subsequent healthy revoke clears the confirmed marker and returns nil!
+		if _, err := cfg.Action(t.Context(), "revoke"); err != nil {
+			t.Fatalf("clearing confirmed revocation marker failed: %v", err)
+		}
+		if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("session.json remained after clearing confirmed marker: %v", statErr)
+		}
+
+		// B. Explicit revoke from StatusAccessCheckInProgress durably invalidates and revokes RT.
+		sp2, cfg2, _, sessionPath2 := newHealthyFixture(t)
+		sp2.mu.Lock()
+		sp2.modelsMode = "lost-response"
+		sp2.mu.Unlock()
+		if _, err := cfg2.Action(t.Context(), "access"); !errors.Is(err, ErrEligibility) {
+			t.Fatalf("expected ErrEligibility on lost models response, got %v", err)
+		}
+		raw2, err := os.ReadFile(sessionPath2)
+		if err != nil || !strings.Contains(string(raw2), `"status":"access_check_in_progress"`) {
+			t.Fatalf("expected access_check_in_progress on disk, got err=%v raw=%s", err, raw2)
+		}
+		if _, err := cfg2.Action(t.Context(), "revoke"); err != nil {
+			t.Fatalf("explicit revoke from access_check_in_progress failed: %v", err)
+		}
+		sp2.mu.Lock()
+		if len(sp2.revokedTokens) != 1 || sp2.revokedTokens[0] != "secret-refresh-init-1" {
+			sp2.mu.Unlock()
+			t.Fatalf("unexpected revoked tokens from access_check_in_progress: %v", sp2.revokedTokens)
+		}
+		sp2.mu.Unlock()
+		if _, statErr := os.Lstat(sessionPath2); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("session.json remained after revoke: %v", statErr)
+		}
+	})
+
+	t.Run("normal_healthy_reuse_preserves_access_token_without_refresh_or_reauth", func(t *testing.T) {
+		sp, cfg, _, sessionPath := newHealthyFixture(t)
+		for i := 0; i < 5; i++ {
+			var writes []string
+			obs := cfg
+			obs.client = sp.newClient(nil)
+			obs.hooks = &storeHooks{
+				beforeWrite: func(_ int, data []byte) error {
+					var r SessionRecord
+					if err := json.Unmarshal(data, &r); err != nil {
+						t.Errorf("invalid JSON written: %v", err)
+					}
+					writes = append(writes, r.Status)
+					return nil
+				},
+			}
+			tok, err := obs.Action(t.Context(), "access")
+			if err != nil || tok != "secret-access-init" {
+				t.Fatalf("healthy reuse call %d failed: tok=%q err=%v", i, tok, err)
+			}
+			want := []string{StatusAccessCheckInProgress, StatusConnected}
+			if strings.Join(writes, ",") != strings.Join(want, ",") {
+				t.Fatalf("call %d write sequence = %v, want %v", i, writes, want)
+			}
+		}
+		sp.mu.Lock()
+		if sp.refreshCount != 0 || sp.modelsCount != 5 {
+			sp.mu.Unlock()
+			t.Fatalf("healthy reuse caused unexpected refresh: refreshes=%d models=%d", sp.refreshCount, sp.modelsCount)
+		}
+		sp.mu.Unlock()
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil || !strings.Contains(string(raw), `"status":"connected"`) || !strings.Contains(string(raw), `"secret-access-init"`) {
+			t.Fatalf("session.json not connected after healthy reuse: err=%v raw=%s", err, raw)
+		}
+	})
 }

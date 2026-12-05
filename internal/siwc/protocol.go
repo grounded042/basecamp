@@ -37,8 +37,10 @@ const (
 	RequestedScopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 
 	StatusConnected                      = "connected"
+	StatusAccessCheckInProgress          = "access_check_in_progress"
 	StatusRefreshInProgress              = "refresh_in_progress"
 	StatusReplacementPendingVerification = "replacement_pending_verification"
+	StatusRevocationInProgress           = "revocation_in_progress"
 	StatusReauthRequired                 = "reauth_required"
 
 	minimumAccessLifetime = 4 * time.Minute // leaves room for the Go adapter's 3m preflight
@@ -172,8 +174,9 @@ type PendingRefresh struct {
 }
 
 // SessionRecord is the persisted JSON payload inside session.json across the
-// four explicit durable states: connected, refresh_in_progress,
-// replacement_pending_verification, and reauth_required.
+// explicit durable states: connected, access_check_in_progress,
+// refresh_in_progress, replacement_pending_verification,
+// revocation_in_progress, and reauth_required.
 type SessionRecord struct {
 	Version              int                `json:"version,omitempty"`
 	ClientID             string             `json:"clientId,omitempty"`
@@ -182,6 +185,7 @@ type SessionRecord struct {
 	Scopes               []string           `json:"scopes,omitempty"`
 	SavedAt              string             `json:"savedAt,omitempty"`
 	RefreshStartedAt     string             `json:"refreshStartedAt,omitempty"`
+	RevocationStartedAt  string             `json:"revocationStartedAt,omitempty"`
 	Identity             *SessionIdentity   `json:"identity,omitempty"`
 	ProfileIDToken       string             `json:"profileIdToken,omitempty"`
 	Credentials          *StoredCredentials `json:"credentials,omitempty"`
@@ -1584,14 +1588,33 @@ func validateAuthorizeURLForIssuer(raw, expectedIssuer, expectedClientID, expect
 	return nil
 }
 
+func hasRequiredScopes(scopes []string) bool {
+	for _, scope := range requiredScopes {
+		if !slices.Contains(scopes, scope) {
+			return false
+		}
+	}
+	return true
+}
+
 func usableConnectedSession(rec *SessionRecord, reg RegistrationRecord) bool {
 	if rec == nil || rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Status != StatusConnected || rec.PendingRefresh != nil {
 		return false
 	}
-	for _, scope := range requiredScopes {
-		if !slices.Contains(rec.Scopes, scope) {
-			return false
-		}
+	if !hasRequiredScopes(rec.Scopes) {
+		return false
 	}
 	return rec.Credentials != nil && rec.Credentials.RefreshToken != ""
+}
+
+func usableAccessCheckSession(rec *SessionRecord, reg RegistrationRecord) bool {
+	if rec == nil || rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Status != StatusAccessCheckInProgress || rec.PendingRefresh != nil {
+		return false
+	}
+	if !hasRequiredScopes(rec.Scopes) {
+		return false
+	}
+	return rec.Credentials != nil && rec.Credentials.RefreshToken != "" &&
+		rec.Credentials.AccessToken == "" && rec.Credentials.ExpiresAt == 0 &&
+		rec.RejectedAccessSHA256 != ""
 }

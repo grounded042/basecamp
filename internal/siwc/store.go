@@ -537,11 +537,21 @@ func invalidatedMarkerBytes(reason string, revocationConfirmed bool) []byte {
 	return append(data, '\n')
 }
 
+// writeMarker atomically replaces session.json with a tokenless reauth_required
+// marker without falling back to unlinking the file. Use this when session.json
+// is already in a durable tokenless transaction state (refresh_in_progress or
+// revocation_in_progress) so that a write failure cannot delete an unconfirmed
+// marker and permit silent re-enrollment.
+func (s *fileStore) writeMarker(reason string, revocationConfirmed bool) error {
+	return s.write(invalidatedMarkerBytes(reason, revocationConfirmed))
+}
+
 // failClosed replaces session.json with a tokenless reauth_required marker,
 // falling back to unlinking session.json if atomic replacement fails.
-// Because refresh intent (StatusRefreshInProgress, tokenless) is persisted
-// before refresh dispatch, even simultaneous write and unlink failures after
-// dispatch leave no reusable credentials on disk across process restarts.
+// Because durable pre-dispatch states (access_check_in_progress,
+// refresh_in_progress, revocation_in_progress) are persisted before network
+// dispatch, even simultaneous write and unlink failures leave no reusable
+// invalidated credentials on disk across process restarts.
 func (s *fileStore) failClosed(reason string, revocationConfirmed bool) error {
 	marker := invalidatedMarkerBytes(reason, revocationConfirmed)
 	writeErr := s.write(marker)
@@ -564,7 +574,7 @@ func (s *fileStore) removeOrFailClosed(revocationConfirmed bool) error {
 	if revocationConfirmed {
 		reason = reasonRevocationConfirmed
 	}
-	fallbackErr := s.failClosed(reason, revocationConfirmed)
+	fallbackErr := s.writeMarker(reason, revocationConfirmed)
 	if fallbackErr == nil {
 		return removeErr
 	}
