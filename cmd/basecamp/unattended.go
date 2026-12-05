@@ -231,7 +231,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), nil)
 		}
 		result := execution.Finish(ctx, execution.Subscription, reason, err)
-		if reason == execution.SessionStorage {
+		if reason == execution.SessionStorage && (errors.Is(err, siwc.ErrRevokedAfterStorageFailure) || errors.Is(err, siwc.ErrRevocationFailed)) {
 			outcome := execution.Failed
 			var revokeReason execution.Reason = execution.CleanupFailed
 			if errors.Is(err, siwc.ErrRevokedAfterStorageFailure) {

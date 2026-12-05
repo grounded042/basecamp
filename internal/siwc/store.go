@@ -27,8 +27,7 @@ const (
 )
 
 var (
-	ErrUnsafeStore      = errors.New("standing SIWC credential store path, ownership, or permissions are unsafe")
-	ErrStoreQuarantined = errors.New("standing SIWC credential store is quarantined after simultaneous persistence and invalidation failure; run revoke and verify disconnection in ChatGPT Settings")
+	ErrUnsafeStore = errors.New("standing SIWC credential store path, ownership, or permissions are unsafe")
 )
 
 type ownerID struct {
@@ -37,11 +36,10 @@ type ownerID struct {
 }
 
 type storeHooks struct {
-	owner          *ownerID
-	beforeWrite    func(call int, data []byte) error
-	beforeRename   func(call int, tmpPath string, data []byte) error
-	beforeRemove   func() error
-	beforeTruncate func() error
+	owner        *ownerID
+	beforeWrite  func(call int, data []byte) error
+	beforeRename func(call int, tmpPath string, data []byte) error
+	beforeRemove func() error
 }
 
 type dirKey struct {
@@ -52,29 +50,7 @@ type dirKey struct {
 var (
 	processLocksMu sync.Mutex
 	processLocks   = make(map[dirKey]chan struct{})
-
-	poisonedMu     sync.Mutex
-	poisonedStores = make(map[dirKey]string)
 )
-
-func quarantineStore(key dirKey, reason string) {
-	poisonedMu.Lock()
-	poisonedStores[key] = reason
-	poisonedMu.Unlock()
-}
-
-func clearQuarantine(key dirKey) {
-	poisonedMu.Lock()
-	delete(poisonedStores, key)
-	poisonedMu.Unlock()
-}
-
-func isQuarantined(key dirKey) (string, bool) {
-	poisonedMu.Lock()
-	reason, ok := poisonedStores[key]
-	poisonedMu.Unlock()
-	return reason, ok
-}
 
 func acquireProcessLock(ctx context.Context, key dirKey) (func(), error) {
 	processLocksMu.Lock()
@@ -185,11 +161,11 @@ type fileStore struct {
 	writeCalls    int
 }
 
-func openStore(ctx context.Context, dir string, create, allowQuarantined bool, hooks *storeHooks) (sessionStore, error) {
-	return openFileStore(ctx, dir, create, allowQuarantined, hooks)
+func openStore(ctx context.Context, dir string, create bool, hooks *storeHooks) (sessionStore, error) {
+	return openFileStore(ctx, dir, create, hooks)
 }
 
-func openFileStore(ctx context.Context, dir string, create, allowQuarantined bool, hooks *storeHooks) (*fileStore, error) {
+func openFileStore(ctx context.Context, dir string, create bool, hooks *storeHooks) (*fileStore, error) {
 	owner, err := currentOwner()
 	if err != nil {
 		return nil, err
@@ -253,14 +229,6 @@ func openFileStore(ctx context.Context, dir string, create, allowQuarantined boo
 	if err != nil {
 		dirFile.Close()
 		return nil, err
-	}
-
-	if !allowQuarantined {
-		if _, poisoned := isQuarantined(key); poisoned {
-			releaseInProc()
-			dirFile.Close()
-			return nil, fmt.Errorf("%w: %w", ErrUnsafeStore, ErrStoreQuarantined)
-		}
 	}
 
 	lockPath := filepath.Join(dir, lockFileName)
@@ -539,7 +507,6 @@ func (s *fileStore) remove() error {
 	info, err := os.Lstat(dest)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			clearQuarantine(s.key)
 			return nil
 		}
 		return err
@@ -556,51 +523,13 @@ func (s *fileStore) remove() error {
 	if err := syncFile(s.dirFile); err != nil {
 		return err
 	}
-	clearQuarantine(s.key)
-	return nil
-}
-
-func (s *fileStore) truncateInPlace(marker []byte) error {
-	if s.hooks != nil && s.hooks.beforeTruncate != nil {
-		if err := s.hooks.beforeTruncate(); err != nil {
-			return err
-		}
-	}
-	if err := s.verifyDir(); err != nil {
-		return err
-	}
-	dest := s.sessionPath()
-	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			clearQuarantine(s.key)
-			return nil
-		}
-		return err
-	}
-	info, statErr := f.Stat()
-	if statErr != nil || checkOwnerAndMode(info, s.owner, false, storeFilePerm) != nil || checkNoACLFD(f.Fd()) != nil {
-		_ = f.Close()
-		return fmt.Errorf("%w: could not safely truncate credential file", ErrUnsafeStore)
-	}
-	// Best-effort write of the smaller tokenless marker; even if writing fails
-	// (e.g., ENOSPC), the file was already truncated to 0 bytes so old tokens
-	// are wiped and subsequent reads fail closed.
-	if len(marker) > 0 {
-		_, _ = f.Write(marker)
-	}
-	syncErr := syncFile(f)
-	closeErr := f.Close()
-	if err := errors.Join(syncErr, closeErr); err != nil {
-		return err
-	}
-	clearQuarantine(s.key)
 	return nil
 }
 
 func invalidatedMarkerBytes(reason string, revocationConfirmed bool) []byte {
 	rec := SessionRecord{
-		Status:              "reauth_required",
+		Version:             1,
+		Status:              StatusReauthRequired,
 		Reason:              reason,
 		RevocationConfirmed: revocationConfirmed,
 	}
@@ -608,29 +537,22 @@ func invalidatedMarkerBytes(reason string, revocationConfirmed bool) []byte {
 	return append(data, '\n')
 }
 
-// failClosed guarantees stale credentials cannot be silently reused even when
-// atomic persistence, marker replacement, and file removal fail simultaneously:
-// 1. Atomic write of tokenless reauth_required marker
-// 2. Unlink session.json
-// 3. In-place O_TRUNC overwrite of session.json
-// 4. In-process per-inode quarantine latch refusing all subsequent access/enroll
+// failClosed replaces session.json with a tokenless reauth_required marker,
+// falling back to unlinking session.json if atomic replacement fails.
+// Because refresh intent (StatusRefreshInProgress, tokenless) is persisted
+// before refresh dispatch, even simultaneous write and unlink failures after
+// dispatch leave no reusable credentials on disk across process restarts.
 func (s *fileStore) failClosed(reason string, revocationConfirmed bool) error {
 	marker := invalidatedMarkerBytes(reason, revocationConfirmed)
 	writeErr := s.write(marker)
 	if writeErr == nil {
-		clearQuarantine(s.key)
 		return nil
 	}
 	removeErr := s.remove()
 	if removeErr == nil {
 		return nil
 	}
-	truncErr := s.truncateInPlace(marker)
-	if truncErr == nil {
-		return nil
-	}
-	quarantineStore(s.key, reason)
-	return errors.Join(ErrStoreQuarantined, writeErr, removeErr, truncErr)
+	return errors.Join(writeErr, removeErr)
 }
 
 func (s *fileStore) removeOrFailClosed(revocationConfirmed bool) error {
@@ -638,9 +560,9 @@ func (s *fileStore) removeOrFailClosed(revocationConfirmed bool) error {
 	if removeErr == nil {
 		return nil
 	}
-	reason := "revocation_unconfirmed"
+	reason := reasonRevocationUnconfirmed
 	if revocationConfirmed {
-		reason = "revocation_confirmed"
+		reason = reasonRevocationConfirmed
 	}
 	fallbackErr := s.failClosed(reason, revocationConfirmed)
 	if fallbackErr == nil {

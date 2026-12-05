@@ -32,27 +32,30 @@ const (
 	DefaultModel    = "gpt-6.1-sol"
 	DefaultAppName  = "basecamp"
 	CallbackPath    = "/auth/callback"
+	CompletePath    = "/auth/complete"
 	DynamicClientID = "dynamic_agent_client"
 	RequestedScopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+	StatusConnected                      = "connected"
+	StatusRefreshInProgress              = "refresh_in_progress"
+	StatusReplacementPendingVerification = "replacement_pending_verification"
+	StatusReauthRequired                 = "reauth_required"
 
 	minimumAccessLifetime = 4 * time.Minute // leaves room for the Go adapter's 3m preflight
 	clockTolerance        = 5 * time.Second
 	maxProtocolBody       = 256 << 10
 	defaultRevokeBackoff  = 300 * time.Millisecond
+	cleanupRevokeTimeout  = 20 * time.Second
+	completeGraceTimeout  = 500 * time.Millisecond
 	jwksCooldown          = 30 * time.Second
 	maxPendingFutureSkew  = 5 * time.Minute
 )
 
 var (
-	requiredScopes     = []string{"chatgpt.tokens.use.direct", "resource.invoke"}
-	safeIDPattern      = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:[\]-]*$`)
-	callbackClientPat  = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
-	providerReqIDPat   = regexp.MustCompile(`^req_[a-zA-Z0-9_-]{1,96}$`)
-	callbackScript     = `history.replaceState(null, "", "/auth/complete");`
-	callbackScriptHash = func() string {
-		sum := sha256.Sum256([]byte(callbackScript))
-		return base64.StdEncoding.EncodeToString(sum[:])
-	}()
+	requiredScopes    = []string{"chatgpt.tokens.use.direct", "resource.invoke"}
+	safeIDPattern     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:[\]-]*$`)
+	callbackClientPat = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
+	providerReqIDPat  = regexp.MustCompile(`^req_[a-zA-Z0-9_-]{1,96}$`)
 
 	permanentRefreshCodes = map[string]bool{
 		"invalid_grant":             true,
@@ -72,6 +75,8 @@ var (
 	ErrRegistrationIncomplete          = errors.New("OpenAI did not complete app registration")
 	ErrCredentialRejected              = errors.New("OpenAI rejected the subscription credential")
 	ErrRevocationFailed                = errors.New("OpenAI did not confirm session revocation")
+	ErrRevocationConfirmed             = errors.New("OpenAI confirmed remote revocation of rejected credentials")
+	ErrRevocationUnconfirmed           = errors.New("remote revocation of rejected credentials could not be confirmed; disconnect Basecamp in ChatGPT Settings")
 )
 
 // ProtocolError carries safe, bounded classification metadata without secrets
@@ -156,18 +161,19 @@ type StoredCredentials struct {
 	EarliestRefreshAt json.RawMessage `json:"earliestRefreshAt,omitempty"`
 }
 
-// PendingRefresh records an unverified refresh rotation durably before JWKS
-// identity verification so restarts or JWKS outages never re-send a consumed token.
+// PendingRefresh records an unverified refresh replacement durably before
+// subsequent verification and promotion so restarts or JWKS outages never
+// re-send a consumed refresh token.
 type PendingRefresh struct {
 	Credentials StoredCredentials `json:"credentials"`
 	Scopes      []string          `json:"scopes"`
-	IDToken     string            `json:"idToken"`
+	IDToken     string            `json:"idToken,omitempty"`
 	ReceivedAt  int64             `json:"receivedAt"`
 }
 
-// SessionRecord is the persisted JSON payload inside session.json.
-// When Status == "reauth_required", it contains zero tokens and records whether
-// remote revocation was confirmed via HTTP 200 from the revocation endpoint.
+// SessionRecord is the persisted JSON payload inside session.json across the
+// four explicit durable states: connected, refresh_in_progress,
+// replacement_pending_verification, and reauth_required.
 type SessionRecord struct {
 	Version              int                `json:"version,omitempty"`
 	ClientID             string             `json:"clientId,omitempty"`
@@ -175,6 +181,7 @@ type SessionRecord struct {
 	Status               string             `json:"status"`
 	Scopes               []string           `json:"scopes,omitempty"`
 	SavedAt              string             `json:"savedAt,omitempty"`
+	RefreshStartedAt     string             `json:"refreshStartedAt,omitempty"`
 	Identity             *SessionIdentity   `json:"identity,omitempty"`
 	ProfileIDToken       string             `json:"profileIdToken,omitempty"`
 	Credentials          *StoredCredentials `json:"credentials,omitempty"`
@@ -748,33 +755,79 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 	redirectURI := fmt.Sprintf("http://%s%s", expectedHost, CallbackPath)
 
 	resCh := make(chan callbackResult, 1)
+	completeDone := make(chan struct{})
 	var (
-		mu      sync.Mutex
-		settled bool
+		mu             sync.Mutex
+		settled        bool
+		resultSent     bool
+		completeServed bool
 	)
-	finish := func(res callbackResult) {
+	sendResult := func(res callbackResult) {
 		mu.Lock()
-		if settled {
+		if resultSent {
 			mu.Unlock()
 			return
 		}
+		resultSent = true
 		settled = true
 		mu.Unlock()
 		resCh <- res
 	}
+	claimCallback := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if settled {
+			return false
+		}
+		settled = true
+		return true
+	}
+	claimComplete := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if !settled || completeServed {
+			return false
+		}
+		completeServed = true
+		close(completeDone)
+		return true
+	}
 
-	csp := fmt.Sprintf("default-src 'none'; script-src 'sha256-%s'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", callbackScriptHash)
-	htmlPage := fmt.Sprintf(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Return to your app</title><style>body{font:17px system-ui;max-width:32rem;margin:18vh auto;padding:24px;color:#202123}h1{font-size:26px}</style><h1>Return to your app</h1><p>The app will finish checking your ChatGPT connection. You can close this tab.</p><script>%s</script></html>`, callbackScript)
+	const csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+	const htmlPage = `<!doctype html><html lang="en"><meta charset="utf-8"><title>Return to your app</title><style>body{font:17px system-ui;max-width:32rem;margin:18vh auto;padding:24px;color:#202123}h1{font-size:26px}</style><h1>Return to your app</h1><p>The app will finish checking your ChatGPT connection. You can close this tab.</p></html>`
 
 	mux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", csp)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		if r.Method != http.MethodGet || r.Host != expectedHost {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "Not found")
+			return
+		}
+
+		if r.URL.Path == CompletePath {
+			if r.URL.RawQuery != "" || !claimComplete() {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = io.WriteString(w, "Not found")
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, htmlPage)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			return
+		}
 
 		mu.Lock()
 		alreadySettled := settled
 		mu.Unlock()
-		if r.Method != http.MethodGet || r.Host != expectedHost || r.URL.Path != CallbackPath || alreadySettled {
+		if r.URL.Path != CallbackPath || alreadySettled {
 			w.WriteHeader(http.StatusNotFound)
 			_, _ = io.WriteString(w, "Not found")
 			return
@@ -792,11 +845,17 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 			_, _ = io.WriteString(w, "Invalid sign-in state. Return to the browser tab that started sign-in.")
 			return
 		}
+		if !claimCallback() {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = io.WriteString(w, "Not found")
+			return
+		}
 
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		// Native HTTP 303 redirect to a clean, query-free completion URL removes
+		// code and state from the browser location bar without any JavaScript.
+		w.Header().Set("Location", CompletePath)
 		w.Header().Set("Connection", "close")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, htmlPage)
+		w.WriteHeader(http.StatusSeeOther)
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
 		}
@@ -806,7 +865,7 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 			if len(errVals) > 0 {
 				code = errVals[0]
 			}
-			finish(callbackResult{err: parseAPIError(map[string]any{"error": code}, http.StatusBadRequest, "")})
+			sendResult(callbackResult{err: parseAPIError(map[string]any{"error": code}, http.StatusBadRequest, "")})
 			return
 		}
 		codes := q["code"]
@@ -825,14 +884,14 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 			resolvedClientID == "" || !callbackClientPat.MatchString(resolvedClientID) ||
 			resolvedClientID == DynamicClientID ||
 			(savedClientID != "" && hasReturnedClientID && savedClientID != returnedClientID) {
-			finish(callbackResult{err: &ProtocolError{
+			sendResult(callbackResult{err: &ProtocolError{
 				Code:    "registration_incomplete",
 				Message: "OpenAI did not complete app registration",
 				Cause:   ErrRegistrationIncomplete,
 			}})
 			return
 		}
-		finish(callbackResult{code: codes[0], clientID: resolvedClientID})
+		sendResult(callbackResult{code: codes[0], clientID: resolvedClientID})
 	})
 
 	server := &http.Server{
@@ -846,9 +905,20 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 	var closeOnce sync.Once
 	closeFn := func() {
 		closeOnce.Do(func() {
-			// Shutdown immediately stops accepting new connections (preventing
-			// replay) while allowing the in-flight 200 OK HTML page to finish
-			// flushing to the browser cleanly.
+			// If a valid callback was accepted, allow a short grace window for
+			// the browser to follow the 303 redirect to /auth/complete; any
+			// replay to /auth/callback is already rejected with 404.
+			mu.Lock()
+			waitComplete := settled && !completeServed
+			mu.Unlock()
+			if waitComplete {
+				timer := time.NewTimer(completeGraceTimeout)
+				select {
+				case <-completeDone:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
 			shutCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
 			if err := server.Shutdown(shutCtx); err != nil {
@@ -859,12 +929,12 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 
 	go func() {
 		if serveErr := server.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-			finish(callbackResult{err: &ProtocolError{Code: "callback_failed", Message: "local sign-in listener stopped", Cause: serveErr}})
+			sendResult(callbackResult{err: &ProtocolError{Code: "callback_failed", Message: "local sign-in listener stopped", Cause: serveErr}})
 		}
 	}()
 
 	stopCancel := context.AfterFunc(ctx, func() {
-		finish(callbackResult{err: ctx.Err()})
+		sendResult(callbackResult{err: ctx.Err()})
 		closeFn()
 	})
 	wrappedClose := func() {
@@ -881,6 +951,9 @@ func startCallbackListener(ctx context.Context, port int, expectedState, savedCl
 
 // Authorize performs the documented SIWC dynamic registration / returning
 // authorization, PKCE S256 code exchange, and RS256 JWKS identity verification.
+// Once the token endpoint issues credentials, Authorize retains cleanup
+// responsibility (bounded remote revocation) on every failure path until it
+// transfers a valid SessionRecord to the caller.
 func (c *Client) Authorize(ctx context.Context, opts AuthorizeOptions) (*SessionRecord, error) {
 	if opts.OpenBrowser == nil {
 		return nil, errors.New("browser authorization handoff callback is required")
@@ -968,8 +1041,6 @@ func (c *Client) Authorize(ctx context.Context, opts AuthorizeOptions) (*Session
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	// Close callback server immediately so replay fails even during token exchange.
-	listener.close()
 	if cb.err != nil {
 		return nil, cb.err
 	}
@@ -992,33 +1063,49 @@ func (c *Client) Authorize(ctx context.Context, opts AuthorizeOptions) (*Session
 	}
 	tokenData, err := c.tokenRequest(ctx, doc.TokenEndpoint, form)
 	if err != nil {
+		if errors.Is(err, ErrInvalidTokenResponse) {
+			// HTTP 2xx returned an unparseable response; credentials may have
+			// been issued and remote revocation cannot be confirmed.
+			return nil, errors.Join(err, ErrRevocationUnconfirmed, ErrRevocationFailed)
+		}
 		return nil, err
+	}
+
+	// Ownership of newly issued credentials stays with Authorize until a valid
+	// SessionRecord is returned. Every failure path below attempts bounded
+	// remote revocation and honestly distinguishes confirmed vs unconfirmed.
+	cleanupIssued := func(cause error) error {
+		rt := extractRefreshToken(tokenData)
+		if revErr := c.revokeIssuedRefreshToken(cb.clientID, rt); revErr == nil {
+			return errors.Join(cause, ErrRevocationConfirmed)
+		}
+		return errors.Join(cause, ErrRevocationUnconfirmed, ErrRevocationFailed)
 	}
 
 	idToken, ok := tokenData["id_token"].(string)
 	if !ok || idToken == "" {
-		return nil, &ProtocolError{Code: "invalid_id_token", Message: "OpenAI did not return a verifiable ID token", Cause: ErrInvalidIDToken}
+		return nil, cleanupIssued(&ProtocolError{Code: "invalid_id_token", Message: "OpenAI did not return a verifiable ID token", Cause: ErrInvalidIDToken})
 	}
 	subject, identity, err := c.VerifyIDToken(ctx, idToken, cb.clientID, nonce, c.currentTime())
 	if err != nil {
-		return nil, err
+		return nil, cleanupIssued(err)
 	}
 	if opts.ExpectedSubject != "" && subject != opts.ExpectedSubject {
-		return nil, &ProtocolError{Code: "account_mismatch", Message: "sign-in returned a different ChatGPT account", Cause: ErrAccountMismatch}
+		return nil, cleanupIssued(&ProtocolError{Code: "account_mismatch", Message: "sign-in returned a different ChatGPT account", Cause: ErrAccountMismatch})
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, cleanupIssued(err)
 	}
 
 	scopes, creds, err := c.parseTokenFields(tokenData, nil, false)
 	if err != nil {
-		return nil, err
+		return nil, cleanupIssued(err)
 	}
 	return &SessionRecord{
 		Version:        1,
 		ClientID:       cb.clientID,
 		Subject:        subject,
-		Status:         "connected",
+		Status:         StatusConnected,
 		Scopes:         scopes,
 		SavedAt:        c.currentTime().UTC().Format(time.RFC3339Nano),
 		Identity:       identity,
@@ -1027,109 +1114,139 @@ func (c *Client) Authorize(ctx context.Context, opts AuthorizeOptions) (*Session
 	}, nil
 }
 
-// Refresh rotates an expiring session or recovers a persisted PendingRefresh checkpoint.
-func (c *Client) Refresh(ctx context.Context, prev *SessionRecord, persistCheckpoint func(*PendingRefresh) error) (*SessionRecord, error) {
+// PrepareRefresh validates refresh preconditions and resolves OIDC discovery
+// before any durable refresh intent is recorded or any refresh token is sent.
+func (c *Client) PrepareRefresh(ctx context.Context, prev *SessionRecord) (DiscoveryDocument, error) {
 	if prev == nil || prev.ClientID == "" || prev.Subject == "" {
-		return nil, &ProtocolError{Code: "invalid_grant", Message: "stored session is incomplete", Cause: ErrSessionInvalid}
+		return DiscoveryDocument{}, &ProtocolError{Code: "invalid_grant", Message: "stored session is incomplete", Cause: ErrSessionInvalid}
+	}
+	if prev.Credentials == nil || prev.Credentials.RefreshToken == "" {
+		return DiscoveryDocument{}, &ProtocolError{Code: "invalid_grant", Message: "stored session has no refresh token"}
+	}
+	nowMs := c.currentTime().UnixMilli()
+	if eligibleMs, hasEarliest := parseEarliestRefreshMs(prev.Credentials.EarliestRefreshAt); hasEarliest && eligibleMs > nowMs {
+		return DiscoveryDocument{}, ErrRenewalNotReady
+	}
+	doc, err := c.Discover(ctx)
+	if err != nil {
+		return DiscoveryDocument{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return DiscoveryDocument{}, err
+	}
+	return doc, nil
+}
+
+// ExchangeRefresh dispatches the refresh_token request (after refresh intent
+// has been durably persisted) and returns a PendingRefresh checkpoint for every
+// successful response, including valid responses without an ID token.
+func (c *Client) ExchangeRefresh(ctx context.Context, doc DiscoveryDocument, prev *SessionRecord) (*PendingRefresh, error) {
+	if prev == nil || prev.ClientID == "" || prev.Credentials == nil || prev.Credentials.RefreshToken == "" {
+		return nil, &ProtocolError{Code: "invalid_grant", Message: "stored session has no refresh token"}
+	}
+	form := url.Values{
+		"grant_type":    {"refresh_token"},
+		"client_id":     {prev.ClientID},
+		"refresh_token": {prev.Credentials.RefreshToken},
+		"resource":      {c.effectiveResource()},
+	}
+	tokenData, err := c.tokenRequest(ctx, doc.TokenEndpoint, form)
+	if err != nil {
+		return nil, err
+	}
+
+	cleanupIssued := func(cause error) error {
+		rt := extractRefreshToken(tokenData)
+		if revErr := c.revokeIssuedRefreshToken(prev.ClientID, rt); revErr == nil {
+			return errors.Join(cause, ErrRevocationConfirmed)
+		}
+		return errors.Join(cause, ErrRevocationUnconfirmed, ErrRevocationFailed)
+	}
+
+	scopes, creds, err := c.parseTokenFields(tokenData, prev.Scopes, true)
+	if err != nil {
+		return nil, cleanupIssued(err)
+	}
+	var idToken string
+	if rawIDToken, exists := tokenData["id_token"]; exists {
+		s, ok := rawIDToken.(string)
+		if !ok || s == "" {
+			return nil, cleanupIssued(&ProtocolError{Code: "invalid_id_token", Message: "OpenAI returned an invalid refreshed ID token", Cause: ErrInvalidIDToken})
+		}
+		idToken = s
+	}
+	return &PendingRefresh{
+		Credentials: *creds,
+		Scopes:      append([]string(nil), scopes...),
+		IDToken:     idToken,
+		ReceivedAt:  c.currentTime().UnixMilli(),
+	}, nil
+}
+
+// VerifyPendingRefresh validates a durably checkpointed replacement and builds
+// the promoted connected SessionRecord. If an ID token was returned with the
+// refresh response, it verifies the signature, claims, and subject binding at
+// PendingRefresh.ReceivedAt without weakening identity verification.
+func (c *Client) VerifyPendingRefresh(ctx context.Context, rec *SessionRecord) (*SessionRecord, error) {
+	if rec == nil || rec.ClientID == "" || rec.Subject == "" {
+		return nil, &ProtocolError{Code: "invalid_token_response", Message: "stored session is incomplete", Cause: ErrInvalidTokenResponse}
 	}
 	now := c.currentTime()
-	nowMs := now.UnixMilli()
-
-	var (
-		rotation *PendingRefresh
-		scopes   []string
-		creds    *StoredCredentials
-	)
-	if prev.PendingRefresh != nil {
-		if err := validatePendingRefresh(prev.PendingRefresh, nowMs); err != nil {
-			return nil, err
-		}
-		cp := *prev.PendingRefresh
-		rotation = &cp
-		scopes = append([]string(nil), cp.Scopes...)
-		credCopy := cp.Credentials
-		creds = &credCopy
-	} else {
-		if prev.Credentials == nil || prev.Credentials.RefreshToken == "" {
-			return nil, &ProtocolError{Code: "invalid_grant", Message: "stored session has no refresh token"}
-		}
-		if eligibleMs, hasEarliest := parseEarliestRefreshMs(prev.Credentials.EarliestRefreshAt); hasEarliest && eligibleMs > nowMs {
-			return nil, ErrRenewalNotReady
-		}
-		doc, err := c.Discover(ctx)
-		if err != nil {
-			return nil, err
-		}
-		form := url.Values{
-			"grant_type":    {"refresh_token"},
-			"client_id":     {prev.ClientID},
-			"refresh_token": {prev.Credentials.RefreshToken},
-			"resource":      {c.effectiveResource()},
-		}
-		tokenData, err := c.tokenRequest(ctx, doc.TokenEndpoint, form)
-		if err != nil {
-			return nil, err
-		}
-		scopes, creds, err = c.parseTokenFields(tokenData, prev.Scopes, true)
-		if err != nil {
-			return nil, err
-		}
-		if rawIDToken, exists := tokenData["id_token"]; exists {
-			idToken, ok := rawIDToken.(string)
-			if !ok || idToken == "" {
-				return nil, &ProtocolError{Code: "invalid_id_token", Message: "OpenAI returned an invalid refreshed ID token", Cause: ErrInvalidIDToken}
-			}
-			rotation = &PendingRefresh{
-				Credentials: *creds,
-				Scopes:      append([]string(nil), scopes...),
-				IDToken:     idToken,
-				ReceivedAt:  c.currentTime().UnixMilli(),
-			}
-			if persistCheckpoint != nil {
-				if err := persistCheckpoint(rotation); err != nil {
-					return nil, err
-				}
-			}
+	if err := validatePendingRefresh(rec.PendingRefresh, now.UnixMilli()); err != nil {
+		return nil, err
+	}
+	for _, scope := range requiredScopes {
+		if !slices.Contains(rec.PendingRefresh.Scopes, scope) {
+			return nil, &ProtocolError{Code: "invalid_token_response", Message: "refreshed session is missing required scopes", Cause: ErrInvalidTokenResponse}
 		}
 	}
 
+	credCopy := rec.PendingRefresh.Credentials
 	next := &SessionRecord{
 		Version:              1,
-		ClientID:             prev.ClientID,
-		Subject:              prev.Subject,
-		Status:               "connected",
-		Scopes:               scopes,
-		SavedAt:              c.currentTime().UTC().Format(time.RFC3339Nano),
-		Identity:             prev.Identity,
-		ProfileIDToken:       prev.ProfileIDToken,
-		Credentials:          creds,
-		RejectedAccessSHA256: prev.RejectedAccessSHA256,
+		ClientID:             rec.ClientID,
+		Subject:              rec.Subject,
+		Status:               StatusConnected,
+		Scopes:               append([]string(nil), rec.PendingRefresh.Scopes...),
+		SavedAt:              now.UTC().Format(time.RFC3339Nano),
+		Identity:             rec.Identity,
+		ProfileIDToken:       rec.ProfileIDToken,
+		Credentials:          &credCopy,
+		RejectedAccessSHA256: rec.RejectedAccessSHA256,
 	}
-	if rotation != nil {
-		subject, identity, err := c.VerifyIDToken(ctx, rotation.IDToken, prev.ClientID, "", time.UnixMilli(rotation.ReceivedAt))
+	if rec.PendingRefresh.IDToken != "" {
+		subject, identity, err := c.VerifyIDToken(ctx, rec.PendingRefresh.IDToken, rec.ClientID, "", time.UnixMilli(rec.PendingRefresh.ReceivedAt))
 		if err != nil {
 			return nil, err
 		}
-		if subject != prev.Subject {
+		if subject != rec.Subject {
 			return nil, &ProtocolError{Code: "account_mismatch", Message: "refreshed OpenAI identity does not match saved registration", Cause: ErrAccountMismatch}
 		}
 		next.Subject = subject
 		if identity != nil {
 			next.Identity = identity
 		}
-		next.ProfileIDToken = rotation.IDToken
+		next.ProfileIDToken = rec.PendingRefresh.IDToken
 	}
 	return next, nil
 }
 
 func validatePendingRefresh(p *PendingRefresh, nowMs int64) error {
-	if p == nil || p.IDToken == "" || p.Credentials.RefreshToken == "" || p.Credentials.AccessToken == "" {
+	if p == nil || p.Credentials.RefreshToken == "" || p.Credentials.AccessToken == "" {
 		return &ProtocolError{Code: "invalid_token_response", Message: "pending refresh checkpoint is incomplete", Cause: ErrInvalidTokenResponse}
 	}
 	if p.ReceivedAt <= 0 || p.ReceivedAt > nowMs+maxPendingFutureSkew.Milliseconds() {
 		return &ProtocolError{Code: "invalid_token_response", Message: "pending refresh receipt timestamp is invalid", Cause: ErrInvalidTokenResponse}
 	}
 	return nil
+}
+
+func extractRefreshToken(tokenData map[string]any) string {
+	if tokenData == nil {
+		return ""
+	}
+	rt, _ := tokenData["refresh_token"].(string)
+	return rt
 }
 
 func (c *Client) tokenRequest(ctx context.Context, endpoint string, form url.Values) (map[string]any, error) {
@@ -1305,7 +1422,7 @@ func (c *Client) ListModels(ctx context.Context, accessToken string) ([]Model, e
 // the discovered OAuth 2.0 revocation endpoint. HTTP 200 confirms revocation.
 func (c *Client) Revoke(ctx context.Context, rec *SessionRecord) error {
 	if rec == nil || (rec.Credentials == nil && rec.PendingRefresh == nil) {
-		return nil
+		return &ProtocolError{Code: "revocation_failed", Retryable: true, Message: "remote revocation could not be confirmed", Cause: ErrRevocationFailed}
 	}
 	token := ""
 	if rec.PendingRefresh != nil && rec.PendingRefresh.Credentials.RefreshToken != "" {
@@ -1313,7 +1430,17 @@ func (c *Client) Revoke(ctx context.Context, rec *SessionRecord) error {
 	} else if rec.Credentials != nil {
 		token = rec.Credentials.RefreshToken
 	}
-	if token == "" || rec.ClientID == "" {
+	return c.revokeRefreshToken(ctx, rec.ClientID, token)
+}
+
+func (c *Client) revokeIssuedRefreshToken(clientID, token string) error {
+	revokeCtx, cancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
+	defer cancel()
+	return c.revokeRefreshToken(revokeCtx, clientID, token)
+}
+
+func (c *Client) revokeRefreshToken(ctx context.Context, clientID, token string) error {
+	if token == "" || clientID == "" {
 		return &ProtocolError{Code: "revocation_failed", Retryable: true, Message: "remote revocation could not be confirmed", Cause: ErrRevocationFailed}
 	}
 	doc, err := c.Discover(ctx)
@@ -1324,7 +1451,7 @@ func (c *Client) Revoke(ctx context.Context, rec *SessionRecord) error {
 	form := url.Values{
 		"token":           {token},
 		"token_type_hint": {"refresh_token"},
-		"client_id":       {rec.ClientID},
+		"client_id":       {clientID},
 	}
 	encodedForm := form.Encode()
 
@@ -1457,8 +1584,8 @@ func validateAuthorizeURLForIssuer(raw, expectedIssuer, expectedClientID, expect
 	return nil
 }
 
-func usableSession(rec *SessionRecord, reg RegistrationRecord) bool {
-	if rec == nil || rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Status != "connected" {
+func usableConnectedSession(rec *SessionRecord, reg RegistrationRecord) bool {
+	if rec == nil || rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Status != StatusConnected || rec.PendingRefresh != nil {
 		return false
 	}
 	for _, scope := range requiredScopes {

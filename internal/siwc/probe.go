@@ -172,7 +172,9 @@ func RunSupervised(ctx context.Context, opts SupervisedOptions) (succeeded bool)
 	cancelAuth()
 	if err != nil {
 		report("Could not " + phase + ".")
-		if connection == nil {
+		if errors.Is(err, ErrRevocationConfirmed) {
+			report("OpenAI confirmed remote revocation of the rejected sign-in credentials.")
+		} else if connection == nil {
 			report("If you granted browser access, disconnect basecamp in ChatGPT settings.")
 		}
 		return false

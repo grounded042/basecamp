@@ -228,7 +228,9 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
 		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
 		{name: "unsafe subscription store", sessionErr: siwc.ErrUnsafeStore, wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
+		{name: "renewal intent write refused before dispatch", sessionErr: siwc.ErrRotationStorage, wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revoked", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevokedAfterStorageFailure), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
+		{name: "renewal write refused and revocation unconfirmed", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevocationFailed), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "invalid access token", invalidToken: true, wantStage: execution.Subscription, wantReason: execution.SessionInvalid, wantPublisher: 1, wantSession: 1},
 		{name: "policy changed during preflight", changePolicy: true, wantStage: execution.Admission, wantReason: execution.PolicyUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "cancel before reservation", cancel: true, wantStage: execution.Admission, wantReason: execution.Canceled, wantPublisher: 1, wantSession: 1},
@@ -334,6 +336,14 @@ done
 			if tc.sessionErr != nil && errors.Is(tc.sessionErr, siwc.ErrRevokedAfterStorageFailure) {
 				if got := events[len(events)-1]; got.Stage != execution.SIWCRevocation || got.Outcome != execution.Passed {
 					t.Fatalf("missing confirmed revocation after rotation failure: %v", events)
+				}
+			} else if tc.sessionErr != nil && errors.Is(tc.sessionErr, siwc.ErrRevocationFailed) {
+				if got := events[len(events)-1]; got.Stage != execution.SIWCRevocation || got.Outcome != execution.Failed || got.Reason != execution.CleanupFailed {
+					t.Fatalf("missing unconfirmed revocation failure event: %v", events)
+				}
+			} else if tc.sessionErr != nil && errors.Is(tc.sessionErr, siwc.ErrRotationStorage) {
+				if got := events[len(events)-1]; got.Stage == execution.SIWCRevocation {
+					t.Fatalf("unexpected SIWCRevocation event when no revocation was needed: %v", events)
 				}
 			}
 		})

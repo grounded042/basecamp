@@ -22,9 +22,11 @@ const maxRecord = 64 << 10
 const (
 	enrollmentProbe = `{"basecamp_store_preflight":true}`
 
-	reasonRevocationConfirmed   = "revocation_confirmed"
-	reasonRevocationUnconfirmed = "revocation_unconfirmed"
-	reasonCredentialRejected    = "credential_rejected"
+	reasonRevocationConfirmed     = "revocation_confirmed"
+	reasonRevocationUnconfirmed   = "revocation_unconfirmed"
+	reasonCredentialRejected      = "credential_rejected"
+	reasonRefreshInterrupted      = "refresh_interrupted"
+	reasonRefreshOutcomeUncertain = "refresh_outcome_uncertain"
 )
 
 var (
@@ -94,7 +96,7 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 		return "", err
 	}
 
-	store, err := openStore(ctx, c.StoreDir, action == "enroll", action == "revoke", c.hooks)
+	store, err := openStore(ctx, c.StoreDir, action == "enroll", c.hooks)
 	if err != nil {
 		return "", err
 	}
@@ -104,7 +106,7 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 	if err != nil {
 		if action == "revoke" {
 			// Allow revoke to clean up a truncated/corrupted local credential file
-			// and clear any quarantine latch while warning remote revocation is unconfirmed.
+			// while warning that remote revocation could not be confirmed.
 			if rmErr := store.remove(); rmErr != nil {
 				return "", errors.Join(err, rmErr)
 			}
@@ -128,13 +130,21 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 }
 
 func (c Config) actionEnroll(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) error {
-	invalidated, revConfirmed, reason := inspectInvalidatedRecord(rawRecord)
 	if len(rawRecord) != 0 && string(rawRecord) != enrollmentProbe {
-		allowReenroll := invalidated && (revConfirmed || reason == reasonCredentialRejected)
-		if !allowReenroll {
-			if invalidated {
-				return errors.New("previous subscription session could not be confirmed revoked; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+		var existing SessionRecord
+		if json.Unmarshal(rawRecord, &existing) == nil {
+			switch existing.Status {
+			case StatusReauthRequired:
+				allowReenroll := existing.RevocationConfirmed || existing.Reason == reasonCredentialRejected
+				if !allowReenroll {
+					return errors.New("previous subscription session could not be confirmed revoked; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+				}
+			case StatusRefreshInProgress:
+				return errors.New("previous subscription refresh was interrupted with an unconfirmed remote state; disconnect Basecamp in ChatGPT Settings and revoke local state before re-enrolling")
+			default:
+				return errors.New("a subscription session is already enrolled; revoke it before replacement")
 			}
+		} else {
 			return errors.New("a subscription session is already enrolled; revoke it before replacement")
 		}
 	}
@@ -162,139 +172,108 @@ func (c Config) actionEnroll(ctx context.Context, client *Client, store sessionS
 		OpenBrowser:     c.Authorize,
 	})
 	if err != nil {
+		if errors.Is(err, ErrRevocationConfirmed) {
+			return errors.Join(errors.New("standing SIWC enrollment failed after receiving credentials; OpenAI confirmed remote revocation"), err)
+		}
+		if errors.Is(err, ErrRevocationUnconfirmed) {
+			cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
+			return errors.Join(errors.New("standing SIWC enrollment failed and remote revocation could not be confirmed; disconnect Basecamp in ChatGPT Settings and revoke local state"), err, cleanupErr)
+		}
 		return errors.Join(errors.New("standing SIWC enrollment failed; check authorization or disconnect Basecamp in ChatGPT Settings"), err)
 	}
 
-	if !usableSession(issued, reg) {
-		return c.revokeRejectedEnroll(client, store, issued, errors.New("SIWC session record failed registration identity or scope verification"))
+	// Ownership of issued credentials has transferred to actionEnroll; retain
+	// cleanup responsibility until durable persistence succeeds.
+	if err := ctx.Err(); err != nil {
+		return c.revokeRejectedEnroll(client, store, issued, err, false)
+	}
+	if !usableConnectedSession(issued, reg) {
+		return c.revokeRejectedEnroll(client, store, issued, errors.New("SIWC session record failed registration identity or scope verification"), false)
 	}
 	encoded, err := encodeSessionRecord(issued, reg)
 	if err != nil {
-		return c.revokeRejectedEnroll(client, store, issued, err)
+		return c.revokeRejectedEnroll(client, store, issued, err, true)
 	}
 	if err := store.write(encoded); err != nil {
-		return c.revokeRejectedEnroll(client, store, issued, err)
+		return c.revokeRejectedEnroll(client, store, issued, err, true)
 	}
 	return nil
 }
 
-func (c Config) revokeRejectedEnroll(client *Client, store sessionStore, issued *SessionRecord, cause error) error {
-	revokeCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+func (c Config) revokeRejectedEnroll(client *Client, store sessionStore, issued *SessionRecord, cause error, isStorageFailure bool) error {
+	revokeCtx, cancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
 	defer cancel()
 	if revErr := client.Revoke(revokeCtx, issued); revErr == nil {
 		cleanupErr := store.removeOrFailClosed(true)
-		return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, cause, cleanupErr)
+		if isStorageFailure {
+			return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, ErrRevocationConfirmed, cause, cleanupErr)
+		}
+		return errors.Join(ErrRevocationConfirmed, cause, cleanupErr)
 	}
 	cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
-	return errors.Join(ErrRotationStorage, cause, cleanupErr)
+	if isStorageFailure {
+		return errors.Join(ErrRotationStorage, ErrRevocationUnconfirmed, ErrRevocationFailed, cause, cleanupErr)
+	}
+	return errors.Join(ErrRevocationUnconfirmed, ErrRevocationFailed, cause, cleanupErr)
 }
 
 func (c Config) actionAccess(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) (string, error) {
 	if len(rawRecord) == 0 || string(rawRecord) == enrollmentProbe {
 		return "", ErrSessionMissing
 	}
-	if invalidated, _, _ := inspectInvalidatedRecord(rawRecord); invalidated {
-		return "", ErrRenewalFailed
-	}
 
 	var rec SessionRecord
-	if err := json.Unmarshal(rawRecord, &rec); err != nil || !usableSession(&rec, reg) {
+	if err := json.Unmarshal(rawRecord, &rec); err != nil {
 		return "", ErrSessionInvalid
 	}
 
 	accessCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 
-	nowMs := client.currentTime().UnixMilli()
-	minLifeMs := minimumAccessLifetime.Milliseconds()
+	switch rec.Status {
+	case StatusReauthRequired:
+		return "", ErrRenewalFailed
 
-	needsRefresh := rec.PendingRefresh != nil ||
-		rec.Credentials.AccessToken == "" ||
-		rec.Credentials.ExpiresAt <= nowMs+minLifeMs ||
-		(rec.RejectedAccessSHA256 != "" && sha256Hex(rec.Credentials.AccessToken) == rec.RejectedAccessSHA256)
+	case StatusRefreshInProgress:
+		// A previous process recorded refresh intent and did not durably record
+		// a replacement. Never blindly retry a potentially consumed refresh token.
+		cleanupErr := store.failClosed(reasonRefreshInterrupted, false)
+		return "", errors.Join(ErrRenewalFailed, cleanupErr)
 
-	if needsRefresh {
-		var checkpointStorageErr error
-		var checkpointRecord *SessionRecord
-		persistCheckpoint := func(pending *PendingRefresh) error {
-			cp := rec
-			cp.PendingRefresh = pending
-			checkpointRecord = &cp
-			encoded, err := encodeSessionRecord(&cp, reg)
+	case StatusConnected:
+		if !usableConnectedSession(&rec, reg) {
+			return "", ErrSessionInvalid
+		}
+		nowMs := client.currentTime().UnixMilli()
+		minLifeMs := minimumAccessLifetime.Milliseconds()
+		needsRefresh := rec.Credentials.AccessToken == "" ||
+			rec.Credentials.ExpiresAt <= nowMs+minLifeMs ||
+			(rec.RejectedAccessSHA256 != "" && sha256Hex(rec.Credentials.AccessToken) == rec.RejectedAccessSHA256)
+		if needsRefresh {
+			nextRec, err := c.beginRefresh(accessCtx, client, store, reg, &rec)
 			if err != nil {
-				checkpointStorageErr = err
-				return err
+				return "", err
 			}
-			if err := store.write(encoded); err != nil {
-				checkpointStorageErr = err
-				return err
-			}
-			return nil
+			rec = *nextRec
 		}
 
-		next, err := client.Refresh(accessCtx, &rec, persistCheckpoint)
-		if err != nil {
-			if checkpointStorageErr != nil {
-				return "", c.handleRotationStorageFailure(client, store, checkpointRecord, checkpointStorageErr)
-			}
-			if errors.Is(err, ErrRenewalNotReady) {
-				return "", ErrRenewalNotReady
-			}
-			if isPermanentRefreshError(err) {
-				// Provider explicitly rejected the refresh token (e.g. invalid_grant,
-				// refresh_token_reused). Record credential_rejected with
-				// revocation_confirmed=false to distinguish rejection from HTTP 200 /revoke.
-				cleanupErr := store.failClosed(reasonCredentialRejected, false)
-				return "", errors.Join(ErrRenewalFailed, cleanupErr)
-			}
-			if isIdentityOrTokenFailure(err) {
-				// Identity or response check failed (possibly after a refresh token was
-				// issued). Attempt explicit revocation on the newest refresh token so
-				// we know honestly whether the remote session was revoked.
-				target := &rec
-				if checkpointRecord != nil {
-					target = checkpointRecord
-				}
-				revokeCtx, revokeCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				revErr := client.Revoke(revokeCtx, target)
-				revokeCancel()
-				var cleanupErr error
-				if revErr == nil {
-					cleanupErr = store.failClosed(reasonRevocationConfirmed, true)
-				} else {
-					cleanupErr = store.failClosed(reasonRevocationUnconfirmed, false)
-				}
-				return "", errors.Join(ErrRenewalFailed, cleanupErr)
-			}
-			// Transient error (e.g. JWKS 503, network outage, cancellation): preserve
-			// session.json (including any durable PendingRefresh checkpoint).
-			return "", errors.Join(ErrRenewalFailed, ctx.Err())
-		}
+	case StatusReplacementPendingVerification:
+		// Fall through to verify and promote the durably checkpointed replacement.
 
-		if !usableSession(next, reg) || next.PendingRefresh != nil {
-			revokeCtx, revokeCancel := context.WithTimeout(context.Background(), 20*time.Second)
-			revErr := client.Revoke(revokeCtx, next)
-			revokeCancel()
-			var cleanupErr error
-			if revErr == nil {
-				cleanupErr = store.failClosed(reasonRevocationConfirmed, true)
-			} else {
-				cleanupErr = store.failClosed(reasonRevocationUnconfirmed, false)
-			}
-			return "", errors.Join(ErrRenewalFailed, cleanupErr)
-		}
-
-		encoded, err := encodeSessionRecord(next, reg)
-		if err != nil {
-			return "", c.handleRotationStorageFailure(client, store, next, err)
-		}
-		if err := store.write(encoded); err != nil {
-			return "", c.handleRotationStorageFailure(client, store, next, err)
-		}
-		rec = *next
+	default:
+		return "", ErrSessionInvalid
 	}
 
-	nowMs = client.currentTime().UnixMilli()
+	if rec.Status == StatusReplacementPendingVerification {
+		promoted, err := c.verifyAndPromoteReplacement(accessCtx, client, store, reg, &rec)
+		if err != nil {
+			return "", err
+		}
+		rec = *promoted
+	}
+
+	nowMs := client.currentTime().UnixMilli()
+	minLifeMs := minimumAccessLifetime.Milliseconds()
 	accessToken := rec.Credentials.AccessToken
 	if accessToken == "" || rec.Credentials.ExpiresAt <= nowMs+minLifeMs {
 		return "", ErrSessionInvalid
@@ -334,36 +313,193 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 	return accessToken, nil
 }
 
+// beginRefresh executes steps 1-4 of a durable refresh transaction:
+//  1. Validate preconditions and OIDC discovery before mutating disk state.
+//  2. Persist tokenless refresh_in_progress intent before dispatching. If this
+//     write fails, do not dispatch.
+//  3. Dispatch the refresh_token request.
+//  4. Durably checkpoint every valid replacement (with or without an ID token)
+//     as replacement_pending_verification before subsequent verification.
+func (c Config) beginRefresh(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, prev *SessionRecord) (*SessionRecord, error) {
+	doc, err := client.PrepareRefresh(ctx, prev)
+	if err != nil {
+		if errors.Is(err, ErrRenewalNotReady) {
+			return nil, ErrRenewalNotReady
+		}
+		if isPermanentRefreshError(err) {
+			cleanupErr := store.failClosed(reasonCredentialRejected, false)
+			return nil, errors.Join(ErrRenewalFailed, cleanupErr)
+		}
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err())
+	}
+
+	intentRec := SessionRecord{
+		Version:              1,
+		ClientID:             prev.ClientID,
+		Subject:              prev.Subject,
+		Status:               StatusRefreshInProgress,
+		Scopes:               append([]string(nil), prev.Scopes...),
+		SavedAt:              prev.SavedAt,
+		RefreshStartedAt:     client.currentTime().UTC().Format(time.RFC3339Nano),
+		Identity:             prev.Identity,
+		ProfileIDToken:       prev.ProfileIDToken,
+		RejectedAccessSHA256: prev.RejectedAccessSHA256,
+	}
+	intentBytes, err := encodeSessionRecord(&intentRec, reg)
+	if err != nil {
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(intentBytes); err != nil {
+		// Intent persistence failed before dispatch: leave the unconsumed
+		// connected record untouched and never contact the provider.
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+
+	pending, err := client.ExchangeRefresh(ctx, doc, prev)
+	if err != nil {
+		if isPermanentRefreshError(err) {
+			// Provider explicitly rejected the refresh token (e.g. invalid_grant,
+			// refresh_token_reused). Record credential_rejected with
+			// revocation_confirmed=false to distinguish rejection from HTTP 200 /revoke.
+			cleanupErr := store.failClosed(reasonCredentialRejected, false)
+			return nil, errors.Join(ErrRenewalFailed, cleanupErr)
+		}
+		if errors.Is(err, ErrRevocationConfirmed) {
+			cleanupErr := store.failClosed(reasonRevocationConfirmed, true)
+			return nil, errors.Join(ErrRenewalFailed, ErrRevocationConfirmed, cleanupErr)
+		}
+		if errors.Is(err, ErrRevocationUnconfirmed) {
+			cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
+			return nil, errors.Join(ErrRenewalFailed, ErrRevocationUnconfirmed, ErrRevocationFailed, cleanupErr)
+		}
+		// Lost response, network error, timeout, cancellation, or ambiguous HTTP
+		// status after dispatch: outcome is uncertain and no replacement exists.
+		// Require reauthorization; even if writing reauth_required fails,
+		// session.json is already tokenless refresh_in_progress on disk.
+		cleanupErr := store.failClosed(reasonRefreshOutcomeUncertain, false)
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err(), cleanupErr)
+	}
+
+	pendingRec := SessionRecord{
+		Version:              1,
+		ClientID:             prev.ClientID,
+		Subject:              prev.Subject,
+		Status:               StatusReplacementPendingVerification,
+		Scopes:               append([]string(nil), prev.Scopes...),
+		SavedAt:              prev.SavedAt,
+		RefreshStartedAt:     intentRec.RefreshStartedAt,
+		Identity:             prev.Identity,
+		ProfileIDToken:       prev.ProfileIDToken,
+		PendingRefresh:       pending,
+		RejectedAccessSHA256: prev.RejectedAccessSHA256,
+	}
+	pendingBytes, err := encodeSessionRecord(&pendingRec, reg)
+	if err != nil {
+		return nil, c.handleRotationStorageFailure(client, store, &pendingRec, err)
+	}
+	if err := store.write(pendingBytes); err != nil {
+		return nil, c.handleRotationStorageFailure(client, store, &pendingRec, err)
+	}
+	return &pendingRec, nil
+}
+
+func (c Config) verifyAndPromoteReplacement(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rec *SessionRecord) (*SessionRecord, error) {
+	if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject {
+		return nil, c.revokeRejectedReplacement(client, store, rec)
+	}
+
+	next, err := client.VerifyPendingRefresh(ctx, rec)
+	if err != nil {
+		if isIdentityOrTokenFailure(err) {
+			return nil, c.revokeRejectedReplacement(client, store, rec)
+		}
+		// Transient JWKS outage or cancellation: keep replacement_pending_verification
+		// durably on disk so a subsequent call or fresh process recovers without
+		// re-sending any refresh token.
+		return nil, errors.Join(ErrRenewalFailed, ctx.Err())
+	}
+
+	if !usableConnectedSession(next, reg) {
+		return nil, c.revokeRejectedReplacement(client, store, next)
+	}
+
+	encoded, err := encodeSessionRecord(next, reg)
+	if err != nil {
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+	if err := store.write(encoded); err != nil {
+		// The replacement is already durably persisted and unrevoked in
+		// replacement_pending_verification; leave it intact for recovery and
+		// refuse to release an access token until promotion succeeds.
+		return nil, errors.Join(ErrRotationStorage, err)
+	}
+	return next, nil
+}
+
+func (c Config) revokeRejectedReplacement(client *Client, store sessionStore, target *SessionRecord) error {
+	revokeCtx, revokeCancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
+	revErr := client.Revoke(revokeCtx, target)
+	revokeCancel()
+	if revErr == nil {
+		cleanupErr := store.failClosed(reasonRevocationConfirmed, true)
+		return errors.Join(ErrRenewalFailed, ErrRevocationConfirmed, cleanupErr)
+	}
+	cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
+	return errors.Join(ErrRenewalFailed, ErrRevocationUnconfirmed, ErrRevocationFailed, cleanupErr)
+}
+
 func (c Config) handleRotationStorageFailure(client *Client, store sessionStore, rejected *SessionRecord, storageErr error) error {
-	revokeCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	revokeCtx, cancel := context.WithTimeout(context.Background(), cleanupRevokeTimeout)
 	defer cancel()
 	if revErr := client.Revoke(revokeCtx, rejected); revErr == nil {
 		cleanupErr := store.removeOrFailClosed(true)
-		return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, storageErr, cleanupErr)
+		return errors.Join(ErrRotationStorage, ErrRevokedAfterStorageFailure, ErrRevocationConfirmed, storageErr, cleanupErr)
 	}
 	cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
-	return errors.Join(ErrRotationStorage, storageErr, cleanupErr)
+	return errors.Join(ErrRotationStorage, ErrRevocationUnconfirmed, ErrRevocationFailed, storageErr, cleanupErr)
 }
 
 func (c Config) actionRevoke(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) error {
 	if len(rawRecord) == 0 || string(rawRecord) == enrollmentProbe {
 		return ErrSessionMissing
 	}
-	if invalidated, revConfirmed, reason := inspectInvalidatedRecord(rawRecord); invalidated {
+
+	var rec SessionRecord
+	if err := json.Unmarshal(rawRecord, &rec); err != nil {
+		return ErrSessionInvalid
+	}
+
+	switch rec.Status {
+	case StatusReauthRequired:
 		if err := store.remove(); err != nil {
 			return err
 		}
-		if revConfirmed {
+		if rec.RevocationConfirmed {
 			return nil
 		}
-		if reason == reasonCredentialRejected {
+		if rec.Reason == reasonCredentialRejected {
 			return errors.New("cleared local session rejected by OpenAI, but remote revocation was not explicitly confirmed; verify Basecamp in ChatGPT Settings if needed")
 		}
 		return errors.New("cleared local invalidated session, but remote revocation was never confirmed; verify Basecamp is disconnected in ChatGPT Settings")
-	}
 
-	var rec SessionRecord
-	if err := json.Unmarshal(rawRecord, &rec); err != nil || !usableSession(&rec, reg) {
+	case StatusRefreshInProgress:
+		if err := store.remove(); err != nil {
+			return err
+		}
+		return errors.New("cleared local interrupted refresh state, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings")
+
+	case StatusConnected:
+		if !usableConnectedSession(&rec, reg) {
+			return ErrSessionInvalid
+		}
+
+	case StatusReplacementPendingVerification:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject ||
+			rec.PendingRefresh == nil || rec.PendingRefresh.Credentials.RefreshToken == "" {
+			return ErrSessionInvalid
+		}
+
+	default:
 		return ErrSessionInvalid
 	}
 
@@ -373,7 +509,7 @@ func (c Config) actionRevoke(ctx context.Context, client *Client, store sessionS
 		// Per OpenAI SIWC guidance, clear local tokens even when remote revocation
 		// cannot be confirmed, recording revocation_confirmed=false and warning the operator.
 		cleanupErr := store.failClosed(reasonRevocationUnconfirmed, false)
-		return errors.Join(ErrRevocationFailed, errors.New("cleared local credentials, but remote revocation could not be confirmed; disconnect Basecamp in ChatGPT Settings"), cleanupErr)
+		return errors.Join(ErrRevocationFailed, ErrRevocationUnconfirmed, cleanupErr)
 	}
 	return store.removeOrFailClosed(true)
 }
@@ -390,12 +526,33 @@ func inspectInvalidatedRecord(data []byte) (invalidated bool, revocationConfirme
 	if json.Unmarshal(data, &meta) != nil {
 		return false, false, ""
 	}
-	return meta.Status == "reauth_required", meta.RevocationConfirmed, meta.Reason
+	return meta.Status == StatusReauthRequired, meta.RevocationConfirmed, meta.Reason
 }
 
 func encodeSessionRecord(rec *SessionRecord, reg RegistrationRecord) ([]byte, error) {
-	if rec == nil || rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Status != "connected" {
-		return nil, errors.New("SIWC session record failed registration identity verification")
+	if rec == nil {
+		return nil, errors.New("invalid SIWC session record")
+	}
+	switch rec.Status {
+	case StatusConnected:
+		if !usableConnectedSession(rec, reg) {
+			return nil, errors.New("SIWC session record failed registration identity verification")
+		}
+	case StatusRefreshInProgress:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Credentials != nil || rec.PendingRefresh != nil {
+			return nil, errors.New("invalid SIWC refresh_in_progress record")
+		}
+	case StatusReplacementPendingVerification:
+		if rec.ClientID != reg.ClientID || rec.Subject != reg.Subject || rec.Credentials != nil ||
+			rec.PendingRefresh == nil || rec.PendingRefresh.Credentials.RefreshToken == "" || rec.PendingRefresh.Credentials.AccessToken == "" {
+			return nil, errors.New("invalid SIWC replacement_pending_verification record")
+		}
+	case StatusReauthRequired:
+		if rec.Credentials != nil || rec.PendingRefresh != nil {
+			return nil, errors.New("invalid SIWC reauth_required record")
+		}
+	default:
+		return nil, errors.New("unknown SIWC session status")
 	}
 	data, err := json.Marshal(rec)
 	if err != nil {

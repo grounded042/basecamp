@@ -1,6 +1,6 @@
 # Trusted GitHub publishing
 
-The [dedicated service direction](service-environment.md#github-owner-verification) uses an agenix-managed App key. The Keychain and same-account `-owner-gh` procedures below record the supervised and pilot paths. The new service requires verified key delivery and a separate owner-side protection lookup when the App lacks complete evidence.
+The [dedicated service direction](service-environment.md#github-owner-verification) uses Basecamp-managed enrollment and restricted owner-only file storage under the dedicated service account for the App private key (`agenix` is an optional operator deployment mechanism, not a Basecamp dependency; GitHub App file-based enrollment and storage remain a future slice). The Keychain and same-account `-owner-gh` procedures below record the supervised and pilot paths. The new service requires verified owner-only key storage and a separate owner-side protection lookup when the App lacks complete evidence.
 
 `basecamp publish` prepares an independently reviewed patch on the trusted Mac and opens a draft pull request when GitHub supplies complete protection evidence. Use it directly for an existing patch, or use `basecamp draft-pr` to run a worker job and review its patch in one supervised command.
 

@@ -358,7 +358,7 @@ func TestSupervisedTrialAndProbeCases(t *testing.T) {
 			switch mode {
 			case "accepted":
 				wantRevocations = 2
-			case "wrong nonce", "wrong returning account", "revocation failed":
+			case "revocation failed":
 				wantRevocations = 0
 			}
 			if gotRevocations != wantRevocations {

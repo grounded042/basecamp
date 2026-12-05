@@ -76,6 +76,7 @@ type syntheticProvider struct {
 	reissuedAccessToken   string
 	customRefreshExpiresS int64
 	customIDExpOffsetS    int64
+	onJWKS                func()
 }
 
 func newSyntheticProvider(t *testing.T, clientID, subject string) *syntheticProvider {
@@ -182,6 +183,12 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	case "/.well-known/jwks.json":
 		sp.jwksCalls++
+		cb := sp.onJWKS
+		if cb != nil {
+			sp.mu.Unlock()
+			cb()
+			sp.mu.Lock()
+		}
 		switch sp.jwksMode {
 		case "503":
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -282,6 +289,10 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			case "bad-sig":
 				signKey = sp.badKey
 			}
+			if sp.authMode == "invalid-json-200" {
+				_, _ = io.WriteString(w, "{not-valid-json")
+				return
+			}
 			rt := fmt.Sprintf("secret-refresh-init-%d", len(sp.revokedTokens)+1)
 			sp.activeRefresh[rt] = true
 			scope := "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
@@ -294,6 +305,17 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				"token_type":    "Bearer",
 				"expires_in":    3600,
 				"scope":         scope,
+			}
+			switch sp.authMode {
+			case "missing-access-token":
+				delete(resp, "access_token")
+			case "bad-token-type":
+				resp["token_type"] = "MAC"
+			case "bad-expires-in":
+				resp["expires_in"] = -10
+			case "missing-refresh-token":
+				delete(resp, "refresh_token")
+				delete(sp.activeRefresh, rt)
 			}
 			if sp.authMode != "missing-id-token" {
 				resp["id_token"] = signTestJWT(sp.t, signKey, alg, "fixture-init", claims)
@@ -320,6 +342,15 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				nextAT = sp.reissuedAccessToken
 			}
 			sp.activeRefresh[nextRT] = true
+			if sp.refreshMode == "lost-response" {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, hErr := hj.Hijack(); hErr == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+				return
+			}
 			expOffset := int64(3600)
 			if sp.customIDExpOffsetS != 0 {
 				expOffset = sp.customIDExpOffsetS
@@ -354,7 +385,16 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				"token_type":    "Bearer",
 				"expires_in":    expiresIn,
 			}
-			if sp.refreshMode != "no-id-token" {
+			switch sp.refreshMode {
+			case "no-id-token":
+				// Omit id_token entirely (valid OAuth 2.0 / OIDC refresh response).
+			case "empty-id-token":
+				resp["id_token"] = ""
+			case "numeric-id-token":
+				resp["id_token"] = 12345
+			case "missing-access-token":
+				delete(resp, "access_token")
+			default:
 				resp["id_token"] = signTestJWT(sp.t, signKey, "RS256", "fixture-rot", claims)
 			}
 			if sp.refreshMode == "future-earliest-num" {
@@ -495,7 +535,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	storeDir := filepath.Join(service, "siwc")
 	ctx := t.Context()
 
-	s, err := openFileStore(ctx, storeDir, true, false, nil)
+	s, err := openFileStore(ctx, storeDir, true, nil)
 	if err != nil {
 		t.Fatalf("openFileStore create: %v", err)
 	}
@@ -529,7 +569,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		service + "/../service/siwc",
 		"/private/tmp/direct-siwc-unsafe",
 	} {
-		if _, err := openFileStore(ctx, bad, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		if _, err := openFileStore(ctx, bad, false, nil); !errors.Is(err, ErrUnsafeStore) {
 			t.Fatalf("accepted unsafe path %q: err=%v", bad, err)
 		}
 	}
@@ -538,10 +578,10 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	if err := os.Symlink(storeDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, linkDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, linkDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed store directory symlink: %v", err)
 	}
-	if _, err := openFileStore(ctx, filepath.Join(linkDir, "nested"), false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, filepath.Join(linkDir, "nested"), false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed ancestor symlink: %v", err)
 	}
 
@@ -549,7 +589,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		if err := os.Chmod(storeDir, perm); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 			t.Fatalf("accepted store dir mode %04o: err=%v", perm, err)
 		}
 	}
@@ -560,7 +600,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	if err := os.Chmod(service, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted parent dir mode 0755: err=%v", err)
 	}
 	if err := os.Chmod(service, 0o700); err != nil {
@@ -572,7 +612,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		if err := os.Chmod(sessionFile, perm); err != nil {
 			t.Fatal(err)
 		}
-		st, err := openFileStore(ctx, storeDir, false, false, nil)
+		st, err := openFileStore(ctx, storeDir, false, nil)
 		if err != nil {
 			t.Fatalf("openStore for file perm check: %v", err)
 		}
@@ -597,7 +637,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	if err := os.Symlink(other, sessionFile); err != nil {
 		t.Fatal(err)
 	}
-	st, err := openFileStore(ctx, storeDir, false, false, nil)
+	st, err := openFileStore(ctx, storeDir, false, nil)
 	if err != nil {
 		t.Fatalf("openStore for symlink file check: %v", err)
 	}
@@ -617,24 +657,24 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	if err := os.Chmod(lockFile, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted broad lock file mode 0644: %v", err)
 	}
 	_ = os.Remove(lockFile)
 	if err := os.Symlink(other, lockFile); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed lock file symlink: %v", err)
 	}
 	_ = os.Remove(lockFile)
 
 	wrongUID := ownerID{uid: uint32(os.Geteuid()) + 1, gid: uint32(os.Getegid())}
-	if _, err := openFileStore(ctx, storeDir, false, false, &storeHooks{owner: &wrongUID}); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, &storeHooks{owner: &wrongUID}); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted mismatched UID: %v", err)
 	}
 	wrongGID := ownerID{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid()) + 1}
-	if _, err := openFileStore(ctx, storeDir, false, false, &storeHooks{owner: &wrongGID}); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, &storeHooks{owner: &wrongGID}); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted mismatched GID: %v", err)
 	}
 }
@@ -651,7 +691,7 @@ func TestFileStoreMacOSExtendedACLRejection(t *testing.T) {
 	}
 
 	ctx := t.Context()
-	s, err := openFileStore(ctx, storeDir, true, false, nil)
+	s, err := openFileStore(ctx, storeDir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -678,14 +718,14 @@ func TestFileStoreMacOSExtendedACLRejection(t *testing.T) {
 
 	// 1. Extended ACL on service parent directory must be rejected.
 	addACL(service, "everyone allow list")
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted extended ACL on parent directory: err=%v", err)
 	}
 	clearACL(service)
 
 	// 2. Extended ACL on store directory must be rejected.
 	addACL(storeDir, "everyone allow list")
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted extended ACL on store directory: err=%v", err)
 	}
 	clearACL(storeDir)
@@ -693,7 +733,7 @@ func TestFileStoreMacOSExtendedACLRejection(t *testing.T) {
 	// 3. Extended ACL on session.lock must be rejected.
 	lockPath := filepath.Join(storeDir, "session.lock")
 	addACL(lockPath, "everyone allow read")
-	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted extended ACL on session.lock: err=%v", err)
 	}
 	clearACL(lockPath)
@@ -701,7 +741,7 @@ func TestFileStoreMacOSExtendedACLRejection(t *testing.T) {
 	// 4. Extended ACL on session.json must be rejected for read, write, and remove.
 	sessionPath := filepath.Join(storeDir, "session.json")
 	addACL(sessionPath, "everyone allow read")
-	st, err := openFileStore(ctx, storeDir, false, false, nil)
+	st, err := openFileStore(ctx, storeDir, false, nil)
 	if err != nil {
 		t.Fatalf("openFileStore for session.json ACL check: %v", err)
 	}
@@ -740,7 +780,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	initial := []byte(`{"clientId":"oaiapp_fixture","subject":"acct-1","status":"connected","seq":1}`)
 	next := []byte(`{"clientId":"oaiapp_fixture","subject":"acct-1","status":"connected","seq":2}`)
 
-	s, err := openFileStore(ctx, storeDir, true, false, nil)
+	s, err := openFileStore(ctx, storeDir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -750,7 +790,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	_ = s.close()
 
 	var seenTmp string
-	s, err = openFileStore(ctx, storeDir, false, false, &storeHooks{
+	s, err = openFileStore(ctx, storeDir, false, &storeHooks{
 		beforeRename: func(_ int, tmpPath string, _ []byte) error {
 			seenTmp = tmpPath
 			return errors.New("simulated crash before rename")
@@ -787,7 +827,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err = openFileStore(ctx, storeDir, false, false, nil)
+	s, err = openFileStore(ctx, storeDir, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -807,7 +847,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(storeDir, "session.json"), []byte(`{"truncated`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err = openFileStore(ctx, storeDir, false, false, nil)
+	s, err = openFileStore(ctx, storeDir, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -844,28 +884,44 @@ func TestFileStoreSimultaneousPersistenceInvalidationAndRemovalFailure(t *testin
 	}
 
 	// Expire access token so access attempts refresh rotation.
-	expireSessionFile(t, filepath.Join(storeDir, "session.json"))
+	sessionPath := filepath.Join(storeDir, "session.json")
+	expireSessionFile(t, sessionPath)
 
-	// Inject simultaneous failure on ALL disk mutations: atomic write, marker write,
-	// unlink remove, AND in-place truncation, while remote revocation also fails!
+	// Allow write #1 (durable refresh_in_progress intent), then inject
+	// simultaneous failure on ALL subsequent disk mutations: replacement write,
+	// reauth_required marker write, AND unlink remove, while remote revocation
+	// also fails.
 	sp.mu.Lock()
 	sp.revokeMode = "500-always"
 	sp.mu.Unlock()
 	failAllCfg := cfg
 	failAllCfg.Authorize = nil
 	failAllCfg.hooks = &storeHooks{
-		beforeWrite:    func(int, []byte) error { return errors.New("simulated EROFS write") },
-		beforeRemove:   func() error { return errors.New("simulated EROFS remove") },
-		beforeTruncate: func() error { return errors.New("simulated EROFS truncate") },
+		beforeWrite: func(call int, _ []byte) error {
+			if call >= 2 {
+				return errors.New("simulated EROFS write")
+			}
+			return nil
+		},
+		beforeRemove: func() error { return errors.New("simulated EROFS remove") },
 	}
 	tok, err := failAllCfg.Action(ctx, "access")
-	if tok != "" || !errors.Is(err, ErrRotationStorage) || !errors.Is(err, ErrStoreQuarantined) {
-		t.Fatalf("expected ErrRotationStorage+ErrStoreQuarantined, got tok=%q err=%v", tok, err)
+	if tok != "" || !errors.Is(err, ErrRotationStorage) || !errors.Is(err, ErrRevocationUnconfirmed) {
+		t.Fatalf("expected ErrRotationStorage+ErrRevocationUnconfirmed, got tok=%q err=%v", tok, err)
 	}
 
-	// Even when the filesystem becomes healthy again (no hooks!) while the stale
-	// session.json is still sitting on disk, subsequent access and enroll MUST fail
-	// closed without reading or reusing the stale credentials or contacting provider!
+	// Verify session.json on disk is durably in refresh_in_progress with ZERO tokens.
+	raw, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"status":"refresh_in_progress"`) || strings.Contains(string(raw), "secret-") {
+		t.Fatalf("expected tokenless refresh_in_progress on disk, got: %s", raw)
+	}
+
+	// Even when the filesystem becomes healthy again (no hooks and zero in-memory
+	// quarantine), subsequent access and enroll MUST fail closed without contacting
+	// the provider or reusing the consumed refresh token.
 	sp.mu.Lock()
 	refreshesBefore := sp.refreshCount
 	modelsBefore := sp.modelsCount
@@ -873,53 +929,30 @@ func TestFileStoreSimultaneousPersistenceInvalidationAndRemovalFailure(t *testin
 
 	healthyCfg := cfg
 	healthyCfg.Authorize = nil
-	if tok, err := healthyCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrStoreQuarantined) || !errors.Is(err, ErrUnsafeStore) {
-		t.Fatalf("quarantined store allowed access reuse: tok=%q err=%v", tok, err)
+	if tok, err := healthyCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+		t.Fatalf("refresh_in_progress allowed access reuse: tok=%q err=%v", tok, err)
 	}
-	if _, err := cfg.Action(ctx, "enroll"); !errors.Is(err, ErrStoreQuarantined) {
-		t.Fatalf("quarantined store allowed enroll before revoke cleanup: err=%v", err)
+	if _, err := cfg.Action(ctx, "enroll"); err == nil {
+		t.Fatal("reauth_required with unconfirmed revocation allowed enroll before revoke cleanup")
 	}
 	sp.mu.Lock()
 	if sp.refreshCount != refreshesBefore || sp.modelsCount != modelsBefore {
 		sp.mu.Unlock()
-		t.Fatal("quarantined store contacted provider instead of failing closed")
+		t.Fatal("fail-closed durable state contacted provider instead of refusing reuse")
 	}
 	sp.revokeMode = ""
 	sp.mu.Unlock()
 
-	// Explicit revoke cleans up the stale file and clears the quarantine latch.
-	if _, err := healthyCfg.Action(ctx, "revoke"); err != nil {
-		t.Fatalf("revoke failed to clean up quarantined store: %v", err)
+	// Explicit revoke cleans up the local file with warning about unconfirmed revocation.
+	if _, err := healthyCfg.Action(ctx, "revoke"); err == nil {
+		t.Fatal("expected warning on revoke of unconfirmed interrupted refresh")
 	}
-	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("session.json remained after revoke cleanup: %v", statErr)
 	}
 	// Fresh enroll now succeeds cleanly.
 	if _, err := cfg.Action(ctx, "enroll"); err != nil {
-		t.Fatalf("re-enroll after quarantine cleanup failed: %v", err)
-	}
-
-	// Also test tier-3 in-place truncate fallback when atomic write and remove fail
-	// (e.g. ENOSPC + non-removable directory), leaving a tokenless marker on disk.
-	expireSessionFile(t, filepath.Join(storeDir, "session.json"))
-	sp.mu.Lock()
-	sp.revokeMode = "500-always"
-	sp.mu.Unlock()
-	truncFallbackCfg := cfg
-	truncFallbackCfg.Authorize = nil
-	truncFallbackCfg.hooks = &storeHooks{
-		beforeWrite:  func(int, []byte) error { return errors.New("simulated ENOSPC write") },
-		beforeRemove: func() error { return errors.New("simulated EACCES remove") },
-	}
-	if tok, err := truncFallbackCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRotationStorage) {
-		t.Fatalf("expected ErrRotationStorage on truncate fallback: tok=%q err=%v", tok, err)
-	}
-	raw, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "secret-") || !strings.Contains(string(raw), `"reauth_required"`) {
-		t.Fatalf("in-place truncate fallback did not wipe tokens: %s", raw)
+		t.Fatalf("re-enroll after cleanup failed: %v", err)
 	}
 }
 
@@ -1123,8 +1156,9 @@ func TestActionLifecycleRotationRecoveryAndFailClosed(t *testing.T) {
 		t.Fatalf("fresh refresh after rejected token failed: tok=%q err=%v", tok, err)
 	}
 
-	// 9. Rotation persistence failure at CALL 2 (after checkpoint written) revokes rotated grant,
-	//    purges session.json, and fails closed so revoked credentials are never reused.
+	// 9. Rotation persistence failure at CALL 2 (replacement_pending_verification write
+	//    after refresh_in_progress intent) revokes rotated grant, purges session.json,
+	//    and fails closed so revoked credentials are never reused.
 	expireSessionFile(t, sessionPath)
 	failCall2 := freshCfg()
 	var writeAttempts atomic.Int32
@@ -1132,7 +1166,7 @@ func TestActionLifecycleRotationRecoveryAndFailClosed(t *testing.T) {
 		beforeWrite: func(call int, _ []byte) error {
 			writeAttempts.Add(1)
 			if call == 2 {
-				return errors.New("simulated disk failure on successor write")
+				return errors.New("simulated disk failure on replacement write")
 			}
 			return nil
 		},
@@ -1151,8 +1185,9 @@ func TestActionLifecycleRotationRecoveryAndFailClosed(t *testing.T) {
 		t.Fatalf("next access did not fail closed with ErrSessionMissing: %v", err)
 	}
 
-	// 10. Re-enroll, then test rotation persistence failure when provider revocation ALSO fails:
-	//     must fail closed and persist tokenless reauth_required (revocation_confirmed=false).
+	// 10. Re-enroll, then test rotation persistence failure on CALL 2 (replacement
+	//     checkpoint) when provider revocation ALSO fails: must fail closed and
+	//     persist tokenless reauth_required (revocation_confirmed=false).
 	if _, err := cfg.Action(ctx, "enroll"); err != nil {
 		t.Fatalf("re-enroll failed: %v", err)
 	}
@@ -1160,18 +1195,18 @@ func TestActionLifecycleRotationRecoveryAndFailClosed(t *testing.T) {
 	sp.mu.Lock()
 	sp.revokeMode = "400"
 	sp.mu.Unlock()
-	failCall1 := freshCfg()
-	failCall1.hooks = &storeHooks{
+	failCall2RevokeFail := freshCfg()
+	failCall2RevokeFail.hooks = &storeHooks{
 		beforeWrite: func(call int, _ []byte) error {
-			if call == 1 {
+			if call == 2 {
 				return errors.New("simulated disk failure on checkpoint")
 			}
 			return nil
 		},
 	}
-	tok, err = failCall1.Action(ctx, "access")
-	if tok != "" || !errors.Is(err, ErrRotationStorage) || errors.Is(err, ErrRevokedAfterStorageFailure) {
-		t.Fatalf("expected ErrRotationStorage without confirmed revocation, got tok=%q err=%v", tok, err)
+	tok, err = failCall2RevokeFail.Action(ctx, "access")
+	if tok != "" || !errors.Is(err, ErrRotationStorage) || errors.Is(err, ErrRevokedAfterStorageFailure) || !errors.Is(err, ErrRevocationUnconfirmed) {
+		t.Fatalf("expected ErrRotationStorage+ErrRevocationUnconfirmed without confirmed revocation, got tok=%q err=%v", tok, err)
 	}
 	raw, err = os.ReadFile(sessionPath)
 	if err != nil || !strings.Contains(string(raw), `"reauth_required"`) ||
@@ -1391,6 +1426,7 @@ func TestProtocolComplianceAndEdgeCases(t *testing.T) {
 	var rec SessionRecord
 	_ = json.Unmarshal(raw, &rec)
 	pastMs := time.Now().Add(-120 * time.Second).UnixMilli()
+	rec.Status = StatusReplacementPendingVerification
 	rec.PendingRefresh = &PendingRefresh{
 		Credentials: StoredCredentials{
 			AccessToken:  "expired-pending-access",
@@ -1404,6 +1440,7 @@ func TestProtocolComplianceAndEdgeCases(t *testing.T) {
 		}),
 		ReceivedAt: pastMs,
 	}
+	rec.Credentials = nil
 	updated, _ := json.Marshal(&rec)
 	_ = os.WriteFile(sessionPath, updated, 0o600)
 
@@ -1503,7 +1540,7 @@ func TestProtocolComplianceAndEdgeCases(t *testing.T) {
 		})
 	}
 
-	// 10. Revoke while pendingRefresh is present revokes the pending successor refresh token.
+	// 10. Revoke while replacement_pending_verification is present revokes the pending successor refresh token.
 	subStore := filepath.Join(service, "siwc-revoke-pending")
 	subCfg := Config{
 		Registration: regPath,
@@ -1518,6 +1555,8 @@ func TestProtocolComplianceAndEdgeCases(t *testing.T) {
 	raw, _ = os.ReadFile(subSessionPath)
 	var pendRec SessionRecord
 	_ = json.Unmarshal(raw, &pendRec)
+	pendRec.Status = StatusReplacementPendingVerification
+	pendRec.Credentials = nil
 	pendRec.PendingRefresh = &PendingRefresh{
 		Credentials: StoredCredentials{AccessToken: "a", RefreshToken: "pending-successor-rt", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
 		Scopes:      pendRec.Scopes,
@@ -1562,7 +1601,7 @@ func TestProtocolComplianceAndEdgeCases(t *testing.T) {
 
 func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 	if os.Getenv("BASECAMP_TEST_LOCK_HELPER") == "1" {
-		s, err := openFileStore(t.Context(), os.Getenv("BASECAMP_TEST_STORE_DIR"), false, false, nil)
+		s, err := openFileStore(t.Context(), os.Getenv("BASECAMP_TEST_STORE_DIR"), false, nil)
 		if err != nil {
 			os.Exit(2)
 		}
@@ -1575,7 +1614,7 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 
 	service := evalTempServiceDir(t)
 	storeDir := filepath.Join(service, "siwc")
-	s, err := openFileStore(t.Context(), storeDir, true, false, nil)
+	s, err := openFileStore(t.Context(), storeDir, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1608,7 +1647,7 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 
 	shortCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
-	if _, err := openFileStore(shortCtx, storeDir, false, false, nil); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := openFileStore(shortCtx, storeDir, false, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded while cross-process lock held, got %v", err)
 	}
 
@@ -1616,7 +1655,7 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("lock helper exited with error: %v", err)
 	}
-	s, err = openFileStore(t.Context(), storeDir, false, false, nil)
+	s, err = openFileStore(t.Context(), storeDir, false, nil)
 	if err != nil {
 		t.Fatalf("openFileStore after cross-process lock release: %v", err)
 	}
@@ -1710,8 +1749,8 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 		t.Fatalf("expected access_denied ProtocolError, got %v", err)
 	}
 
-	// 3. Access-token 401 under simultaneous write+remove+truncate failure quarantines store
-	//    and prevents repeated use of the rejected access token even after disk recovers.
+	// 3. Access-token 401 under write failure falls back to removing session.json
+	//    so the rejected access token is never reused; without falsely claiming revocation.
 	service := evalTempServiceDir(t)
 	storeDir := filepath.Join(service, "siwc")
 	regPath := filepath.Join(service, "registration.json")
@@ -1734,27 +1773,28 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 	failStripCfg := cfg
 	failStripCfg.Authorize = nil
 	failStripCfg.hooks = &storeHooks{
-		beforeWrite:    func(int, []byte) error { return errors.New("simulated EROFS") },
-		beforeRemove:   func() error { return errors.New("simulated EROFS") },
-		beforeTruncate: func() error { return errors.New("simulated EROFS") },
+		beforeWrite: func(int, []byte) error { return errors.New("simulated ENOSPC") },
 	}
-	if tok, err := failStripCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrSessionInvalid) || !errors.Is(err, ErrStoreQuarantined) {
-		t.Fatalf("expected ErrSessionInvalid+ErrStoreQuarantined, got tok=%q err=%v", tok, err)
+	if tok, err := failStripCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrSessionInvalid) || errors.Is(err, ErrRevocationConfirmed) {
+		t.Fatalf("expected ErrSessionInvalid without confirmed revocation, got tok=%q err=%v", tok, err)
 	}
-	// Even after disk recovers, the rejected token must NEVER be sent to /v1/models again.
+	// Fallback remove wiped session.json so the rejected token cannot be reused by any process.
+	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected fallback remove to delete session.json, got %v", statErr)
+	}
 	sp.mu.Lock()
 	sp.modelsMode = ""
 	sp.seenAccessTokens = nil
 	sp.mu.Unlock()
 	recoverCfg := cfg
 	recoverCfg.Authorize = nil
-	if tok, err := recoverCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrStoreQuarantined) {
-		t.Fatalf("expected ErrStoreQuarantined preventing rejected token reuse, got tok=%q err=%v", tok, err)
+	if tok, err := recoverCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrSessionMissing) {
+		t.Fatalf("expected ErrSessionMissing after fallback removal, got tok=%q err=%v", tok, err)
 	}
 	sp.mu.Lock()
 	if len(sp.seenAccessTokens) != 0 {
 		sp.mu.Unlock()
-		t.Fatalf("rejected access token was reused after quarantine: %v", sp.seenAccessTokens)
+		t.Fatalf("rejected access token was reused: %v", sp.seenAccessTokens)
 	}
 	sp.mu.Unlock()
 }
