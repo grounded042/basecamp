@@ -198,7 +198,7 @@ func localTokenInput(input *os.File) bool {
 	if info.Mode()&os.ModeSocket == 0 {
 		return false
 	}
-	// Node's child stdin uses a Unix socketpair on macOS. The sender can
+	// A parent process may supply stdin over a Unix socketpair on macOS and
 	// close its end after writing, before Basecamp inspects stdin.
 	address, err := syscall.Getsockname(int(input.Fd()))
 	_, unix := address.(*syscall.SockaddrUnix)

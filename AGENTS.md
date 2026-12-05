@@ -13,6 +13,7 @@ Basecamp is Jon Carl's self-hosted, security-first software development orchestr
 ## Technology defaults
 
 - Go, with standard library first; PostgreSQL and sqlc when persistent orchestration state becomes necessary.
+- Basecamp must not depend on JavaScript, TypeScript, Node.js, or npm for its own implementation, build, runtime, or tests. This does not prohibit workers from developing projects that use JavaScript.
 - Nix flakes with committed lockfiles; nix-darwin on the trusted macOS host and NixOS for Linux workers. Use the owner's existing Go reference repository for layout once provided; do not invent its conventions.
 - CLI first; Rex over Tailscale is the preferred operator interface. If a web UI is needed, use templ and HTMX, with little or no JavaScript.
 - For managed projects: Go, templ, HTMX, PostgreSQL, sqlc, Caddy, NixOS and Colmena; Swift and SwiftUI for iOS. Respect each project's approved stack and existing conventions.

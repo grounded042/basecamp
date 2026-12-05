@@ -1,6 +1,6 @@
 # Run a supervised ChatGPT subscription trial
 
-The [dedicated service direction](service-environment.md#siwc-handoff-and-file-storage) calls for an explicit handoff to the owner's browser and durable, owner-only files for renewable credentials. This supervised runbook records the earlier integration and its fixtures.
+The [dedicated service direction](service-environment.md#siwc-handoff-and-file-storage) calls for an explicit handoff to the owner's browser and durable, owner-only files for renewable credentials. Basecamp's SIWC protocol implementation is now native Go (`internal/siwc`) with zero JavaScript, TypeScript, Node.js, npm, or DevKit dependencies; the earlier DevKit/Node commands and trial results below are preserved as historical verification evidence.
 
 The supervised path uses Sign in with ChatGPT (SIWC) on the trusted Mac, with Codex 0.169.0, the `tart-offline` package, and the reviewed offline ARM64 image. The owner has approved deferring Softnet packet-policy tests for offline workers. Those tests remain mandatory before enabling IP networking in a worker. [How the Mac, VM, and OpenAI communicate](codex-job.md#how-an-offline-codex-job-works) · [Roadmap](roadmap.md#deferred-security-work-and-credential-gates)
 

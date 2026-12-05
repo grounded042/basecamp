@@ -7,10 +7,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,25 +46,447 @@ func evalTempServiceDir(t *testing.T) string {
 	return service
 }
 
-func TestReadSessionOutputPersistsBeforeReturningAccess(t *testing.T) {
-	input := `{"record":{"pendingRefresh":true}}
-{"record":{"verified":true}}
-{"access":"synthetic-access"}
-`
-	var saved []string
-	access, err := readSessionOutput(strings.NewReader(input), "access", nil, func(record []byte) error {
-		saved = append(saved, string(record))
-		return nil
+type syntheticProvider struct {
+	t      *testing.T
+	server *httptest.Server
+	key    *rsa.PrivateKey
+	badKey *rsa.PrivateKey
+
+	mu                    sync.Mutex
+	hostID                string
+	clientID              string
+	subject               string
+	expectedChallenge     string
+	expectedNonce         string
+	expectedRedirect      string
+	authCode              string
+	activeRefresh         map[string]bool
+	refreshCount          int
+	modelsCount           int
+	jwksCalls             int
+	revokedTokens         []string
+	seenAccessTokens      []string
+	jwksMode              string // "", "503", "malformed", "empty", "missing-kid", "malformed-key", "rotated"
+	modelsMode            string // "", "401", "500", "empty", "missing-model"
+	refreshMode           string // "", "invalid_grant", "refresh_token_reused", "wrong-sub", "wrong-sig", "wrong-iss", "wrong-aud", "expired-id", "no-id-token", "future-earliest-num", "future-earliest-str", "reuse-access"
+	authMode              string // "", "wrong-sub", "wrong-nonce", "missing-scope", "missing-id-token", "wrong-iss", "wrong-aud", "multi-aud-no-azp", "multi-aud-ok-azp", "multi-aud-bad-azp", "alg-none", "nbf-future", "expired-id", "bad-sig"
+	revokeMode            string // "", "400", "500-once", "500-always"
+	discoveryMode         string // "", "bad-origin", "redirect", "500"
+	revoke500Attempts     int
+	reissuedAccessToken   string
+	customRefreshExpiresS int64
+	customIDExpOffsetS    int64
+}
+
+func newSyntheticProvider(t *testing.T, clientID, subject string) *syntheticProvider {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &syntheticProvider{
+		t:             t,
+		key:           key,
+		badKey:        badKey,
+		hostID:        "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c",
+		clientID:      clientID,
+		subject:       subject,
+		authCode:      "synthetic-auth-code",
+		activeRefresh: make(map[string]bool),
+	}
+	sp.server = httptest.NewServer(http.HandlerFunc(sp.serveHTTP))
+	t.Cleanup(sp.server.Close)
+	return sp
+}
+
+func (sp *syntheticProvider) newClient(now func() time.Time) *Client {
+	targetURL, _ := url.Parse(sp.server.URL)
+	base := newProtocolHTTPClient(15 * time.Second)
+	baseTransport := base.Transport
+	base.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		if cloned.URL.Scheme == "https" && (cloned.URL.Host == "auth.openai.com" || cloned.URL.Host == "api.openai.com") {
+			cloned.URL.Scheme = "http"
+			cloned.URL.Host = targetURL.Host
+			cloned.Host = targetURL.Host
+		}
+		return baseTransport.RoundTrip(cloned)
 	})
-	if err != nil || access != "synthetic-access" || !reflect.DeepEqual(saved, []string{`{"pendingRefresh":true}`, `{"verified":true}`}) {
-		t.Fatalf("unexpected state sequence: %v", err)
+	return &Client{
+		issuer:        DefaultIssuer,
+		resource:      DefaultResource,
+		httpClient:    base,
+		now:           now,
+		revokeBackoff: 5 * time.Millisecond,
 	}
-	token, err := readSessionOutput(strings.NewReader(input), "access", nil, func([]byte) error { return errors.New("store unavailable") })
-	if err == nil || token != "" {
-		t.Fatal("issued access after a persistence failure")
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func signTestJWT(t *testing.T, key *rsa.PrivateKey, alg, kid string, claims map[string]any) string {
+	t.Helper()
+	hdrObj := map[string]any{"alg": alg}
+	if kid != "" {
+		hdrObj["kid"] = kid
 	}
-	if _, err := readSessionOutput(strings.NewReader(`{"authorizeUrl":"https://auth.openai.com/api/accounts/authorize"}`+"\n"), "access", func(string) error { return nil }, func([]byte) error { return nil }); err == nil {
-		t.Fatal("accepted browser authorization request during unattended access")
+	hdrBytes, _ := json.Marshal(hdrObj)
+	payloadBytes, _ := json.Marshal(claims)
+	body := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payloadBytes)
+	if alg == "none" {
+		return body + ".eA"
+	}
+	sum := sha256.Sum256([]byte(body))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
+func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+
+	switch r.URL.Path {
+	case "/.well-known/openid-configuration":
+		switch sp.discoveryMode {
+		case "redirect":
+			w.Header().Set("Location", "https://evil.example/openid")
+			w.WriteHeader(http.StatusFound)
+			return
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "bad-origin":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":                 DefaultIssuer,
+				"authorization_endpoint": "https://evil.example/api/accounts/authorize",
+				"token_endpoint":         DefaultIssuer + "/api/accounts/oauth/token",
+				"jwks_uri":               DefaultIssuer + "/.well-known/jwks.json",
+				"revocation_endpoint":    DefaultIssuer + "/api/accounts/oauth/revoke",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 DefaultIssuer,
+			"authorization_endpoint": DefaultIssuer + "/api/accounts/authorize",
+			"token_endpoint":         DefaultIssuer + "/api/accounts/oauth/token",
+			"jwks_uri":               DefaultIssuer + "/.well-known/jwks.json",
+			"revocation_endpoint":    DefaultIssuer + "/api/accounts/oauth/revoke",
+		})
+	case "/.well-known/jwks.json":
+		sp.jwksCalls++
+		switch sp.jwksMode {
+		case "503":
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		case "malformed":
+			_, _ = io.WriteString(w, "{not-json")
+			return
+		case "empty":
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{}})
+			return
+		case "missing-kid":
+			eBytes := big.NewInt(int64(sp.key.PublicKey.E)).Bytes()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "alg": "RS256", "kid": "other-kid", "use": "sig",
+					"n": base64.RawURLEncoding.EncodeToString(sp.key.PublicKey.N.Bytes()),
+					"e": base64.RawURLEncoding.EncodeToString(eBytes),
+				}},
+			})
+			return
+		case "malformed-key":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"keys": []map[string]any{{
+					"kty": "RSA", "alg": "RS256", "kid": "fixture-rot", "use": "sig",
+				}},
+			})
+			return
+		}
+		eBytes := big.NewInt(int64(sp.key.PublicKey.E)).Bytes()
+		keys := []map[string]any{{
+			"kty": "RSA", "alg": "RS256", "kid": "fixture-init", "use": "sig",
+			"n": base64.RawURLEncoding.EncodeToString(sp.key.PublicKey.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(eBytes),
+		}}
+		if sp.jwksMode == "rotated" || sp.jwksMode == "" {
+			keys = append(keys, map[string]any{
+				"kty": "RSA", "alg": "RS256", "kid": "fixture-rot", "use": "sig",
+				"n": base64.RawURLEncoding.EncodeToString(sp.key.PublicKey.N.Bytes()),
+				"e": base64.RawURLEncoding.EncodeToString(eBytes),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": keys})
+
+	case "/api/accounts/oauth/token":
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
+			return
+		}
+		if r.Form.Get("resource") != DefaultResource {
+			http.Error(w, `{"error":"invalid_target"}`, http.StatusBadRequest)
+			return
+		}
+		now := time.Now().Unix()
+		switch r.Form.Get("grant_type") {
+		case "authorization_code":
+			sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+			if r.Form.Get("client_id") != sp.clientID ||
+				r.Form.Get("code") != sp.authCode ||
+				r.Form.Get("redirect_uri") != sp.expectedRedirect ||
+				base64.RawURLEncoding.EncodeToString(sum[:]) != sp.expectedChallenge {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+			claims := map[string]any{
+				"iss":   DefaultIssuer,
+				"aud":   sp.clientID,
+				"sub":   sp.subject,
+				"iat":   now,
+				"exp":   now + 3600,
+				"nonce": sp.expectedNonce,
+				"email": "owner@example.invalid",
+			}
+			signKey := sp.key
+			alg := "RS256"
+			switch sp.authMode {
+			case "wrong-sub":
+				claims["sub"] = "wrong-account"
+			case "wrong-nonce":
+				claims["nonce"] = "wrong-nonce"
+			case "wrong-iss":
+				claims["iss"] = "https://evil.example"
+			case "wrong-aud":
+				claims["aud"] = "oaiapp_other"
+			case "multi-aud-no-azp":
+				claims["aud"] = []string{sp.clientID, "oaiapp_extra"}
+			case "multi-aud-ok-azp":
+				claims["aud"] = []string{sp.clientID, "oaiapp_extra"}
+				claims["azp"] = sp.clientID
+			case "multi-aud-bad-azp":
+				claims["aud"] = []string{sp.clientID, "oaiapp_extra"}
+				claims["azp"] = "oaiapp_extra"
+			case "alg-none":
+				alg = "none"
+			case "nbf-future":
+				claims["nbf"] = now + 600
+			case "expired-id":
+				claims["exp"] = now - 60
+			case "bad-sig":
+				signKey = sp.badKey
+			}
+			rt := fmt.Sprintf("secret-refresh-init-%d", len(sp.revokedTokens)+1)
+			sp.activeRefresh[rt] = true
+			scope := "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+			if sp.authMode == "missing-scope" {
+				scope = "openid profile email offline_access resource.invoke"
+			}
+			resp := map[string]any{
+				"access_token":  "secret-access-init",
+				"refresh_token": rt,
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+				"scope":         scope,
+			}
+			if sp.authMode != "missing-id-token" {
+				resp["id_token"] = signTestJWT(sp.t, signKey, alg, "fixture-init", claims)
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case "refresh_token":
+			if sp.refreshMode == "invalid_grant" || sp.refreshMode == "refresh_token_reused" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": sp.refreshMode})
+				return
+			}
+			sent := r.Form.Get("refresh_token")
+			if r.Form.Get("client_id") != sp.clientID || !sp.activeRefresh[sent] {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "refresh_token_reused"})
+				return
+			}
+			delete(sp.activeRefresh, sent)
+			sp.refreshCount++
+			nextRT := fmt.Sprintf("secret-refresh-rot-%d", sp.refreshCount)
+			nextAT := fmt.Sprintf("secret-access-rot-%d", sp.refreshCount)
+			if sp.refreshMode == "reuse-access" && sp.reissuedAccessToken != "" {
+				nextAT = sp.reissuedAccessToken
+			}
+			sp.activeRefresh[nextRT] = true
+			expOffset := int64(3600)
+			if sp.customIDExpOffsetS != 0 {
+				expOffset = sp.customIDExpOffsetS
+			}
+			claims := map[string]any{
+				"iss": DefaultIssuer,
+				"aud": sp.clientID,
+				"sub": sp.subject,
+				"iat": now,
+				"exp": now + expOffset,
+			}
+			signKey := sp.key
+			switch sp.refreshMode {
+			case "wrong-sub":
+				claims["sub"] = "different-account"
+			case "wrong-sig":
+				signKey = sp.badKey
+			case "wrong-iss":
+				claims["iss"] = "https://evil.example"
+			case "wrong-aud":
+				claims["aud"] = "oaiapp_other"
+			case "expired-id":
+				claims["exp"] = now - 60
+			}
+			expiresIn := int64(3600)
+			if sp.customRefreshExpiresS != 0 {
+				expiresIn = sp.customRefreshExpiresS
+			}
+			resp := map[string]any{
+				"access_token":  nextAT,
+				"refresh_token": nextRT,
+				"token_type":    "Bearer",
+				"expires_in":    expiresIn,
+			}
+			if sp.refreshMode != "no-id-token" {
+				resp["id_token"] = signTestJWT(sp.t, signKey, "RS256", "fixture-rot", claims)
+			}
+			if sp.refreshMode == "future-earliest-num" {
+				resp["earliest_refresh_at"] = now + 1800
+			} else if sp.refreshMode == "future-earliest-str" {
+				resp["earliest_refresh_at"] = time.Unix(now+1800, 0).UTC().Format(time.RFC3339)
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		default:
+			http.Error(w, `{"error":"unsupported_grant_type"}`, http.StatusBadRequest)
+		}
+
+	case "/api/accounts/oauth/revoke":
+		_ = r.ParseForm()
+		tok := r.Form.Get("token")
+		if r.Form.Get("client_id") != sp.clientID || r.Form.Get("token_type_hint") != "refresh_token" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch sp.revokeMode {
+		case "400":
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		case "500-always":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "500-once":
+			sp.revoke500Attempts++
+			if sp.revoke500Attempts == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
+		delete(sp.activeRefresh, tok)
+		sp.revokedTokens = append(sp.revokedTokens, tok)
+		w.WriteHeader(http.StatusOK)
+
+	case "/v1/models":
+		sp.modelsCount++
+		authHdr := r.Header.Get("Authorization")
+		if strings.HasPrefix(authHdr, "Bearer ") {
+			sp.seenAccessTokens = append(sp.seenAccessTokens, strings.TrimPrefix(authHdr, "Bearer "))
+		}
+		switch sp.modelsMode {
+		case "401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": "invalid_token"}})
+			return
+		case "500":
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		case "empty", "missing-model":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": []map[string]any{
+				{"slug": "hidden-model", "display_name": "Hidden", "visibility": "hide"},
+				{"slug": DefaultModel, "display_name": "GPT-6.1 Sol", "visibility": "list"},
+			},
+		})
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (sp *syntheticProvider) browserCallback(t *testing.T, checkNegative bool) func(context.Context, string) error {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second}
+	return func(_ context.Context, rawURL string) error {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return err
+		}
+		q := u.Query()
+		sp.mu.Lock()
+		sp.expectedChallenge = q.Get("code_challenge")
+		sp.expectedNonce = q.Get("nonce")
+		sp.expectedRedirect = q.Get("redirect_uri")
+		code := sp.authCode
+		sp.mu.Unlock()
+
+		cbURL, err := url.Parse(q.Get("redirect_uri"))
+		if err != nil {
+			return err
+		}
+		state := q.Get("state")
+
+		go func() {
+			if checkNegative {
+				// POST must be rejected 404.
+				postReq, _ := http.NewRequest(http.MethodPost, cbURL.String()+"?code="+code+"&state="+url.QueryEscape(state), nil)
+				if resp, err := client.Do(postReq); err != nil || resp.StatusCode != http.StatusNotFound {
+					t.Errorf("POST callback: resp=%v err=%v", resp, err)
+				} else {
+					if resp.Header.Get("Cache-Control") != "no-store" || resp.Header.Get("Referrer-Policy") != "no-referrer" || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "default-src 'none'") {
+						t.Errorf("missing security headers on callback response: %v", resp.Header)
+					}
+					resp.Body.Close()
+				}
+				// Wrong path must be rejected 404.
+				wrongPath := "http://" + cbURL.Host + "/wrong-path?code=" + code + "&state=" + url.QueryEscape(state)
+				if resp, err := client.Get(wrongPath); err != nil || resp.StatusCode != http.StatusNotFound {
+					t.Errorf("wrong path callback: resp=%v err=%v", resp, err)
+				} else {
+					resp.Body.Close()
+				}
+				// Wrong Host header must be rejected 404.
+				wrongHostReq, _ := http.NewRequest(http.MethodGet, cbURL.String()+"?code="+code+"&state="+url.QueryEscape(state), nil)
+				wrongHostReq.Host = "evil.example"
+				if resp, err := client.Do(wrongHostReq); err != nil || resp.StatusCode != http.StatusNotFound {
+					t.Errorf("wrong Host callback: resp=%v err=%v", resp, err)
+				} else {
+					resp.Body.Close()
+				}
+				// Wrong state must be rejected 400 without consuming the transaction.
+				if resp, err := client.Get(cbURL.String() + "?code=" + code + "&state=wrong-state"); err != nil || resp.StatusCode != http.StatusBadRequest {
+					t.Errorf("wrong state callback: resp=%v err=%v", resp, err)
+				} else {
+					resp.Body.Close()
+				}
+			}
+			// Valid callback completes sign-in.
+			okURL := cbURL.String() + "?code=" + code + "&state=" + url.QueryEscape(state)
+			if resp, err := client.Get(okURL); err != nil || resp.StatusCode != http.StatusOK {
+				t.Errorf("valid callback: resp=%v err=%v", resp, err)
+			} else {
+				resp.Body.Close()
+			}
+		}()
+		return nil
 	}
 }
 
@@ -73,8 +495,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	storeDir := filepath.Join(service, "siwc")
 	ctx := t.Context()
 
-	// Create and write a valid record.
-	s, err := openFileStore(ctx, storeDir, true, nil)
+	s, err := openFileStore(ctx, storeDir, true, false, nil)
 	if err != nil {
 		t.Fatalf("openFileStore create: %v", err)
 	}
@@ -86,7 +507,6 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	// Verify exact modes on directory, lock file, and credential file.
 	for path, wantMode := range map[string]os.FileMode{
 		storeDir:                                0o700,
 		filepath.Join(storeDir, "session.lock"): 0o600,
@@ -101,7 +521,6 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		}
 	}
 
-	// Verify unsafe paths are rejected.
 	for _, bad := range []string{
 		"",
 		"relative/siwc",
@@ -110,29 +529,27 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		service + "/../service/siwc",
 		"/private/tmp/direct-siwc-unsafe",
 	} {
-		if _, err := openFileStore(ctx, bad, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		if _, err := openFileStore(ctx, bad, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 			t.Fatalf("accepted unsafe path %q: err=%v", bad, err)
 		}
 	}
 
-	// Verify symlink in store path and symlink ancestor are rejected.
 	linkDir := filepath.Join(service, "siwc-link")
 	if err := os.Symlink(storeDir, linkDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, linkDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, linkDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed store directory symlink: %v", err)
 	}
-	if _, err := openFileStore(ctx, filepath.Join(linkDir, "nested"), false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, filepath.Join(linkDir, "nested"), false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed ancestor symlink: %v", err)
 	}
 
-	// Verify overly permissive or wrong directory modes are rejected.
 	for _, perm := range []os.FileMode{0o755, 0o750, 0o770, 0o707, 0o500} {
 		if err := os.Chmod(storeDir, perm); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 			t.Fatalf("accepted store dir mode %04o: err=%v", perm, err)
 		}
 	}
@@ -140,24 +557,22 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify overly permissive parent directory is rejected.
 	if err := os.Chmod(service, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted parent dir mode 0755: err=%v", err)
 	}
 	if err := os.Chmod(service, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify overly permissive credential file modes are rejected.
 	sessionFile := filepath.Join(storeDir, "session.json")
 	for _, perm := range []os.FileMode{0o644, 0o640, 0o660, 0o604, 0o400, 0o700} {
 		if err := os.Chmod(sessionFile, perm); err != nil {
 			t.Fatal(err)
 		}
-		st, err := openFileStore(ctx, storeDir, false, nil)
+		st, err := openFileStore(ctx, storeDir, false, false, nil)
 		if err != nil {
 			t.Fatalf("openStore for file perm check: %v", err)
 		}
@@ -172,7 +587,6 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify symlink credential file is rejected for read, write, and remove.
 	other := filepath.Join(service, "outside.json")
 	if err := os.WriteFile(other, payload, 0o600); err != nil {
 		t.Fatal(err)
@@ -183,7 +597,7 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 	if err := os.Symlink(other, sessionFile); err != nil {
 		t.Fatal(err)
 	}
-	st, err := openFileStore(ctx, storeDir, false, nil)
+	st, err := openFileStore(ctx, storeDir, false, false, nil)
 	if err != nil {
 		t.Fatalf("openStore for symlink file check: %v", err)
 	}
@@ -197,39 +611,124 @@ func TestFileStorePermissionsOwnershipAndSymlinkRejection(t *testing.T) {
 		t.Fatalf("remove touched credential symlink: %v", err)
 	}
 	_ = st.close()
-	if err := os.Remove(sessionFile); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.Remove(sessionFile)
 
-	// Verify lock file with wrong mode or symlink is rejected.
 	lockFile := filepath.Join(storeDir, "session.lock")
 	if err := os.Chmod(lockFile, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted broad lock file mode 0644: %v", err)
 	}
-	if err := os.Remove(lockFile); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.Remove(lockFile)
 	if err := os.Symlink(other, lockFile); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openFileStore(ctx, storeDir, false, nil); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("followed lock file symlink: %v", err)
 	}
-	if err := os.Remove(lockFile); err != nil {
-		t.Fatal(err)
-	}
+	_ = os.Remove(lockFile)
 
-	// Verify wrong UID and wrong GID are rejected.
 	wrongUID := ownerID{uid: uint32(os.Geteuid()) + 1, gid: uint32(os.Getegid())}
-	if _, err := openFileStore(ctx, storeDir, false, &storeHooks{owner: &wrongUID}); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, false, &storeHooks{owner: &wrongUID}); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted mismatched UID: %v", err)
 	}
 	wrongGID := ownerID{uid: uint32(os.Geteuid()), gid: uint32(os.Getegid()) + 1}
-	if _, err := openFileStore(ctx, storeDir, false, &storeHooks{owner: &wrongGID}); !errors.Is(err, ErrUnsafeStore) {
+	if _, err := openFileStore(ctx, storeDir, false, false, &storeHooks{owner: &wrongGID}); !errors.Is(err, ErrUnsafeStore) {
 		t.Fatalf("accepted mismatched GID: %v", err)
+	}
+}
+
+func TestFileStoreMacOSExtendedACLRejection(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS extended ACL verification applies to darwin")
+	}
+	service := evalTempServiceDir(t)
+	storeDir := filepath.Join(service, "siwc")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_fixture","subject":"acct-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	s, err := openFileStore(ctx, storeDir, true, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte(`{"clientId":"oaiapp_fixture","subject":"acct-1","status":"connected"}`)
+	if err := s.write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.close(); err != nil {
+		t.Fatal(err)
+	}
+
+	addACL := func(target, rule string) {
+		t.Helper()
+		if out, err := exec.Command("/bin/chmod", "+a", rule, target).CombinedOutput(); err != nil {
+			t.Fatalf("chmod +a on %s: %v %s", target, err, out)
+		}
+	}
+	clearACL := func(target string) {
+		t.Helper()
+		if out, err := exec.Command("/bin/chmod", "-N", target).CombinedOutput(); err != nil {
+			t.Fatalf("chmod -N on %s: %v %s", target, err, out)
+		}
+	}
+
+	// 1. Extended ACL on service parent directory must be rejected.
+	addACL(service, "everyone allow list")
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("accepted extended ACL on parent directory: err=%v", err)
+	}
+	clearACL(service)
+
+	// 2. Extended ACL on store directory must be rejected.
+	addACL(storeDir, "everyone allow list")
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("accepted extended ACL on store directory: err=%v", err)
+	}
+	clearACL(storeDir)
+
+	// 3. Extended ACL on session.lock must be rejected.
+	lockPath := filepath.Join(storeDir, "session.lock")
+	addACL(lockPath, "everyone allow read")
+	if _, err := openFileStore(ctx, storeDir, false, false, nil); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("accepted extended ACL on session.lock: err=%v", err)
+	}
+	clearACL(lockPath)
+
+	// 4. Extended ACL on session.json must be rejected for read, write, and remove.
+	sessionPath := filepath.Join(storeDir, "session.json")
+	addACL(sessionPath, "everyone allow read")
+	st, err := openFileStore(ctx, storeDir, false, false, nil)
+	if err != nil {
+		t.Fatalf("openFileStore for session.json ACL check: %v", err)
+	}
+	if _, err := st.read(); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("read accepted extended ACL on session.json: err=%v", err)
+	}
+	if err := st.write(payload); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("write accepted extended ACL on session.json: err=%v", err)
+	}
+	if err := st.remove(); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("remove accepted extended ACL on session.json: err=%v", err)
+	}
+	_ = st.close()
+	clearACL(sessionPath)
+
+	// 5. Extended ACL on registration.json must be rejected.
+	owner, err := currentOwner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addACL(regPath, "everyone allow read")
+	if _, err := readRegistration(regPath, owner); !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("readRegistration accepted extended ACL: err=%v", err)
+	}
+	clearACL(regPath)
+	if _, err := readRegistration(regPath, owner); err != nil {
+		t.Fatalf("readRegistration failed after clearing ACL: %v", err)
 	}
 }
 
@@ -241,7 +740,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	initial := []byte(`{"clientId":"oaiapp_fixture","subject":"acct-1","status":"connected","seq":1}`)
 	next := []byte(`{"clientId":"oaiapp_fixture","subject":"acct-1","status":"connected","seq":2}`)
 
-	s, err := openFileStore(ctx, storeDir, true, nil)
+	s, err := openFileStore(ctx, storeDir, true, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,9 +749,8 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	}
 	_ = s.close()
 
-	// Simulate an interrupted write before rename: original file must remain intact and temp file removed.
 	var seenTmp string
-	s, err = openFileStore(ctx, storeDir, false, &storeHooks{
+	s, err = openFileStore(ctx, storeDir, false, false, &storeHooks{
 		beforeRename: func(_ int, tmpPath string, _ []byte) error {
 			seenTmp = tmpPath
 			return errors.New("simulated crash before rename")
@@ -276,12 +774,10 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	}
 	_ = s.close()
 
-	// Simulate a SIGKILL crash that left an orphaned partial .session-*.tmp file on disk.
 	orphan := filepath.Join(storeDir, ".session-deadbeef.tmp")
 	if err := os.WriteFile(orphan, []byte(`{"partial":`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Also place a symlink matching the temp pattern: cleanup must not follow or delete targets outside.
 	outside := filepath.Join(service, "keep-me")
 	if err := os.WriteFile(outside, []byte("intact"), 0o600); err != nil {
 		t.Fatal(err)
@@ -291,7 +787,7 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err = openFileStore(ctx, storeDir, false, nil)
+	s, err = openFileStore(ctx, storeDir, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,11 +804,10 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	}
 	_ = os.Remove(symlinkTmp)
 
-	// Corrupted/truncated session.json must fail closed.
 	if err := os.WriteFile(filepath.Join(storeDir, "session.json"), []byte(`{"truncated`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err = openFileStore(ctx, storeDir, false, nil)
+	s, err = openFileStore(ctx, storeDir, false, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,187 +817,148 @@ func TestFileStoreAtomicWriteAndInterruptedTempCleanup(t *testing.T) {
 	_ = s.close()
 }
 
-func writeSyntheticFixture(t *testing.T, service string, helperJS string) (Config, string) {
-	t.Helper()
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node is required for SIWC helper integration tests")
-	}
-	node, err = filepath.EvalSymlinks(node)
-	if err != nil {
-		t.Fatal(err)
-	}
-	helperPath := filepath.Join(service, "helper.mjs")
-	if err := os.WriteFile(helperPath, []byte(helperJS), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(helperJS))
-	regPath := filepath.Join(service, "registration.json")
-	regJSON := `{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_fixture","subject":"acct-1"}`
-	if err := os.WriteFile(regPath, []byte(regJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	devkitDir := filepath.Join(service, "devkit")
-	if err := os.Mkdir(devkitDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		t.Fatal(err)
-	}
+func TestFileStoreSimultaneousPersistenceInvalidationAndRemovalFailure(t *testing.T) {
+	service := evalTempServiceDir(t)
 	storeDir := filepath.Join(service, "siwc")
+	regPath := filepath.Join(service, "registration.json")
+	const (
+		hostID   = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
+		clientID = "oaiapp_quarantine_fixture"
+		subject  = "acct-quarantine"
+	)
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := newSyntheticProvider(t, clientID, subject)
 	cfg := Config{
-		Node:         node,
-		Helper:       helperPath,
-		HelperSHA256: hex.EncodeToString(sum[:]),
-		DevKit:       devkitDir,
 		Registration: regPath,
 		StoreDir:     storeDir,
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(nil),
 	}
-	return cfg, storeDir
+	ctx := t.Context()
+
+	if _, err := cfg.Action(ctx, "enroll"); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	// Expire access token so access attempts refresh rotation.
+	expireSessionFile(t, filepath.Join(storeDir, "session.json"))
+
+	// Inject simultaneous failure on ALL disk mutations: atomic write, marker write,
+	// unlink remove, AND in-place truncation, while remote revocation also fails!
+	sp.mu.Lock()
+	sp.revokeMode = "500-always"
+	sp.mu.Unlock()
+	failAllCfg := cfg
+	failAllCfg.Authorize = nil
+	failAllCfg.hooks = &storeHooks{
+		beforeWrite:    func(int, []byte) error { return errors.New("simulated EROFS write") },
+		beforeRemove:   func() error { return errors.New("simulated EROFS remove") },
+		beforeTruncate: func() error { return errors.New("simulated EROFS truncate") },
+	}
+	tok, err := failAllCfg.Action(ctx, "access")
+	if tok != "" || !errors.Is(err, ErrRotationStorage) || !errors.Is(err, ErrStoreQuarantined) {
+		t.Fatalf("expected ErrRotationStorage+ErrStoreQuarantined, got tok=%q err=%v", tok, err)
+	}
+
+	// Even when the filesystem becomes healthy again (no hooks!) while the stale
+	// session.json is still sitting on disk, subsequent access and enroll MUST fail
+	// closed without reading or reusing the stale credentials or contacting provider!
+	sp.mu.Lock()
+	refreshesBefore := sp.refreshCount
+	modelsBefore := sp.modelsCount
+	sp.mu.Unlock()
+
+	healthyCfg := cfg
+	healthyCfg.Authorize = nil
+	if tok, err := healthyCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrStoreQuarantined) || !errors.Is(err, ErrUnsafeStore) {
+		t.Fatalf("quarantined store allowed access reuse: tok=%q err=%v", tok, err)
+	}
+	if _, err := cfg.Action(ctx, "enroll"); !errors.Is(err, ErrStoreQuarantined) {
+		t.Fatalf("quarantined store allowed enroll before revoke cleanup: err=%v", err)
+	}
+	sp.mu.Lock()
+	if sp.refreshCount != refreshesBefore || sp.modelsCount != modelsBefore {
+		sp.mu.Unlock()
+		t.Fatal("quarantined store contacted provider instead of failing closed")
+	}
+	sp.revokeMode = ""
+	sp.mu.Unlock()
+
+	// Explicit revoke cleans up the stale file and clears the quarantine latch.
+	if _, err := healthyCfg.Action(ctx, "revoke"); err != nil {
+		t.Fatalf("revoke failed to clean up quarantined store: %v", err)
+	}
+	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("session.json remained after revoke cleanup: %v", statErr)
+	}
+	// Fresh enroll now succeeds cleanly.
+	if _, err := cfg.Action(ctx, "enroll"); err != nil {
+		t.Fatalf("re-enroll after quarantine cleanup failed: %v", err)
+	}
+
+	// Also test tier-3 in-place truncate fallback when atomic write and remove fail
+	// (e.g. ENOSPC + non-removable directory), leaving a tokenless marker on disk.
+	expireSessionFile(t, filepath.Join(storeDir, "session.json"))
+	sp.mu.Lock()
+	sp.revokeMode = "500-always"
+	sp.mu.Unlock()
+	truncFallbackCfg := cfg
+	truncFallbackCfg.Authorize = nil
+	truncFallbackCfg.hooks = &storeHooks{
+		beforeWrite:  func(int, []byte) error { return errors.New("simulated ENOSPC write") },
+		beforeRemove: func() error { return errors.New("simulated EACCES remove") },
+	}
+	if tok, err := truncFallbackCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRotationStorage) {
+		t.Fatalf("expected ErrRotationStorage on truncate fallback: tok=%q err=%v", tok, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret-") || !strings.Contains(string(raw), `"reauth_required"`) {
+		t.Fatalf("in-place truncate fallback did not wipe tokens: %s", raw)
+	}
+}
+
+func expireSessionFile(t *testing.T, sessionPath string) {
+	t.Helper()
+	raw, err := os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	rec["credentials"].(map[string]any)["expiresAt"] = float64(1)
+	updated, _ := json.Marshal(rec)
+	if err := os.WriteFile(sessionPath, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestActionLifecycleRotationRecoveryAndFailClosed(t *testing.T) {
 	service := evalTempServiceDir(t)
-	stateFile := filepath.Join(service, "provider-state.json")
-	// Synthetic state-tracking Node helper exercising the exact Go<->Node pipe protocol.
-	helperJS := fmt.Sprintf(`
-import { readFileSync, writeFileSync } from "node:fs";
-import { createInterface } from "node:readline";
-
-const statePath = %q;
-function loadState() {
-  try { return JSON.parse(readFileSync(statePath, "utf8")); }
-  catch { return { enrolls: 0, refreshes: 0, revocations: [], mode: "ok" }; }
-}
-function saveState(st) { writeFileSync(statePath, JSON.stringify(st)); }
-
-const [,, _dist, action] = process.argv;
-// Verify no credential material leaks into argv or env.
-for (const v of [...process.argv, ...Object.values(process.env)]) {
-  if (v.includes("secret-refresh") || v.includes("secret-access")) process.exit(99);
-}
-
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const lines = rl[Symbol.asyncIterator]();
-const req = JSON.parse((await lines.next()).value);
-const send = (obj) => new Promise((res, rej) => process.stdout.write(JSON.stringify(obj) + "\n", (e) => e ? rej(e) : res()));
-const state = loadState();
-
-try {
-  if (action === "enroll") {
-    state.enrolls++;
-    saveState(state);
-    const authUrl = "https://auth.openai.com/api/accounts/authorize?response_type=code&client_id=" + req.registration.clientId +
-      "&ext_agent_host_id=" + encodeURIComponent(req.registration.hostId) +
-      "&code_challenge_method=S256&code_challenge=synthetic-challenge&state=synthetic-state&nonce=synthetic-nonce&redirect_uri=" +
-      encodeURIComponent("http://127.0.0.1:43210/auth/callback");
-    await send({ authorizeUrl: authUrl });
-    if ((await lines.next()).value !== "opened") process.exit(1);
-    const issued = {
-      version: 1,
-      clientId: req.registration.clientId,
-      subject: req.registration.subject,
-      status: "connected",
-      scopes: ["chatgpt.tokens.use.direct", "resource.invoke"],
-      credentials: { accessToken: "secret-access-1", refreshToken: "secret-refresh-1", expiresAt: Date.now() + 600_000 },
-    };
-    await send({ record: issued });
-    if ((await lines.next()).value !== "stored") {
-      state.revocations.push(issued.credentials.refreshToken);
-      saveState(state);
-      process.exit(state.mode === "revoke-fail" ? 1 : 2);
-    }
-  } else if (action === "access") {
-    let rec = req.record;
-    if (rec.pendingRefresh || rec.credentials.expiresAt <= Date.now() + 240_000) {
-      if (state.mode === "provider-revoked") process.exit(8);
-      let nextCreds;
-      if (rec.pendingRefresh) {
-        nextCreds = rec.pendingRefresh.credentials;
-      } else {
-        state.refreshes++;
-        saveState(state);
-        const n = state.refreshes + 1;
-        nextCreds = { accessToken: "secret-access-" + n, refreshToken: "secret-refresh-" + n, expiresAt: Date.now() + 600_000 };
-        const checkpoint = { ...rec, pendingRefresh: { credentials: nextCreds, scopes: rec.scopes, idToken: "id-tok", receivedAt: Date.now() } };
-        await send({ record: checkpoint });
-        if ((await lines.next()).value !== "stored") {
-          state.revocations.push(nextCreds.refreshToken);
-          saveState(state);
-          process.exit(state.mode === "revoke-fail" ? 1 : 2);
-        }
-        if (state.mode === "crash-after-checkpoint") process.exit(5);
-      }
-      const verified = { ...rec, credentials: nextCreds };
-      delete verified.pendingRefresh;
-      await send({ record: verified });
-      if ((await lines.next()).value !== "stored") {
-        state.revocations.push(nextCreds.refreshToken);
-        saveState(state);
-        process.exit(state.mode === "revoke-fail" ? 1 : 2);
-      }
-      rec = verified;
-    }
-    if (state.mode === "models-401") process.exit(3);
-    await send({ access: rec.credentials.accessToken });
-  } else if (action === "revoke") {
-    const tok = req.record.pendingRefresh?.credentials?.refreshToken ?? req.record.credentials?.refreshToken;
-    if (state.mode === "revoke-fail") process.exit(1);
-    state.revocations.push(tok);
-    saveState(state);
-  }
-} finally {
-  rl.close();
-  process.stdin.pause();
-}
-`, stateFile)
-
-	cfg, storeDir := writeSyntheticFixture(t, service, helperJS)
-	setMode := func(mode string) {
-		t.Helper()
-		var st map[string]any
-		if raw, err := os.ReadFile(stateFile); err == nil {
-			_ = json.Unmarshal(raw, &st)
-		} else {
-			st = map[string]any{"enrolls": 0, "refreshes": 0, "revocations": []any{}}
-		}
-		st["mode"] = mode
-		data, _ := json.Marshal(st)
-		if err := os.WriteFile(stateFile, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	readProviderState := func() (enrolls, refreshes int, revocations []string) {
-		t.Helper()
-		var st struct {
-			Enrolls     int      `json:"enrolls"`
-			Refreshes   int      `json:"refreshes"`
-			Revocations []string `json:"revocations"`
-		}
-		raw, err := os.ReadFile(stateFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(raw, &st); err != nil {
-			t.Fatal(err)
-		}
-		return st.Enrolls, st.Refreshes, st.Revocations
-	}
-	expireSession := func() {
-		t.Helper()
-		p := filepath.Join(storeDir, "session.json")
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var rec map[string]any
-		if err := json.Unmarshal(raw, &rec); err != nil {
-			t.Fatal(err)
-		}
-		rec["credentials"].(map[string]any)["expiresAt"] = float64(1)
-		updated, _ := json.Marshal(rec)
-		if err := os.WriteFile(p, updated, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	storeDir := filepath.Join(service, "siwc")
+	regPath := filepath.Join(service, "registration.json")
+	const (
+		hostID   = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
+		clientID = "oaiapp_lifecycle_fixture"
+		subject  = "acct-lifecycle"
+	)
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
+	sp := newSyntheticProvider(t, clientID, subject)
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		client:       sp.newClient(nil),
+	}
 	ctx := t.Context()
 
 	// 1. Access before enrollment fails closed with ErrSessionMissing.
@@ -515,11 +971,12 @@ try {
 		t.Fatal("enroll succeeded without Authorize handoff")
 	}
 
-	// 3. Successful enrollment persists session.json at 0600 and completes handoff.
+	// 3. Successful enrollment exercises cross-context callback restrictions and persists 0600 session.json.
 	var handedURL string
-	cfg.Authorize = func(_ context.Context, rawURL string) error {
+	cb := sp.browserCallback(t, true)
+	cfg.Authorize = func(c context.Context, rawURL string) error {
 		handedURL = rawURL
-		return nil
+		return cb(c, rawURL)
 	}
 	if _, err := cfg.Action(ctx, "enroll"); err != nil {
 		t.Fatalf("enroll failed: %v", err)
@@ -527,60 +984,81 @@ try {
 	if !strings.HasPrefix(handedURL, "https://auth.openai.com/api/accounts/authorize?") {
 		t.Fatalf("unexpected authorize URL handoff: %q", handedURL)
 	}
+	// Replay of callback after completion must fail (listener closed).
+	sp.mu.Lock()
+	replayURL := sp.expectedRedirect + "?code=" + sp.authCode + "&state=replay"
+	sp.mu.Unlock()
+	if resp, err := (&http.Client{Timeout: time.Second}).Get(replayURL); err == nil {
+		resp.Body.Close()
+		t.Fatal("callback listener accepted request after enrollment completed")
+	}
 
 	// 4. Duplicate enrollment is refused while active session exists.
 	if _, err := cfg.Action(ctx, "enroll"); err == nil {
 		t.Fatal("duplicate enroll succeeded while session was active")
 	}
 
-	// 5. Repeated access (including fresh Config simulating restart) reuses enrolled session without refresh.
-	freshCfg := cfg
-	freshCfg.Authorize = nil
+	// 5. Repeated access (with fresh Config/Client simulating restart) reuses enrolled session without refresh.
+	freshCfg := func() Config {
+		return Config{
+			Registration: regPath,
+			StoreDir:     storeDir,
+			client:       sp.newClient(nil),
+		}
+	}
 	for i := 0; i < 2; i++ {
-		tok, err := freshCfg.Action(ctx, "access")
-		if err != nil || tok != "secret-access-1" {
+		tok, err := freshCfg().Action(ctx, "access")
+		if err != nil || tok != "secret-access-init" {
 			t.Fatalf("access %d: tok=%q err=%v", i, tok, err)
 		}
 	}
-	_, refreshes, _ := readProviderState()
-	if refreshes != 0 {
-		t.Fatalf("expected 0 refreshes for fresh token, got %d", refreshes)
+	sp.mu.Lock()
+	if sp.refreshCount != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("expected 0 refreshes for fresh token, got %d", sp.refreshCount)
 	}
+	sp.mu.Unlock()
 
-	// 6. Crash / transient failure after pendingRefresh checkpoint recovers cleanly on restart
-	//    without calling the token refresh endpoint a second time.
-	expireSession()
-	setMode("crash-after-checkpoint")
-	if tok, err := freshCfg.Action(ctx, "access"); !errors.Is(err, ErrRenewalFailed) || tok != "" {
-		t.Fatalf("expected ErrRenewalFailed after crash-after-checkpoint, got tok=%q err=%v", tok, err)
+	// 6. JWKS outage after pendingRefresh checkpoint recovers cleanly on fresh client
+	//    without re-sending the consumed refresh token.
+	sessionPath := filepath.Join(storeDir, "session.json")
+	expireSessionFile(t, sessionPath)
+	sp.mu.Lock()
+	sp.jwksMode = "503"
+	sp.mu.Unlock()
+	if tok, err := freshCfg().Action(ctx, "access"); !errors.Is(err, ErrRenewalFailed) || tok != "" {
+		t.Fatalf("expected ErrRenewalFailed during JWKS 503, got tok=%q err=%v", tok, err)
 	}
-	// Verify pendingRefresh was durably persisted on disk.
-	raw, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+	raw, err := os.ReadFile(sessionPath)
 	if err != nil || !strings.Contains(string(raw), `"pendingRefresh"`) {
 		t.Fatalf("checkpoint not persisted on disk: %v %s", err, raw)
 	}
-	_, refreshesAfterCrash, _ := readProviderState()
-	if refreshesAfterCrash != 1 {
-		t.Fatalf("expected 1 refresh before crash, got %d", refreshesAfterCrash)
+	sp.mu.Lock()
+	if sp.refreshCount != 1 {
+		sp.mu.Unlock()
+		t.Fatalf("expected 1 refresh before JWKS outage, got %d", sp.refreshCount)
 	}
+	sp.jwksMode = "rotated"
+	sp.mu.Unlock()
 
-	// Restart recovery: promote checkpoint without consuming another refresh.
-	setMode("ok")
-	tok, err := freshCfg.Action(ctx, "access")
-	if err != nil || tok != "secret-access-2" {
+	// Recovery promotes checkpoint without calling /oauth/token again.
+	tok, err := freshCfg().Action(ctx, "access")
+	if err != nil || tok != "secret-access-rot-1" {
 		t.Fatalf("checkpoint recovery failed: tok=%q err=%v", tok, err)
 	}
-	_, refreshesAfterRecovery, _ := readProviderState()
-	if refreshesAfterRecovery != 1 {
-		t.Fatalf("recovery re-sent refresh token instead of using checkpoint: refreshes=%d", refreshesAfterRecovery)
+	sp.mu.Lock()
+	if sp.refreshCount != 1 {
+		sp.mu.Unlock()
+		t.Fatalf("recovery re-sent refresh token: refreshes=%d", sp.refreshCount)
 	}
-	raw, err = os.ReadFile(filepath.Join(storeDir, "session.json"))
+	sp.mu.Unlock()
+	raw, err = os.ReadFile(sessionPath)
 	if err != nil || strings.Contains(string(raw), `"pendingRefresh"`) {
 		t.Fatalf("pendingRefresh was not cleared after verified recovery: %s", raw)
 	}
 
 	// 7. Concurrent refresh attempts (5 goroutines) serialize cleanly: exactly 1 refresh!
-	expireSession()
+	expireSessionFile(t, sessionPath)
 	var wg sync.WaitGroup
 	tokens := make([]string, 5)
 	errs := make([]error, 5)
@@ -588,31 +1066,67 @@ try {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			tokens[idx], errs[idx] = freshCfg.Action(ctx, "access")
+			tokens[idx], errs[idx] = freshCfg().Action(ctx, "access")
 		}(i)
 	}
 	wg.Wait()
 	for i := range tokens {
-		if errs[i] != nil || tokens[i] != "secret-access-3" {
+		if errs[i] != nil || tokens[i] != "secret-access-rot-2" {
 			t.Fatalf("concurrent caller %d got tok=%q err=%v", i, tokens[i], errs[i])
 		}
 	}
-	_, refreshesAfterConcurrent, _ := readProviderState()
-	if refreshesAfterConcurrent != 2 {
-		t.Fatalf("concurrent refresh was not serialized: refreshes=%d, want 2", refreshesAfterConcurrent)
+	sp.mu.Lock()
+	if sp.refreshCount != 2 {
+		sp.mu.Unlock()
+		t.Fatalf("concurrent refresh not serialized: refreshes=%d, want 2", sp.refreshCount)
 	}
+	sp.mu.Unlock()
 
-	// 8. Remote access-token rejection (401 on models) fails closed with ErrSessionInvalid.
-	setMode("models-401")
-	if tok, err := freshCfg.Action(ctx, "access"); !errors.Is(err, ErrSessionInvalid) || tok != "" {
+	// 8. Independent review finding #1: Remote access-token rejection (HTTP 401 on models)
+	//    strips the rejected access token from session.json so subsequent calls NEVER reuse it!
+	sp.mu.Lock()
+	sp.modelsMode = "401"
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if tok, err := freshCfg().Action(ctx, "access"); !errors.Is(err, ErrSessionInvalid) || tok != "" {
 		t.Fatalf("expected ErrSessionInvalid on models 401, got tok=%q err=%v", tok, err)
 	}
-	setMode("ok")
+	raw, err = os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "secret-access-rot-2") {
+		t.Fatalf("rejected access token remained persisted in session.json: %s", raw)
+	}
+	// Also verify a misbehaving server re-issuing the exact same rejected access token is denied.
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.refreshMode = "reuse-access"
+	sp.reissuedAccessToken = "secret-access-rot-2"
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if tok, err := freshCfg().Action(ctx, "access"); !errors.Is(err, ErrSessionInvalid) || tok != "" {
+		t.Fatalf("expected ErrSessionInvalid when server re-issued rejected access token, got tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	if len(sp.seenAccessTokens) != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("re-issued rejected access token was sent to /v1/models: %v", sp.seenAccessTokens)
+	}
+	sp.refreshMode = ""
+	sp.reissuedAccessToken = ""
+	sp.mu.Unlock()
+	// Next call refreshes cleanly with a brand-new access token.
+	expireSessionFile(t, sessionPath)
+	tok, err = freshCfg().Action(ctx, "access")
+	if err != nil || tok != "secret-access-rot-4" {
+		t.Fatalf("fresh refresh after rejected token failed: tok=%q err=%v", tok, err)
+	}
 
-	// 9. Rotation persistence failure at CALL 2 (after checkpoint written!) revokes rotated grant,
-	//    purges checkpointed session.json, and fails closed so revoked credentials are never reused.
-	expireSession()
-	failCall2 := freshCfg
+	// 9. Rotation persistence failure at CALL 2 (after checkpoint written) revokes rotated grant,
+	//    purges session.json, and fails closed so revoked credentials are never reused.
+	expireSessionFile(t, sessionPath)
+	failCall2 := freshCfg()
 	var writeAttempts atomic.Int32
 	failCall2.hooks = &storeHooks{
 		beforeWrite: func(call int, _ []byte) error {
@@ -630,22 +1144,23 @@ try {
 	if strings.Contains(err.Error(), "secret-refresh") || strings.Contains(err.Error(), "secret-access") {
 		t.Fatalf("credential leaked in error message: %v", err)
 	}
-	// session.json must be removed so revoked pendingRefresh cannot be resurrected.
-	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("revoked session file was left behind: %v", statErr)
 	}
-	if _, err := freshCfg.Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
+	if _, err := freshCfg().Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
 		t.Fatalf("next access did not fail closed with ErrSessionMissing: %v", err)
 	}
 
 	// 10. Re-enroll, then test rotation persistence failure when provider revocation ALSO fails:
-	//     must fail closed and persist tokenless reauth_required marker without reusing invalidated tokens.
+	//     must fail closed and persist tokenless reauth_required (revocation_confirmed=false).
 	if _, err := cfg.Action(ctx, "enroll"); err != nil {
 		t.Fatalf("re-enroll failed: %v", err)
 	}
-	expireSession()
-	setMode("revoke-fail")
-	failCall1 := freshCfg
+	expireSessionFile(t, sessionPath)
+	sp.mu.Lock()
+	sp.revokeMode = "400"
+	sp.mu.Unlock()
+	failCall1 := freshCfg()
 	failCall1.hooks = &storeHooks{
 		beforeWrite: func(call int, _ []byte) error {
 			if call == 1 {
@@ -658,74 +1173,396 @@ try {
 	if tok != "" || !errors.Is(err, ErrRotationStorage) || errors.Is(err, ErrRevokedAfterStorageFailure) {
 		t.Fatalf("expected ErrRotationStorage without confirmed revocation, got tok=%q err=%v", tok, err)
 	}
-	raw, err = os.ReadFile(filepath.Join(storeDir, "session.json"))
-	if err != nil || !strings.Contains(string(raw), `"reauth_required"`) || strings.Contains(string(raw), "secret-") {
-		t.Fatalf("expected tokenless reauth_required marker, got %v %s", err, raw)
+	raw, err = os.ReadFile(sessionPath)
+	if err != nil || !strings.Contains(string(raw), `"reauth_required"`) ||
+		!strings.Contains(string(raw), `"reason":"revocation_unconfirmed"`) ||
+		strings.Contains(string(raw), `"revocation_confirmed":true`) ||
+		strings.Contains(string(raw), "secret-") {
+		t.Fatalf("expected tokenless unconfirmed-revocation marker, got %v %s", err, raw)
 	}
-	// Next access must fail closed immediately without touching the provider.
-	_, refreshesBeforeDenied, _ := readProviderState()
-	if tok, err := freshCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+	sp.mu.Lock()
+	refreshesBeforeDenied := sp.refreshCount
+	sp.mu.Unlock()
+	if tok, err := freshCfg().Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
 		t.Fatalf("invalidated session was reused: tok=%q err=%v", tok, err)
 	}
-	_, refreshesAfterDenied, _ := readProviderState()
-	if refreshesAfterDenied != refreshesBeforeDenied {
+	sp.mu.Lock()
+	if sp.refreshCount != refreshesBeforeDenied {
+		sp.mu.Unlock()
 		t.Fatal("invalidated session contacted provider instead of failing closed")
 	}
+	sp.mu.Unlock()
 	// Enroll refuses while unconfirmed revocation marker is present; revoke clears it with warning.
 	if _, err := cfg.Action(ctx, "enroll"); err == nil {
 		t.Fatal("enroll silently overwrote unconfirmed revocation marker")
 	}
-	if _, err := freshCfg.Action(ctx, "revoke"); err == nil {
+	if _, err := freshCfg().Action(ctx, "revoke"); err == nil {
 		t.Fatal("revoke failed to warn about unconfirmed remote revocation")
 	}
-	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("revoke did not clear local unconfirmed marker: %v", statErr)
 	}
 
-	// 11. Re-enroll, then test permanent provider revocation (invalid_grant -> exit 8):
-	//     invalidates local credentials so subsequent access fails closed without retrying.
-	setMode("ok")
+	// 11. Independent review finding #2: Permanent provider credential rejection (invalid_grant)
+	//     must be distinguished from confirmed remote revocation (revocation_confirmed MUST be false,
+	//     reason MUST be credential_rejected!).
+	sp.mu.Lock()
+	sp.revokeMode = ""
+	sp.mu.Unlock()
 	if _, err := cfg.Action(ctx, "enroll"); err != nil {
 		t.Fatalf("re-enroll 2 failed: %v", err)
 	}
-	expireSession()
-	setMode("provider-revoked")
-	if tok, err := freshCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
-		t.Fatalf("expected ErrRenewalFailed on provider-revoked, got tok=%q err=%v", tok, err)
+	expireSessionFile(t, sessionPath)
+	sp.mu.Lock()
+	sp.refreshMode = "invalid_grant"
+	sp.mu.Unlock()
+	if tok, err := freshCfg().Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+		t.Fatalf("expected ErrRenewalFailed on invalid_grant, got tok=%q err=%v", tok, err)
 	}
-	raw, err = os.ReadFile(filepath.Join(storeDir, "session.json"))
-	if err != nil || !strings.Contains(string(raw), `"revocation_confirmed":true`) || strings.Contains(string(raw), "secret-") {
-		t.Fatalf("expected tokenless confirmed-revoked marker, got %v %s", err, raw)
+	raw, err = os.ReadFile(sessionPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Subsequent access fails closed immediately, and fresh enroll is allowed cleanly.
-	if tok, err := freshCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
-		t.Fatalf("subsequent access after provider revocation: tok=%q err=%v", tok, err)
+	inv, revConf, reason := inspectInvalidatedRecord(raw)
+	if !inv || revConf || reason != reasonCredentialRejected || strings.Contains(string(raw), "secret-") {
+		t.Fatalf("invalid_grant was not distinguished from confirmed revocation: inv=%v revConf=%v reason=%q raw=%s", inv, revConf, reason, raw)
+	}
+	// Subsequent access fails closed immediately without touching the provider.
+	if tok, err := freshCfg().Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+		t.Fatalf("subsequent access after provider rejection: tok=%q err=%v", tok, err)
+	}
+	// Re-enroll is allowed cleanly after provider already rejected the refresh token.
+	sp.mu.Lock()
+	sp.refreshMode = ""
+	sp.mu.Unlock()
+	if _, err := cfg.Action(ctx, "enroll"); err != nil {
+		t.Fatalf("re-enroll after credential_rejected failed: %v", err)
 	}
 
-	// 12. Re-enroll and test explicit revocation succeeds and removes session.json.
-	setMode("ok")
-	if _, err := cfg.Action(ctx, "enroll"); err != nil {
-		t.Fatalf("re-enroll 3 failed: %v", err)
+	// 12. Explicit revocation retries once on 5xx, confirms HTTP 200, and removes session.json.
+	sp.mu.Lock()
+	sp.revokeMode = "500-once"
+	sp.revoke500Attempts = 0
+	sp.mu.Unlock()
+	if _, err := freshCfg().Action(ctx, "revoke"); err != nil {
+		t.Fatalf("explicit revoke with 500-once retry failed: %v", err)
 	}
-	if _, err := freshCfg.Action(ctx, "revoke"); err != nil {
-		t.Fatalf("explicit revoke failed: %v", err)
-	}
-	if _, statErr := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("explicit revoke left session.json behind: %v", statErr)
 	}
-	if _, err := freshCfg.Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
+	if _, err := freshCfg().Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
 		t.Fatalf("access after explicit revoke: %v", err)
 	}
-	_, _, revocations := readProviderState()
-	if len(revocations) < 2 {
-		t.Fatalf("expected provider revocations to be recorded, got %v", revocations)
+}
+
+func TestProtocolComplianceAndEdgeCases(t *testing.T) {
+	service := evalTempServiceDir(t)
+	storeDir := filepath.Join(service, "siwc")
+	regPath := filepath.Join(service, "registration.json")
+	const (
+		hostID   = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
+		clientID = "oaiapp_protocol_fixture"
+		subject  = "acct-protocol"
+	)
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := newSyntheticProvider(t, clientID, subject)
+	ctx := t.Context()
+
+	// 1. Discovery origin mismatch and redirects must fail closed.
+	for _, dMode := range []string{"bad-origin", "redirect", "500"} {
+		sp.mu.Lock()
+		sp.discoveryMode = dMode
+		sp.mu.Unlock()
+		c := sp.newClient(nil)
+		if _, err := c.Discover(ctx); err == nil {
+			t.Fatalf("discovery mode %q unexpectedly succeeded", dMode)
+		}
+	}
+	sp.mu.Lock()
+	sp.discoveryMode = ""
+	sp.mu.Unlock()
+
+	// 2. ID token negative validation matrix on enrollment.
+	for _, aMode := range []string{
+		"wrong-sub", "wrong-nonce", "wrong-iss", "wrong-aud",
+		"multi-aud-no-azp", "multi-aud-bad-azp", "alg-none",
+		"nbf-future", "expired-id", "bad-sig", "missing-id-token", "missing-scope",
+	} {
+		t.Run("auth-"+aMode, func(t *testing.T) {
+			sp.mu.Lock()
+			sp.authMode = aMode
+			sp.mu.Unlock()
+			t.Cleanup(func() {
+				sp.mu.Lock()
+				sp.authMode = ""
+				sp.mu.Unlock()
+			})
+			cfg := Config{
+				Registration: regPath,
+				StoreDir:     filepath.Join(service, "siwc-"+aMode),
+				Authorize:    sp.browserCallback(t, false),
+				client:       sp.newClient(nil),
+			}
+			if _, err := cfg.Action(ctx, "enroll"); err == nil {
+				t.Fatalf("auth mode %q unexpectedly succeeded", aMode)
+			}
+		})
+	}
+
+	// 3. Multi-audience ID token WITH matching azp must succeed.
+	sp.mu.Lock()
+	sp.authMode = "multi-aud-ok-azp"
+	sp.mu.Unlock()
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(nil),
+	}
+	if _, err := cfg.Action(ctx, "enroll"); err != nil {
+		t.Fatalf("multi-aud with matching azp failed: %v", err)
+	}
+	sp.mu.Lock()
+	sp.authMode = ""
+	sp.mu.Unlock()
+
+	// 4. Refresh without replacement id_token persists and uses rotated credentials without JWKS call.
+	sessionPath := filepath.Join(storeDir, "session.json")
+	expireSessionFile(t, sessionPath)
+	sp.mu.Lock()
+	sp.refreshMode = "no-id-token"
+	jwksBefore := sp.jwksCalls
+	sp.mu.Unlock()
+	noAuthCfg := Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}
+	tok, err := noAuthCfg.Action(ctx, "access")
+	if err != nil || tok == "" {
+		t.Fatalf("refresh without id_token failed: tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	if sp.jwksCalls != jwksBefore {
+		sp.mu.Unlock()
+		t.Fatalf("refresh without id_token unnecessarily called JWKS")
+	}
+	sp.refreshMode = ""
+	sp.mu.Unlock()
+
+	// 5. All JWKS failure modes (503, malformed JSON, empty keys, missing kid, malformed RSA key)
+	//    preserve pendingRefresh checkpoint and never re-send the refresh token.
+	expireSessionFile(t, sessionPath)
+	sp.mu.Lock()
+	sp.customIDExpOffsetS = 60 // ID token valid for 60s when received
+	refreshesStart := sp.refreshCount
+	sp.mu.Unlock()
+	for _, jMode := range []string{"503", "malformed", "empty", "missing-kid", "malformed-key"} {
+		sp.mu.Lock()
+		sp.jwksMode = jMode
+		sp.mu.Unlock()
+		if tok, err := (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}).Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+			t.Fatalf("jwksMode %q: expected ErrRenewalFailed, got tok=%q err=%v", jMode, tok, err)
+		}
+		raw, err := os.ReadFile(sessionPath)
+		if err != nil || !strings.Contains(string(raw), `"pendingRefresh"`) {
+			t.Fatalf("jwksMode %q lost pendingRefresh checkpoint: %v %s", jMode, err, raw)
+		}
+	}
+	sp.mu.Lock()
+	if sp.refreshCount != refreshesStart+1 {
+		sp.mu.Unlock()
+		t.Fatalf("JWKS outage retries re-sent refresh token: got %d, want %d", sp.refreshCount, refreshesStart+1)
+	}
+	sp.jwksMode = "rotated"
+	sp.customIDExpOffsetS = 0
+	sp.mu.Unlock()
+
+	// Recover in a fresh client with clock advanced 120s past ID-token expiry (while access token
+	// is still valid for 1 hour): receivedAt checkpoint validation MUST still succeed!
+	futureNow := func() time.Time { return time.Now().Add(120 * time.Second) }
+	tok, err = (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(futureNow)}).Action(ctx, "access")
+	if err != nil || tok == "" {
+		t.Fatalf("checkpoint recovery past ID-token expiry failed: tok=%q err=%v", tok, err)
+	}
+
+	// 6. Recovery with an already-expired checkpointed access token persists verified successor
+	//    and NEVER sends the expired access token to /v1/models; next call refreshes cleanly.
+	raw, _ := os.ReadFile(sessionPath)
+	var rec SessionRecord
+	_ = json.Unmarshal(raw, &rec)
+	pastMs := time.Now().Add(-120 * time.Second).UnixMilli()
+	rec.PendingRefresh = &PendingRefresh{
+		Credentials: StoredCredentials{
+			AccessToken:  "expired-pending-access",
+			RefreshToken: rec.Credentials.RefreshToken,
+			ExpiresAt:    time.Now().Add(-30 * time.Second).UnixMilli(),
+		},
+		Scopes: rec.Scopes,
+		IDToken: signTestJWT(t, sp.key, "RS256", "fixture-rot", map[string]any{
+			"iss": DefaultIssuer, "aud": clientID, "sub": subject,
+			"iat": pastMs / 1000, "exp": time.Now().Add(-60 * time.Second).Unix(),
+		}),
+		ReceivedAt: pastMs,
+	}
+	updated, _ := json.Marshal(&rec)
+	_ = os.WriteFile(sessionPath, updated, 0o600)
+
+	sp.mu.Lock()
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if tok, err := (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}).Action(ctx, "access"); tok != "" || !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid for expired recovered access token, got tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	if len(sp.seenAccessTokens) != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("expired recovered access token reached /v1/models: %v", sp.seenAccessTokens)
+	}
+	sp.mu.Unlock()
+	// Pending checkpoint is now cleared, so next call renews cleanly!
+	tok, err = (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}).Action(ctx, "access")
+	if err != nil || tok == "" {
+		t.Fatalf("subsequent refresh after expired checkpoint recovery failed: tok=%q err=%v", tok, err)
+	}
+
+	// 7. earliest_refresh_at (both Unix seconds number and RFC3339 string) blocks early refresh.
+	for _, eMode := range []string{"future-earliest-num", "future-earliest-str"} {
+		rawEarliest, _ := os.ReadFile(sessionPath)
+		var tmpRec map[string]any
+		_ = json.Unmarshal(rawEarliest, &tmpRec)
+		delete(tmpRec["credentials"].(map[string]any), "earliestRefreshAt")
+		tmpRec["credentials"].(map[string]any)["expiresAt"] = float64(1)
+		updEarliest, _ := json.Marshal(tmpRec)
+		_ = os.WriteFile(sessionPath, updEarliest, 0o600)
+		sp.mu.Lock()
+		sp.refreshMode = eMode
+		sp.mu.Unlock()
+		if _, err := (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}).Action(ctx, "access"); err != nil {
+			t.Fatalf("refresh to set %s failed: %v", eMode, err)
+		}
+		sp.mu.Lock()
+		sp.refreshMode = ""
+		sp.mu.Unlock()
+		expireSessionFile(t, sessionPath)
+		if tok, err := (Config{Registration: regPath, StoreDir: storeDir, client: sp.newClient(nil)}).Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalNotReady) {
+			t.Fatalf("%s did not return ErrRenewalNotReady: tok=%q err=%v", eMode, tok, err)
+		}
+	}
+
+	// 8. Future/invalid pendingRefresh.receivedAt is rejected.
+	if err := validatePendingRefresh(&PendingRefresh{
+		Credentials: StoredCredentials{AccessToken: "a", RefreshToken: "r"},
+		IDToken:     "id",
+		ReceivedAt:  time.Now().Add(time.Hour).UnixMilli(),
+	}, time.Now().UnixMilli()); err == nil {
+		t.Fatal("accepted future pendingRefresh.receivedAt")
+	}
+
+	// 9. Refreshed ID token with invalid signature/issuer/audience/subject/expiry clears credentials
+	//    and explicitly attempts revocation on the rotated refresh token.
+	for _, rMode := range []string{"wrong-sig", "wrong-iss", "wrong-aud", "wrong-sub", "expired-id"} {
+		t.Run("refresh-"+rMode, func(t *testing.T) {
+			subStore := filepath.Join(service, "siwc-ref-"+rMode)
+			subCfg := Config{
+				Registration: regPath,
+				StoreDir:     subStore,
+				Authorize:    sp.browserCallback(t, false),
+				client:       sp.newClient(nil),
+			}
+			if _, err := subCfg.Action(ctx, "enroll"); err != nil {
+				t.Fatal(err)
+			}
+			expireSessionFile(t, filepath.Join(subStore, "session.json"))
+			sp.mu.Lock()
+			sp.refreshMode = rMode
+			revBefore := len(sp.revokedTokens)
+			sp.mu.Unlock()
+			t.Cleanup(func() {
+				sp.mu.Lock()
+				sp.refreshMode = ""
+				sp.mu.Unlock()
+			})
+			subCfg.Authorize = nil
+			if tok, err := subCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRenewalFailed) {
+				t.Fatalf("refresh %q: expected ErrRenewalFailed, got tok=%q err=%v", rMode, tok, err)
+			}
+			raw, err := os.ReadFile(filepath.Join(subStore, "session.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			inv, revConf, reason := inspectInvalidatedRecord(raw)
+			if !inv || !revConf || reason != reasonRevocationConfirmed || strings.Contains(string(raw), "secret-") {
+				t.Fatalf("refresh %q: expected confirmed-revoked tokenless marker after /revoke 200, got inv=%v revConf=%v reason=%q raw=%s", rMode, inv, revConf, reason, raw)
+			}
+			sp.mu.Lock()
+			if len(sp.revokedTokens) != revBefore+1 {
+				sp.mu.Unlock()
+				t.Fatalf("refresh %q did not revoke rotated refresh token", rMode)
+			}
+			sp.mu.Unlock()
+		})
+	}
+
+	// 10. Revoke while pendingRefresh is present revokes the pending successor refresh token.
+	subStore := filepath.Join(service, "siwc-revoke-pending")
+	subCfg := Config{
+		Registration: regPath,
+		StoreDir:     subStore,
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(nil),
+	}
+	if _, err := subCfg.Action(ctx, "enroll"); err != nil {
+		t.Fatal(err)
+	}
+	subSessionPath := filepath.Join(subStore, "session.json")
+	raw, _ = os.ReadFile(subSessionPath)
+	var pendRec SessionRecord
+	_ = json.Unmarshal(raw, &pendRec)
+	pendRec.PendingRefresh = &PendingRefresh{
+		Credentials: StoredCredentials{AccessToken: "a", RefreshToken: "pending-successor-rt", ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
+		Scopes:      pendRec.Scopes,
+		IDToken:     "id",
+		ReceivedAt:  time.Now().UnixMilli(),
+	}
+	updated, _ = json.Marshal(&pendRec)
+	_ = os.WriteFile(subSessionPath, updated, 0o600)
+	subCfg.Authorize = nil
+	if _, err := subCfg.Action(ctx, "revoke"); err != nil {
+		t.Fatalf("revoke with pendingRefresh failed: %v", err)
+	}
+	sp.mu.Lock()
+	lastRevoked := sp.revokedTokens[len(sp.revokedTokens)-1]
+	sp.mu.Unlock()
+	if lastRevoked != "pending-successor-rt" {
+		t.Fatalf("revoke sent %q instead of pending successor refresh token", lastRevoked)
+	}
+
+	// 11. Model catalog unavailable returns ErrEligibility without invalidating session.
+	sp.mu.Lock()
+	sp.modelsMode = "missing-model"
+	sp.mu.Unlock()
+	if _, err := subCfg.Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
+		t.Fatalf("expected ErrSessionMissing after revoke, got %v", err)
+	}
+	subCfg.Authorize = sp.browserCallback(t, false)
+	if _, err := subCfg.Action(ctx, "enroll"); err != nil {
+		t.Fatal(err)
+	}
+	subCfg.Authorize = nil
+	if tok, err := subCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrEligibility) {
+		t.Fatalf("expected ErrEligibility when model missing, got tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.mu.Unlock()
+	if tok, err := subCfg.Action(ctx, "access"); err != nil || tok == "" {
+		t.Fatalf("session was wrongly invalidated after missing model: tok=%q err=%v", tok, err)
 	}
 }
 
 func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 	if os.Getenv("BASECAMP_TEST_LOCK_HELPER") == "1" {
-		// Child process entrypoint: hold the fileStore lock until stdin closes.
-		s, err := openFileStore(t.Context(), os.Getenv("BASECAMP_TEST_STORE_DIR"), false, nil)
+		s, err := openFileStore(t.Context(), os.Getenv("BASECAMP_TEST_STORE_DIR"), false, false, nil)
 		if err != nil {
 			os.Exit(2)
 		}
@@ -738,7 +1575,7 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 
 	service := evalTempServiceDir(t)
 	storeDir := filepath.Join(service, "siwc")
-	s, err := openFileStore(t.Context(), storeDir, true, nil)
+	s, err := openFileStore(t.Context(), storeDir, true, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -747,7 +1584,6 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 	}
 	_ = s.close()
 
-	// Spawn a separate OS process that acquires the exclusive flock on storeDir/session.lock.
 	cmd := exec.Command(os.Args[0], "-test.run=^TestActionCrossProcessSerializationAndLockTimeout$")
 	cmd.Env = append(os.Environ(), "BASECAMP_TEST_LOCK_HELPER=1", "BASECAMP_TEST_STORE_DIR="+storeDir)
 	stdin, err := cmd.StdinPipe()
@@ -770,420 +1606,155 @@ func TestActionCrossProcessSerializationAndLockTimeout(t *testing.T) {
 		t.Fatalf("lock helper did not acquire lock: %q %v", ready, err)
 	}
 
-	// While child holds flock, openFileStore must respect context timeout and not proceed.
 	shortCtx, cancel := context.WithTimeout(t.Context(), 120*time.Millisecond)
 	defer cancel()
-	if _, err := openFileStore(shortCtx, storeDir, false, nil); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := openFileStore(shortCtx, storeDir, false, false, nil); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded while cross-process lock held, got %v", err)
 	}
 
-	// Release child lock and verify parent acquires cleanly right away.
 	_ = stdin.Close()
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("lock helper exited with error: %v", err)
 	}
-	s, err = openFileStore(t.Context(), storeDir, false, nil)
+	s, err = openFileStore(t.Context(), storeDir, false, false, nil)
 	if err != nil {
 		t.Fatalf("openFileStore after cross-process lock release: %v", err)
 	}
 	_ = s.close()
 }
 
-func TestActionRejectsBadRegistrationHelperAndAuthURL(t *testing.T) {
+func TestValidateRegistrationAndAuthorizeURLRejection(t *testing.T) {
 	service := evalTempServiceDir(t)
-	helperJS := `
-import { createInterface } from "node:readline";
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const lines = rl[Symbol.asyncIterator]();
-await lines.next();
-process.stdout.write(JSON.stringify({ authorizeUrl: "https://evil.example/authorize?state=a" }) + "\n");
-await lines.next();
-rl.close();
-`
-	cfg, _ := writeSyntheticFixture(t, service, helperJS)
-	cfg.Authorize = func(context.Context, string) error {
-		t.Fatal("invalid authorizeUrl reached owner handoff")
-		return nil
-	}
-	// Bad authorize URL host must be rejected before Authorize is called.
-	if _, err := cfg.Action(t.Context(), "enroll"); err == nil {
-		t.Fatal("accepted non-OpenAI authorizeUrl")
-	}
-
-	// Tampered helper SHA-256 must be rejected.
-	tampered := cfg
-	tampered.HelperSHA256 = strings.Repeat("0", 64)
-	if _, err := tampered.Action(t.Context(), "enroll"); err == nil {
-		t.Fatal("accepted helper with mismatched SHA-256")
-	}
-
-	// Broad registration permissions (0644) must be rejected.
-	if err := os.Chmod(cfg.Registration, 0o644); err != nil {
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_fixture","subject":"acct-1"}`), 0o644); err != nil {
 		t.Fatal(err)
+	}
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     filepath.Join(service, "siwc"),
+		Authorize:    func(context.Context, string) error { return nil },
 	}
 	if _, err := cfg.Action(t.Context(), "enroll"); err == nil {
 		t.Fatal("accepted world-readable registration file")
 	}
-	if err := os.Chmod(cfg.Registration, 0o600); err != nil {
-		t.Fatal(err)
-	}
 
-	// Identity mismatch in emitted record must be rejected by Go defense-in-depth.
-	badIDHelper := `
-import { createInterface } from "node:readline";
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const lines = rl[Symbol.asyncIterator]();
-const req = JSON.parse((await lines.next()).value);
-process.stdout.write(JSON.stringify({ record: { clientId: req.registration.clientId, subject: "wrong-account", status: "connected", credentials: { refreshToken: "r" } } }) + "\n");
-const ack = (await lines.next()).value;
-rl.close();
-process.exit(ack === "rejected" ? 2 : 0);
-`
-	cfgBadID, storeDir := writeSyntheticFixture(t, service, badIDHelper)
-	cfgBadID.Authorize = func(context.Context, string) error { return nil }
-	if _, err := cfgBadID.Action(t.Context(), "enroll"); !errors.Is(err, ErrRotationStorage) || !errors.Is(err, ErrRevokedAfterStorageFailure) {
-		t.Fatalf("expected identity mismatch rejection and revocation, got %v", err)
+	// Reject non-OpenAI authorize URL, id_token_hint, localhost redirect, control chars.
+	const hostID = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
+	const clientID = "oaiapp_fixture"
+	validBase := "https://auth.openai.com/api/accounts/authorize?response_type=code&client_id=" + clientID +
+		"&ext_agent_host_id=" + url.QueryEscape(hostID) +
+		"&code_challenge_method=S256&code_challenge=abc&state=s&nonce=n"
+	for _, badURL := range []string{
+		"https://evil.example/api/accounts/authorize?response_type=code",
+		validBase + "&redirect_uri=" + url.QueryEscape("http://localhost:1455/auth/callback"),
+		validBase + "&redirect_uri=" + url.QueryEscape("http://127.0.0.1:1455/callback"),
+		validBase + "&redirect_uri=" + url.QueryEscape("http://127.0.0.1:1455/auth/callback") + "&id_token_hint=secret",
+		validBase + "\n&redirect_uri=" + url.QueryEscape("http://127.0.0.1:1455/auth/callback"),
+	} {
+		if err := validateAuthorizeURLForIssuer(badURL, DefaultIssuer, clientID, hostID); err == nil {
+			t.Fatalf("accepted invalid authorize URL: %q", badURL)
+		}
 	}
-	if _, err := os.Lstat(filepath.Join(storeDir, "session.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("mismatched identity record was persisted: %v", err)
+	if err := validateAuthorizeURLForIssuer(validBase+"&redirect_uri="+url.QueryEscape("http://127.0.0.1:1455/auth/callback"), DefaultIssuer, clientID, hostID); err != nil {
+		t.Fatalf("rejected valid authorize URL: %v", err)
 	}
 }
 
-func TestActionEndToEndWithPinnedDevKit(t *testing.T) {
-	devkitDist := os.Getenv("BASECAMP_SIWC_DEVKIT_DIST")
-	if devkitDist == "" {
-		t.Skip("set BASECAMP_SIWC_DEVKIT_DIST to run end-to-end pinned DevKit synthetic OAuth test")
-	}
-	devkitDist, err := filepath.Abs(devkitDist)
+func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
+	// 1. Weak RSA JWK (<2048 bits) and even/small exponents are rejected.
+	weakKey, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node is required")
+	weakN := base64.RawURLEncoding.EncodeToString(weakKey.PublicKey.N.Bytes())
+	goodE := base64.RawURLEncoding.EncodeToString(big.NewInt(65537).Bytes())
+	if _, err := parseRSAPublicJWK(weakN, goodE); err == nil {
+		t.Fatal("accepted 1024-bit RSA JWK")
 	}
-	node, err = filepath.EvalSymlinks(node)
+	strongKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	repoSessionHelper, err := filepath.Abs(filepath.Join("..", "..", "scripts", "siwc-session.mjs"))
-	if err != nil {
-		t.Fatal(err)
+	strongN := base64.RawURLEncoding.EncodeToString(strongKey.PublicKey.N.Bytes())
+	evenE := base64.RawURLEncoding.EncodeToString(big.NewInt(65536).Bytes())
+	if _, err := parseRSAPublicJWK(strongN, evenE); err == nil {
+		t.Fatal("accepted even RSA exponent")
+	}
+	if _, err := parseRSAPublicJWK(strongN, goodE); err != nil {
+		t.Fatalf("rejected valid 2048-bit RSA JWK: %v", err)
 	}
 
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signJWT := func(claims map[string]any) string {
-		hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"go-fixture"}`))
-		raw, _ := json.Marshal(claims)
-		body := hdr + "." + base64.RawURLEncoding.EncodeToString(raw)
-		sum := sha256.Sum256([]byte(body))
-		sig, signErr := rsa.SignPKCS1v15(rand.Reader, rsaKey, crypto.SHA256, sum[:])
-		if signErr != nil {
-			t.Fatal(signErr)
-		}
-		return body + "." + base64.RawURLEncoding.EncodeToString(sig)
-	}
-
-	var (
-		mu             sync.Mutex
-		lastChallenge  string
-		lastNonce      string
-		lastRedirect   string
-		activeRefresh  = map[string]bool{}
-		refreshCounter int
-		revoked        []string
-	)
-	const (
-		hostID   = "urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c"
-		clientID = "oaiapp_go_devkit_fixture"
-		subject  = "acct-go-devkit"
-	)
-
-	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/.well-known/openid-configuration":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"issuer":                 "https://auth.openai.com",
-				"authorization_endpoint": "https://auth.openai.com/api/accounts/authorize",
-				"token_endpoint":         "https://auth.openai.com/api/accounts/oauth/token",
-				"jwks_uri":               "https://auth.openai.com/.well-known/jwks.json",
-				"revocation_endpoint":    "https://auth.openai.com/api/accounts/oauth/revoke",
-			})
-		case "/.well-known/jwks.json":
-			eBytes := big.NewInt(int64(rsaKey.PublicKey.E)).Bytes()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"keys": []map[string]any{{
-					"kty": "RSA", "alg": "RS256", "kid": "go-fixture", "use": "sig",
-					"n": base64.RawURLEncoding.EncodeToString(rsaKey.PublicKey.N.Bytes()),
-					"e": base64.RawURLEncoding.EncodeToString(eBytes),
-				}},
-			})
-		case "/api/accounts/oauth/token":
-			if err := r.ParseForm(); err != nil {
-				http.Error(w, "bad form", http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			now := time.Now().Unix()
-			switch r.Form.Get("grant_type") {
-			case "authorization_code":
-				sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
-				if r.Form.Get("client_id") != clientID ||
-					r.Form.Get("code") != "go-synthetic-code" ||
-					r.Form.Get("redirect_uri") != lastRedirect ||
-					base64.RawURLEncoding.EncodeToString(sum[:]) != lastChallenge {
-					http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
-					return
+	// 2. Callback with error=access_denied stops before token exchange.
+	sp := newSyntheticProvider(t, "oaiapp_denied_fixture", "acct-denied")
+	hc := &http.Client{Timeout: 5 * time.Second}
+	client := sp.newClient(nil)
+	_, err = client.Authorize(t.Context(), AuthorizeOptions{
+		HostID:        sp.hostID,
+		SavedClientID: sp.clientID,
+		OpenBrowser: func(_ context.Context, rawURL string) error {
+			u, _ := url.Parse(rawURL)
+			q := u.Query()
+			cb := q.Get("redirect_uri")
+			state := q.Get("state")
+			go func() {
+				resp, reqErr := hc.Get(cb + "?error=access_denied&state=" + url.QueryEscape(state))
+				if reqErr == nil {
+					resp.Body.Close()
 				}
-				rt := fmt.Sprintf("rt-init-%d", len(revoked)+1)
-				activeRefresh[rt] = true
-				idTok := signJWT(map[string]any{
-					"iss": "https://auth.openai.com", "aud": clientID, "sub": subject,
-					"iat": now, "exp": now + 3600, "nonce": lastNonce,
-				})
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"id_token": idTok, "access_token": "at-init", "refresh_token": rt,
-					"token_type": "Bearer", "expires_in": 3600,
-					"scope": "openid offline_access resource.invoke chatgpt.tokens.use.direct",
-				})
-			case "refresh_token":
-				sent := r.Form.Get("refresh_token")
-				if !activeRefresh[sent] {
-					http.Error(w, `{"error":"refresh_token_reused"}`, http.StatusBadRequest)
-					return
-				}
-				delete(activeRefresh, sent)
-				refreshCounter++
-				rt := fmt.Sprintf("rt-rot-%d", refreshCounter)
-				at := fmt.Sprintf("at-rot-%d", refreshCounter)
-				activeRefresh[rt] = true
-				idTok := signJWT(map[string]any{
-					"iss": "https://auth.openai.com", "aud": clientID, "sub": subject,
-					"iat": now, "exp": now + 3600,
-				})
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"id_token": idTok, "access_token": at, "refresh_token": rt,
-					"token_type": "Bearer", "expires_in": 3600,
-					"scope": "openid offline_access resource.invoke chatgpt.tokens.use.direct",
-				})
-			default:
-				http.Error(w, `{"error":"unsupported_grant_type"}`, http.StatusBadRequest)
-			}
-		case "/api/accounts/oauth/revoke":
-			_ = r.ParseForm()
-			mu.Lock()
-			tok := r.Form.Get("token")
-			delete(activeRefresh, tok)
-			revoked = append(revoked, tok)
-			mu.Unlock()
-			w.WriteHeader(http.StatusOK)
-		case "/v1/models":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"models": []map[string]any{{"slug": "gpt-6.1-sol", "display_name": "Sol", "visibility": "list"}},
-			})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer provider.Close()
-
-	service := evalTempServiceDir(t)
-	// Test-only harness importing the real scripts/siwc-session.mjs and pinned DevKit,
-	// routing OAuth/models fetch calls to our local synthetic Go provider.
-	harness := fmt.Sprintf(`
-import { join } from "node:path";
-import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
-import { useSession } from %q;
-
-const providerBase = %q;
-const realFetch = globalThis.fetch;
-globalThis.fetch = (input, init) => {
-  const s = String(input);
-  if (s.startsWith("https://auth.openai.com/")) {
-    return realFetch(providerBase + s.slice("https://auth.openai.com".length), init);
-  }
-  if (s.startsWith("https://api.openai.com/")) {
-    return realFetch(providerBase + s.slice("https://api.openai.com".length), init);
-  }
-  return realFetch(input, init);
-};
-
-const [dist, action] = process.argv.slice(2);
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-const lines = rl[Symbol.asyncIterator]();
-const req = JSON.parse((await lines.next()).value);
-const oauth = await import(pathToFileURL(join(dist, "oauth.js")));
-const models = await import(pathToFileURL(join(dist, "models.js")));
-try {
-  await useSession(req, action, { ...oauth, ...models }, async (message) => {
-    await new Promise((resolve, reject) => {
-      process.stdout.write(JSON.stringify(message) + "\n", (err) => err ? reject(err) : resolve());
-    });
-    if (message.authorizeUrl && (await lines.next()).value !== "opened") {
-      throw new Error("host rejected browser authorization handoff");
-    }
-    if (message.record && (await lines.next()).value !== "stored") {
-      throw new Error("credential store rejected the record");
-    }
-  }, AbortSignal.timeout(15_000));
-} catch (error) {
-  process.exitCode = typeof error?.code === "number" ? error.code : 1;
-} finally {
-  rl.close();
-  process.stdin.pause();
-}
-`, "file://"+repoSessionHelper, provider.URL)
-
-	helperPath := filepath.Join(service, "devkit-harness.mjs")
-	if err := os.WriteFile(helperPath, []byte(harness), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(harness))
-	regPath := filepath.Join(service, "registration.json")
-	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, hostID, clientID, subject)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	storeDir := filepath.Join(service, "siwc")
-	browserClient := &http.Client{Timeout: 5 * time.Second}
-
-	completeBrowserAuth := func(_ context.Context, rawURL string) error {
-		u, err := url.Parse(rawURL)
-		if err != nil {
-			return err
-		}
-		q := u.Query()
-		mu.Lock()
-		lastChallenge = q.Get("code_challenge")
-		lastNonce = q.Get("nonce")
-		lastRedirect = q.Get("redirect_uri")
-		mu.Unlock()
-		cbBase := q.Get("redirect_uri")
-		state := q.Get("state")
-
-		go func() {
-			// Negative callback checks against live DevKit loopback listener:
-			badStateResp, err := browserClient.Get(cbBase + "?code=go-synthetic-code&state=wrong-state")
-			if err != nil || badStateResp.StatusCode != http.StatusBadRequest {
-				t.Errorf("wrong state callback: resp=%v err=%v", badStateResp, err)
-			}
-			if badStateResp != nil {
-				badStateResp.Body.Close()
-			}
-			// Valid callback completes sign-in:
-			okResp, err := browserClient.Get(cbBase + "?code=go-synthetic-code&state=" + url.QueryEscape(state))
-			if err != nil || okResp.StatusCode != http.StatusOK {
-				t.Errorf("valid callback: resp=%v err=%v", okResp, err)
-			}
-			if okResp != nil {
-				okResp.Body.Close()
-			}
-		}()
-		return nil
-	}
-
-	cfg := Config{
-		Node:         node,
-		Helper:       helperPath,
-		HelperSHA256: hex.EncodeToString(sum[:]),
-		DevKit:       devkitDist,
-		Registration: regPath,
-		StoreDir:     storeDir,
-		Authorize:    completeBrowserAuth,
-	}
-
-	ctx := t.Context()
-	// 1. Enroll via real pinned DevKit + cross-context browser callback.
-	if _, err := cfg.Action(ctx, "enroll"); err != nil {
-		t.Fatalf("pinned DevKit enroll failed: %v", err)
-	}
-
-	// 2. Access reuses persisted file-backed session.
-	cfgNoBrowser := cfg
-	cfgNoBrowser.Authorize = nil
-	tok, err := cfgNoBrowser.Action(ctx, "access")
-	if err != nil || tok != "at-init" {
-		t.Fatalf("pinned DevKit access: tok=%q err=%v", tok, err)
-	}
-
-	// 3. Expire token and run 3 concurrent access calls -> serialized single refresh rotation!
-	sessionPath := filepath.Join(storeDir, "session.json")
-	raw, err := os.ReadFile(sessionPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var rec map[string]any
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		t.Fatal(err)
-	}
-	rec["credentials"].(map[string]any)["expiresAt"] = float64(1)
-	updated, _ := json.Marshal(rec)
-	if err := os.WriteFile(sessionPath, updated, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	var wg sync.WaitGroup
-	gotTokens := make([]string, 3)
-	gotErrs := make([]error, 3)
-	for i := range gotTokens {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			gotTokens[idx], gotErrs[idx] = cfgNoBrowser.Action(ctx, "access")
-		}(i)
-	}
-	wg.Wait()
-	for i := range gotTokens {
-		if gotErrs[i] != nil || gotTokens[i] != "at-rot-1" {
-			t.Fatalf("concurrent pinned DevKit caller %d: tok=%q err=%v", i, gotTokens[i], gotErrs[i])
-		}
-	}
-	mu.Lock()
-	if refreshCounter != 1 {
-		mu.Unlock()
-		t.Fatalf("expected exactly 1 refresh across concurrent callers, got %d", refreshCounter)
-	}
-	mu.Unlock()
-
-	// 4. Persistence failure during rotation -> DevKit revokes rotated token, Go purges session.json!
-	raw, _ = os.ReadFile(sessionPath)
-	_ = json.Unmarshal(raw, &rec)
-	rec["credentials"].(map[string]any)["expiresAt"] = float64(1)
-	updated, _ = json.Marshal(rec)
-	_ = os.WriteFile(sessionPath, updated, 0o600)
-	failCfg := cfgNoBrowser
-	failCfg.hooks = &storeHooks{
-		beforeWrite: func(call int, _ []byte) error {
-			if call == 2 {
-				return errors.New("simulated storage failure on verified successor")
-			}
+			}()
 			return nil
 		},
-	}
-	if tok, err := failCfg.Action(ctx, "access"); tok != "" || !errors.Is(err, ErrRotationStorage) || !errors.Is(err, ErrRevokedAfterStorageFailure) {
-		t.Fatalf("expected ErrRotationStorage+ErrRevokedAfterStorageFailure, got tok=%q err=%v", tok, err)
-	}
-	if _, statErr := os.Lstat(sessionPath); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("session.json remained after rejected rotation: %v", statErr)
-	}
-	if _, err := cfgNoBrowser.Action(ctx, "access"); !errors.Is(err, ErrSessionMissing) {
-		t.Fatalf("access after rejected rotation did not fail closed: %v", err)
+	})
+	var pe *ProtocolError
+	if !errors.As(err, &pe) || pe.Code != "access_denied" {
+		t.Fatalf("expected access_denied ProtocolError, got %v", err)
 	}
 
-	// 5. Re-enroll and explicitly revoke.
-	if _, err := cfg.Action(ctx, "enroll"); err != nil {
-		t.Fatalf("pinned DevKit re-enroll failed: %v", err)
+	// 3. Access-token 401 under simultaneous write+remove+truncate failure quarantines store
+	//    and prevents repeated use of the rejected access token even after disk recovers.
+	service := evalTempServiceDir(t)
+	storeDir := filepath.Join(service, "siwc")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, sp.hostID, sp.clientID, sp.subject)), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := cfgNoBrowser.Action(ctx, "revoke"); err != nil {
-		t.Fatalf("pinned DevKit revoke failed: %v", err)
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(nil),
 	}
-	mu.Lock()
-	revCount := len(revoked)
-	mu.Unlock()
-	if revCount != 2 {
-		t.Fatalf("expected 2 provider revocations (rejected rotation + explicit revoke), got %d", revCount)
+	if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+		t.Fatal(err)
 	}
+	sp.mu.Lock()
+	sp.modelsMode = "401"
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	failStripCfg := cfg
+	failStripCfg.Authorize = nil
+	failStripCfg.hooks = &storeHooks{
+		beforeWrite:    func(int, []byte) error { return errors.New("simulated EROFS") },
+		beforeRemove:   func() error { return errors.New("simulated EROFS") },
+		beforeTruncate: func() error { return errors.New("simulated EROFS") },
+	}
+	if tok, err := failStripCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrSessionInvalid) || !errors.Is(err, ErrStoreQuarantined) {
+		t.Fatalf("expected ErrSessionInvalid+ErrStoreQuarantined, got tok=%q err=%v", tok, err)
+	}
+	// Even after disk recovers, the rejected token must NEVER be sent to /v1/models again.
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	recoverCfg := cfg
+	recoverCfg.Authorize = nil
+	if tok, err := recoverCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrStoreQuarantined) {
+		t.Fatalf("expected ErrStoreQuarantined preventing rejected token reuse, got tok=%q err=%v", tok, err)
+	}
+	sp.mu.Lock()
+	if len(sp.seenAccessTokens) != 0 {
+		sp.mu.Unlock()
+		t.Fatalf("rejected access token was reused after quarantine: %v", sp.seenAccessTokens)
+	}
+	sp.mu.Unlock()
 }

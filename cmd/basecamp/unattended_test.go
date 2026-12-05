@@ -373,11 +373,6 @@ done
 	if err := os.WriteFile(pubPath, []byte(pubScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	helperPath := filepath.Join(dir, "helper.mjs")
-	helperBytes := []byte("export {};\n")
-	if err := os.WriteFile(helperPath, helperBytes, 0o600); err != nil {
-		t.Fatal(err)
-	}
 	regPath := filepath.Join(dir, "registration.json")
 	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_fixture","subject":"acct-1"}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -392,10 +387,6 @@ done
 		AppKeychain: filepath.Join(dir, "unused.keychain-db"), Publisher: pubPath,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))), AllowedPaths: []string{"README.md"},
 		Subscription: siwc.Config{
-			Node:         "/usr/bin/false",
-			Helper:       helperPath,
-			HelperSHA256: fmt.Sprintf("%x", sha256.Sum256(helperBytes)),
-			DevKit:       dir,
 			Registration: regPath,
 			StoreDir:     storeDir,
 		},
