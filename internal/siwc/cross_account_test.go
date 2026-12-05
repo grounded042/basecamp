@@ -299,7 +299,7 @@ func runCrossAccountCLI(t *testing.T, cfg crossAccountConfig) {
 	pubScript := `#!/bin/sh
 set -eu
 [ "$1 $2" = "publish -verify-app" ]
-for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup publisher; do
+for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
   printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
 done
 `
@@ -335,9 +335,6 @@ done
 		"app_id":              2,
 		"installation_id":     3,
 		"app_key_dir":         filepath.Join(workDir, "github-app"),
-		"required_check":      "fixture",
-		"ci_app_id":           4,
-		"github_home":         workDir,
 		"publisher":           publisherPath,
 		"publisher_sha256":    hex.EncodeToString(pubSum[:]),
 		"allowed_paths":       []string{"README.md"},

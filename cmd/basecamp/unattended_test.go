@@ -16,6 +16,7 @@ import (
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
@@ -147,7 +148,7 @@ func TestLiveStandingDraft(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 test ! -t 0
-test -z "${ACCESS_TOKEN-}${GH_TOKEN-}"
+test -z "${ACCESS_TOKEN-}${GH_TOKEN-}${HOME-}"
 test "$1" = publish
 mode=$2
 shift 2
@@ -155,13 +156,13 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -base) test "$2" = %q ;;
     -repo) test "$2" = 'owner/repo' ;;
-    -job-id) test "$2" = %q ;;
+    -task-record) test "$2" = %q ;;
     -patch) /bin/cat "$2" > %q ;;
     -patch-sha256) sum=$(/usr/bin/shasum -a 256 %q); test "${sum%%%% *}" = "$2" ;;
   esac
   if [ "$1" = -execution-events ]; then shift; else shift 2; fi
 done
-for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup; do
+for stage in app_signing app_scope repository_base installation_token_cleanup; do
   printf '{"stage":"%%s","outcome":"passed"}\n' "$stage"
 done
 if [ "$mode" = -confirm-publish ]; then
@@ -169,14 +170,14 @@ if [ "$mode" = -confirm-publish ]; then
   printf '{"stage":"github_draft","outcome":"passed","pull_request":9}\n'
 fi
 printf '{"stage":"publisher","outcome":"passed"}\n'
-`, base, jobID, received, received)
+`, base, filepath.Join(dir, "task-"+jobID+".json"), received, received)
 	if err := os.WriteFile(publisher, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	p := standingPolicy{
 		ExpiresAt: time.Now().Add(3 * time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 		Tart: tartBin, Image: image, ImageSHA256: digest, Codex: native, Source: source, Repository: "owner/repo",
-		RepositoryID: 1, AppID: 2, InstallationID: 3, CIAppID: 4, Check: "fixture-check", GitHubHome: dir,
+		RepositoryID: 1, AppID: 2, InstallationID: 3,
 		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
 		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"},
@@ -238,6 +239,9 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
 			git := func(args ...string) {
 				t.Helper()
 				if data, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput(); err != nil {
@@ -255,7 +259,7 @@ printf 'synthetic-publisher-secret' >&2
 exit 1
 `
 			} else {
-				script += `for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup publisher; do
+				script += `for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
   printf '{"stage":"%s","outcome":"passed"}
 ' "$stage"
 done
@@ -268,8 +272,8 @@ done
 				ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
 				Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
-				InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
-				AppKeyDir: filepath.Join(dir, "github-app"), Publisher: path,
+				InstallationID: 3,
+				AppKeyDir:      filepath.Join(dir, "github-app"), Publisher: path,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))), AllowedPaths: []string{"README.md"},
 			}
 			if tc.expire {
@@ -333,6 +337,18 @@ done
 				strings.Count(string(calls), "verify") != tc.wantPublisher || sessionCalls != tc.wantSession {
 				t.Fatalf("stage or side effects: events %v, attempts %d, publisher %q, SIWC %d", events, n, calls, sessionCalls)
 			}
+			taskRecordPath := filepath.Join(dir, "task-fixture-admission.json")
+			if tc.wantStage == execution.Provision {
+				rec, loadErr := publish.LoadTaskRecord(taskRecordPath)
+				if loadErr != nil || rec.Assignment.TaskID != "fixture-admission" ||
+					rec.Assignment.Repository != "owner/repo" || rec.Assignment.RepositoryID != 1 ||
+					rec.Assignment.TargetBranch != "main" || rec.Assignment.PublishBranch != "basecamp/fixture-admission" ||
+					gitinput.ObjectFormat(rec.Assignment.StartCommit) != "sha1" {
+					t.Fatalf("expected immutable trusted task record before worker provisioning: rec=%+v err=%v", rec, loadErr)
+				}
+			} else if _, statErr := os.Stat(taskRecordPath); !os.IsNotExist(statErr) {
+				t.Fatalf("unexpected task record created before attempt admission: %v", statErr)
+			}
 			if tc.sessionErr != nil && errors.Is(tc.sessionErr, siwc.ErrRevokedAfterStorageFailure) {
 				if got := events[len(events)-1]; got.Stage != execution.SIWCRevocation || got.Outcome != execution.Passed {
 					t.Fatalf("missing confirmed revocation after rotation failure: %v", events)
@@ -376,7 +392,7 @@ func TestStandingPreflightWithFileStoreRefusesBeforeAdmission(t *testing.T) {
 	pubPath := filepath.Join(dir, "publisher")
 	pubScript := `#!/bin/sh
 set -eu
-for stage in app_signing app_scope repository_protection repository_base installation_token_cleanup publisher; do
+for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
   printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
 done
 `
@@ -393,8 +409,8 @@ done
 		ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 		Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
 		Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, AppID: 2,
-		InstallationID: 3, CIAppID: 4, Check: "fixture", GitHubHome: dir,
-		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: pubPath,
+		InstallationID: 3,
+		AppKeyDir:      filepath.Join(dir, "github-app"), Publisher: pubPath,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))), AllowedPaths: []string{"README.md"},
 		Subscription: siwc.Config{
 			Registration: regPath,

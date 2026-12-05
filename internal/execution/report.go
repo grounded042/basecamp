@@ -32,7 +32,7 @@ const (
 	Publisher           Stage = "publisher"
 	AppSigning          Stage = "app_signing"
 	AppScope            Stage = "app_scope"
-	Protection          Stage = "repository_protection"
+	legacyProtection    Stage = "repository_protection"
 	Base                Stage = "repository_base"
 	Commit              Stage = "github_commit"
 	Branch              Stage = "github_branch"
@@ -77,8 +77,9 @@ const (
 	CleanupFailed            Reason = "verify_cleanup_before_retrying"
 	SigningFailed            Reason = "check_app_key_and_signing_authorization"
 	ScopeFailed              Reason = "check_github_app_installation_scope"
-	ProtectionFailed         Reason = "check_required_github_protections_and_ruleset_access"
-	BaseFailed               Reason = "check_pinned_github_main"
+	legacyProtectionFailed   Reason = "check_required_github_protections_and_ruleset_access"
+	BaseFailed               Reason = "check_pinned_github_base"
+	legacyBaseFailed         Reason = "check_pinned_github_main"
 	CommitFailed             Reason = "github_commit_preparation_failed"
 	BranchFailed             Reason = "reconcile_job_branch_before_retrying"
 	DraftFailed              Reason = "reconcile_draft_before_retrying"
@@ -94,7 +95,7 @@ var stageReasons = map[Stage][]Reason{
 	Provider: {RequestDenied, ProviderUnavailable, ProviderRejected, ProviderCredential, StreamInvalid, UsageIncomplete},
 	Export:   {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
-	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, Protection: {ProtectionFailed}, Base: {BaseFailed},
+	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, legacyProtection: {legacyProtectionFailed}, Base: {BaseFailed, legacyBaseFailed},
 	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed}, TokenCleanup: {CleanupFailed},
 	SIWCRevocation: {CleanupFailed},
 }

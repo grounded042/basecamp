@@ -24,4 +24,13 @@ func TestReportUsesOnlyAllowlistedFields(t *testing.T) {
 	if !legacy.Valid() {
 		t.Fatal("rejected historical Keychain subscription failure reason in version 1 snapshot")
 	}
+	for _, historical := range []Event{
+		{Stage: legacyProtection, Outcome: Passed},
+		{Stage: legacyProtection, Outcome: Failed, Reason: legacyProtectionFailed},
+		{Stage: Base, Outcome: Failed, Reason: legacyBaseFailed},
+	} {
+		if !historical.Valid() {
+			t.Fatalf("rejected historical publishing event in version 1 snapshot: %+v", historical)
+		}
+	}
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
@@ -65,6 +66,7 @@ func run(ctx context.Context, args []string) error {
 	if args[0] == "draft-pr" {
 		draft = &draftOptions{}
 		addPublishFlags(flags, &draft.request)
+		flags.StringVar(&draft.taskRecordPath, "task-record", "", "optional absolute path for the trusted task record JSON created before worker execution")
 		flags.StringVar(&draft.publisher, "publisher", "", "absolute path to the reviewed Basecamp publisher")
 		flags.StringVar(&draft.publisherDigest, "publisher-sha256", "", "reviewed SHA-256 of the publisher executable")
 	} else {
@@ -153,6 +155,24 @@ func run(ctx context.Context, args []string) error {
 	}
 	var terminal *os.File
 	if draft != nil {
+		// Establish the immutable trusted task record before worker execution.
+		if draft.taskRecordPath == "" {
+			taskDir, err := os.MkdirTemp("", "basecamp-task-")
+			if err != nil {
+				return err
+			}
+			draft.taskRecordPath = filepath.Join(taskDir, "task.json")
+			defer func() {
+				if rec, loadErr := publish.LoadTaskRecord(draft.taskRecordPath); loadErr == nil && rec.PendingIntent != nil {
+					fmt.Fprintf(os.Stderr, "Publishing was interrupted; reconcile using task record %q.\n", draft.taskRecordPath)
+					return
+				}
+				_ = os.RemoveAll(taskDir)
+			}()
+		}
+		if _, err := publish.CreateTaskRecord(draft.taskRecordPath, draft.assignment); err != nil {
+			return err
+		}
 		terminal, err = os.OpenFile("/dev/tty", os.O_RDWR, 0)
 		if err != nil {
 			return errors.New("draft-pr requires an interactive approval terminal")

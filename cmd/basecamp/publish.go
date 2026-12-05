@@ -21,16 +21,24 @@ func runPublish(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("basecamp publish", flag.ContinueOnError)
 	var req publish.Request
 	addPublishFlags(flags, &req)
+	flags.StringVar(&req.TaskRecordPath, "task-record", "", "absolute path to the trusted Basecamp task record JSON")
 	flags.StringVar(&req.PatchFile, "patch", "", "absolute path to the reviewed patch artifact")
 	flags.StringVar(&req.PatchSHA256, "patch-sha256", "", "approved SHA-256 of the patch artifact")
-	flags.BoolVar(&req.VerifyOnly, "verify-app", false, "verify App installation, current protections, and revocation before publishing")
+	flags.BoolVar(&req.VerifyOnly, "verify-app", false, "verify App installation, repository identity, and token revocation before publishing")
+	flags.BoolVar(&req.ReconcileOnly, "reconcile", false, "reconcile remote GitHub state against a trusted task record's pending publishing intent")
 	events := flags.Bool("execution-events", false, "emit structured execution evidence for the standing parent")
-	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch and GitHub repository")
+	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch using the trusted task record")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *confirmed == req.VerifyOnly {
-		return errors.New("select -verify-app for verification or -confirm-publish for an explicitly approved job (see basecamp publish -help)")
+	modes := 0
+	for _, set := range []bool{*confirmed, req.VerifyOnly, req.ReconcileOnly} {
+		if set {
+			modes++
+		}
+	}
+	if flags.NArg() != 0 || modes != 1 {
+		return errors.New("select exactly one of -verify-app, -confirm-publish, or -reconcile (see basecamp publish -help)")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
@@ -42,11 +50,31 @@ func runPublish(ctx context.Context, args []string) error {
 	}
 	result, err := publish.Publish(ctx, req)
 	if req.VerifyOnly && err == nil {
-		fmt.Println("GitHub App scope, main protections, and token revocation verified.")
+		fmt.Println("GitHub App scope, repository identity, and token revocation verified.")
+	} else if req.ReconcileOnly && err == nil {
+		if result.PullRequest != 0 {
+			rec, loadErr := publish.LoadTaskRecord(req.TaskRecordPath)
+			if loadErr == nil {
+				fmt.Printf("Reconciled draft pull request https://github.com/%s/pull/%d (branch %s at %s)\n",
+					rec.Assignment.Repository, result.PullRequest, result.Branch, result.Commit)
+			} else {
+				fmt.Printf("Reconciled draft pull request #%d (branch %s at %s)\n", result.PullRequest, result.Branch, result.Commit)
+			}
+		} else if result.Branch != "" {
+			fmt.Printf("Reconciled task branch %s at %s.\n", result.Branch, result.Commit)
+		} else {
+			fmt.Println("Reconciled task record: no remote task branch has been published.")
+		}
 	} else if result.PullRequest != 0 {
-		fmt.Printf("Draft pull request https://github.com/%s/pull/%d\n", req.Repository, result.PullRequest)
+		repo := req.Repository
+		if repo == "" && req.TaskRecordPath != "" {
+			if rec, loadErr := publish.LoadTaskRecord(req.TaskRecordPath); loadErr == nil {
+				repo = rec.Assignment.Repository
+			}
+		}
+		fmt.Printf("Draft pull request https://github.com/%s/pull/%d\n", repo, result.PullRequest)
 	} else if result.Branch != "" {
-		fmt.Fprintf(os.Stderr, "Job branch %s was created. Review it before retrying.\n", result.Branch)
+		fmt.Fprintf(os.Stderr, "Task branch %s was updated to %s. Reconcile before retrying.\n", result.Branch, result.Commit)
 	}
 	return err
 }
@@ -154,16 +182,13 @@ func privateKeyInput(input *os.File) bool {
 }
 
 func addPublishFlags(flags *flag.FlagSet, req *publish.Request) {
-	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name")
-	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID")
-	flags.StringVar(&req.Source, "source", "", "absolute path to a trusted local repository with the base commit")
-	flags.StringVar(&req.Base, "base", "", "expected full commit ID on GitHub main")
-	flags.StringVar(&req.JobID, "job-id", "", "unique job ID used under basecamp/")
+	flags.StringVar(&req.Repository, "repo", "", "reviewed GitHub repository as owner/name (for -verify-app and draft-pr)")
+	flags.Int64Var(&req.RepositoryID, "repo-id", 0, "reviewed numeric GitHub repository ID (for -verify-app and draft-pr)")
+	flags.StringVar(&req.TargetBranch, "target-branch", "", "assigned pull request target branch (defaults to main for -verify-app and draft-pr)")
+	flags.StringVar(&req.Source, "source", "", "absolute path to a trusted local repository with the starting commit")
+	flags.StringVar(&req.Base, "base", "", "exact starting commit SHA-1 (for -verify-app and draft-pr)")
+	flags.StringVar(&req.JobID, "job-id", "", "immutable task ID used under basecamp/ (for draft-pr)")
 	flags.Int64Var(&req.AppID, "app-id", 0, "reviewed publishing GitHub App ID")
 	flags.Int64Var(&req.InstallationID, "installation-id", 0, "reviewed GitHub App installation ID")
 	flags.StringVar(&req.KeyDir, "app-key-dir", "", "absolute path to the private Basecamp GitHub App key store directory")
-	flags.StringVar(&req.Check, "ci-check", "", "expected required CI check context")
-	flags.Int64Var(&req.CIAppID, "ci-app-id", 0, "reviewed independent CI GitHub App ID")
-	flags.Int64Var(&req.OwnerReviewRulesetID, "owner-review-ruleset-id", 0, "reviewed main ruleset granting the repository owner a PR-only approval exception")
-	flags.StringVar(&req.OwnerGH, "owner-gh", "", "absolute path to trusted gh for supervised, read-only ruleset checks")
 }

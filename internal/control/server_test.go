@@ -249,7 +249,7 @@ type standingFixture struct {
 }
 
 func (r standingFixture) Profile(_, _ string) (Profile, error) {
-	return Profile{Pin: "fixture", Mode: "standing", Repository: "owner/repo", Allowed: true}, nil
+	return Profile{Pin: "fixture", Mode: "standing", Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main", Allowed: true}, nil
 }
 
 func (r standingFixture) Run(ctx context.Context, _ Project, _ Job, _ func(string) error) (*Review, error) {
@@ -290,6 +290,7 @@ func TestStandingEvidenceSurvivesRestart(t *testing.T) {
 	}
 	j := state.Jobs["fixture"]
 	if j.Status != Failed || j.Failure == nil || j.Failure.Stage != execution.TokenCleanup ||
+		j.Repository != "owner/repo" || j.RepositoryID != 7 || j.TargetBranch != "main" || j.PublishBranch != "basecamp/fixture" ||
 		j.Review == nil || j.Review.URL != "https://github.com/owner/repo/pull/123" || len(j.Events) != 8 {
 		t.Fatalf("unexpected persisted result: %+v", j)
 	}

@@ -226,9 +226,14 @@ func (s *server) submit(id, task string) (Job, error) {
 	}
 	var nonce [12]byte
 	rand.Read(nonce[:])
+	jobID := hex.EncodeToString(nonce[:])
 	j := Job{
-		ID: hex.EncodeToString(nonce[:]), Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget,
+		ID: jobID, Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget,
 		Standing: profile.Mode == "standing", Repository: profile.Repository,
+		RepositoryID: profile.RepositoryID, TargetBranch: profile.TargetBranch,
+	}
+	if j.Standing {
+		j.PublishBranch = "basecamp/" + jobID
 	}
 	addEvent(&j, "Task queued.")
 	if err := s.setJob(j); err != nil {
@@ -334,9 +339,11 @@ func (s *server) runNext(ctx context.Context) bool {
 	p := s.state.Projects[j.Project]
 	if !j.Standing {
 		// Version 1 snapshots may contain standing submissions from before the
-		// job stored its execution mode and repository.
+		// job stored its execution mode and repository assignment.
 		if profile, err := s.runner.Profile(p.ID, p.Pin); err == nil && profile.Mode == "standing" {
-			j.Standing, j.Repository = true, profile.Repository
+			j.Standing = true
+			j.Repository, j.RepositoryID, j.TargetBranch = profile.Repository, profile.RepositoryID, profile.TargetBranch
+			j.PublishBranch = "basecamp/" + j.ID
 		}
 	}
 	j.Status, j.Started = Running, now()

@@ -21,7 +21,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	policy := standingPolicy{Repository: "owner/repo", ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	policy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1", ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
 	data, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 	r := projectRunner{dir: grants}
 	p, err := r.Profile("demo", "")
-	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 {
+	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 || p.RepositoryID != 7 || p.TargetBranch != "release/v1" {
 		t.Fatalf("disabled standing project displayed unexpected allowances: %+v %v", p, err)
 	}
 	r.allowStanding = true
@@ -92,6 +92,7 @@ func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T
 	for _, text := range []string{
 		"Draft pull request https://github.com/owner/repo/pull/7\n",
 		`{"stage":"github_draft","outcome":"passed","pull_request":8,"token":"canary"}` + "\n",
+		`{"stage":"repository_protection","outcome":"passed"}` + "\n",
 		strings.Repeat("x", 513),
 		`{"stage":"publisher","outcome":"passed"}` + "\n",
 	} {

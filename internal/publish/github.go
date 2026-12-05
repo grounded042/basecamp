@@ -45,22 +45,17 @@ func (e githubStatus) Error() string {
 }
 
 func (g githubAPI) call(ctx context.Context, method, path, token string, expected int, input, output any) error {
-	_, err := g.callWithHeaders(ctx, method, path, token, expected, input, output)
-	return err
-}
-
-func (g githubAPI) callWithHeaders(ctx context.Context, method, path, token string, expected int, input, output any) (http.Header, error) {
 	var body io.Reader
 	if input != nil {
 		data, err := json.Marshal(input)
 		if err != nil {
-			return nil, errors.New("could not encode GitHub request")
+			return errors.New("could not encode GitHub request")
 		}
 		body = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, githubOrigin+path, body)
 	if err != nil {
-		return nil, errors.New("invalid GitHub request")
+		return errors.New("invalid GitHub request")
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -72,22 +67,22 @@ func (g githubAPI) callWithHeaders(ctx context.Context, method, path, token stri
 	resp, err := g.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return ctx.Err()
 		}
-		return nil, fmt.Errorf("GitHub %s %s failed", method, path)
+		return fmt.Errorf("GitHub %s %s failed", method, path)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != expected {
-		return nil, githubStatus{method, path, resp.StatusCode}
+		return githubStatus{method, path, resp.StatusCode}
 	}
 	if output == nil {
-		return resp.Header, nil
+		return nil
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse || json.Unmarshal(data, output) != nil {
-		return nil, fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)
+		return fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)
 	}
-	return resp.Header, nil
+	return nil
 }
 
 func appJWT(ctx context.Context, r Request, now time.Time) (string, error) {
@@ -99,7 +94,7 @@ func minimalPermissions(perms map[string]string) bool {
 		perms["contents"] == "write" && perms["pull_requests"] == "write"
 }
 
-func (g githubAPI) verifyApp(ctx context.Context, r Request, repo, jwt string) error {
+func (g githubAPI) verifyApp(ctx context.Context, appID, installationID int64, repo, jwt string) error {
 	var app struct {
 		ID          int64             `json:"id"`
 		Permissions map[string]string `json:"permissions"`
@@ -107,7 +102,7 @@ func (g githubAPI) verifyApp(ctx context.Context, r Request, repo, jwt string) e
 	if err := g.call(ctx, http.MethodGet, "/app", jwt, 200, nil, &app); err != nil {
 		return err
 	}
-	if app.ID != r.AppID || !minimalPermissions(app.Permissions) {
+	if app.ID != appID || !minimalPermissions(app.Permissions) {
 		return errors.New("GitHub App identity or permission set does not match")
 	}
 	var installation struct {
@@ -120,7 +115,7 @@ func (g githubAPI) verifyApp(ctx context.Context, r Request, repo, jwt string) e
 	if err := g.call(ctx, http.MethodGet, repo+"/installation", jwt, 200, nil, &installation); err != nil {
 		return err
 	}
-	if installation.ID != r.InstallationID || installation.AppID != r.AppID ||
+	if installation.ID != installationID || installation.AppID != appID ||
 		installation.RepositorySelection != "selected" || installation.SuspendedAt != nil ||
 		!minimalPermissions(installation.Permissions) {
 		return errors.New("GitHub installation is not an active, repository-selected installation of the reviewed App")
@@ -128,17 +123,17 @@ func (g githubAPI) verifyApp(ctx context.Context, r Request, repo, jwt string) e
 	return nil
 }
 
-func (g githubAPI) installationToken(ctx context.Context, r Request, jwt string) (string, error) {
+func (g githubAPI) installationToken(ctx context.Context, installationID, repositoryID int64, repository, jwt string) (string, error) {
 	input := struct {
 		Repositories []int64           `json:"repository_ids"`
 		Permissions  map[string]string `json:"permissions"`
-	}{[]int64{r.RepositoryID}, map[string]string{"contents": "write", "pull_requests": "write"}}
+	}{[]int64{repositoryID}, map[string]string{"contents": "write", "pull_requests": "write"}}
 	var grant struct {
 		Token       string            `json:"token"`
 		ExpiresAt   time.Time         `json:"expires_at"`
 		Permissions map[string]string `json:"permissions"`
 	}
-	endpoint := fmt.Sprintf("/app/installations/%d/access_tokens", r.InstallationID)
+	endpoint := fmt.Sprintf("/app/installations/%d/access_tokens", installationID)
 	if err := g.call(ctx, http.MethodPost, endpoint, jwt, 201, input, &grant); err != nil {
 		return grant.Token, err
 	}
@@ -157,9 +152,32 @@ func (g githubAPI) installationToken(ctx context.Context, r Request, jwt string)
 	if err := g.call(ctx, http.MethodGet, tokenReposPath, grant.Token, 200, nil, &repositories); err != nil {
 		return grant.Token, err
 	}
-	if repositories.Count != 1 || len(repositories.List) != 1 || repositories.List[0].ID != r.RepositoryID ||
-		repositories.List[0].Name != r.Repository {
+	if repositories.Count != 1 || len(repositories.List) != 1 || repositories.List[0].ID != repositoryID ||
+		repositories.List[0].Name != repository {
 		return grant.Token, errors.New("GitHub installation token is not scoped to exactly the reviewed repository")
 	}
 	return grant.Token, nil
+}
+
+type repoMetadata struct {
+	ID            int64  `json:"id"`
+	FullName      string `json:"full_name"`
+	DefaultBranch string `json:"default_branch"`
+}
+
+func (g githubAPI) verifyRepository(ctx context.Context, repoPath, token, repository string, repositoryID int64, publishBranch string) (repoMetadata, error) {
+	var meta repoMetadata
+	if err := g.call(ctx, http.MethodGet, repoPath, token, http.StatusOK, nil, &meta); err != nil {
+		return repoMetadata{}, err
+	}
+	if meta.ID != repositoryID || meta.FullName != repository {
+		return repoMetadata{}, errors.New("GitHub repository identity does not match the trusted assignment")
+	}
+	if err := ValidateBranchName(meta.DefaultBranch); err != nil {
+		return repoMetadata{}, errors.New("GitHub returned an invalid repository default branch")
+	}
+	if publishBranch != "" && meta.DefaultBranch == publishBranch {
+		return repoMetadata{}, errors.New("refusing to publish to the repository's current default branch")
+	}
+	return meta, nil
 }

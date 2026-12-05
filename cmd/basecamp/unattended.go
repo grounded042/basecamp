@@ -46,19 +46,21 @@ type standingPolicy struct {
 	Source            string      `json:"source"`
 	Repository        string      `json:"repository"`
 	RepositoryID      int64       `json:"repository_id"`
+	TargetBranch      string      `json:"target_branch,omitempty"`
 	AppID             int64       `json:"app_id"`
 	InstallationID    int64       `json:"installation_id"`
 	AppKeyDir         string      `json:"app_key_dir"`
-	Check             string      `json:"required_check"`
-	CIAppID           int64       `json:"ci_app_id"`
-	OwnerGH           string      `json:"ruleset_gh"`
-	GitHubHome        string      `json:"github_home"`
 	Publisher         string      `json:"publisher"`
 	PublisherSHA256   string      `json:"publisher_sha256"`
 	AllowedPaths      []string    `json:"allowed_paths"`
 	Subscription      siwc.Config `json:"subscription"`
+}
 
-	OwnerReviewRulesetID int64 `json:"owner_review_ruleset_id,omitempty"`
+func (p standingPolicy) targetBranch() string {
+	if p.TargetBranch == "" {
+		return "main"
+	}
+	return p.TargetBranch
 }
 
 func runUnattended(ctx context.Context, args []string) error {
@@ -151,15 +153,18 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		}
 		return execution.Finish(ctx, execution.Policy, reason, err)
 	}
-	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir, p.GitHubHome} {
+	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir} {
 		if !filepath.IsAbs(name) {
 			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
 		}
 	}
-	if (p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
-		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir))) ||
-		(p.OwnerGH != "" && !filepath.IsAbs(p.OwnerGH)) {
-		return failPolicy(errors.New("standing policy requires a separate subscription store and an absolute ruleset reader"))
+	if p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
+		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
+		return failPolicy(errors.New("standing policy requires an absolute subscription store separate from app_key_dir"))
+	}
+	targetBranch := p.targetBranch()
+	if err := publish.ValidateBranchName(targetBranch); err != nil {
+		return failPolicy(err)
 	}
 	digest, err := hex.DecodeString(p.ImageSHA256)
 	if err != nil || len(digest) != 32 {
@@ -172,28 +177,34 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err := diskio.ValidateTask(task); err != nil {
 		return failPolicy(err)
 	}
-	base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/main^{commit}").Output()
+	base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
 	if err != nil {
-		return failPolicy(errors.New("approved source has no committed main ref"))
+		return failPolicy(fmt.Errorf("approved source has no committed %s ref", targetBranch))
 	}
 	if options.id == "" {
 		var nonce [12]byte
 		rand.Read(nonce[:])
 		options.id = hex.EncodeToString(nonce[:])
 	}
+	startCommit := strings.TrimSpace(string(base))
+	assignment, err := publish.NewTaskAssignment(options.id, p.Repository, p.RepositoryID, targetBranch, startCommit)
+	if err != nil {
+		return failPolicy(err)
+	}
 	d := draftOptions{
-		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, home: p.GitHubHome, structured: true,
+		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true,
+		assignment: assignment,
 		request: publish.Request{
-			Repository: p.Repository, RepositoryID: p.RepositoryID, Source: p.Source,
-			Base: strings.TrimSpace(string(base)), JobID: options.id, AppID: p.AppID,
-			InstallationID: p.InstallationID, Check: p.Check, CIAppID: p.CIAppID, KeyDir: p.AppKeyDir,
-			OwnerGH: p.OwnerGH, OwnerReviewRulesetID: p.OwnerReviewRulesetID,
+			Repository: assignment.Repository, RepositoryID: assignment.RepositoryID,
+			TargetBranch: assignment.TargetBranch, Source: p.Source,
+			Base: assignment.StartCommit, JobID: assignment.TaskID, AppID: p.AppID,
+			InstallationID: p.InstallationID, KeyDir: p.AppKeyDir,
 		},
 	}
 	if err := publish.ValidateTarget(d.request); err != nil {
 		return failPolicy(err)
 	}
-	source, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, d.request.Base)
+	source, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, assignment.StartCommit)
 	if err != nil {
 		return failPolicy(err)
 	}
@@ -275,6 +286,13 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err := execution.Finish(ctx, execution.Admission, reason, err); err != nil {
 		return err
 	}
+
+	// Establish the immutable trusted task record before worker execution.
+	taskRecordPath := filepath.Join(dir, "task-"+assignment.TaskID+".json")
+	if _, err := publish.CreateTaskRecord(taskRecordPath, assignment); err != nil {
+		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)
+	}
+	d.taskRecordPath = taskRecordPath
 
 	if err := ctx.Err(); err != nil {
 		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)

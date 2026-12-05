@@ -138,27 +138,13 @@ func runAppKeyCLIFlow(t *testing.T, cfg appKeyCLIConfig) {
 			}
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"total_count":1,"repositories":[{"id":7,"full_name":"owner/repo"}]}`))
-		case "GET " + repo + "/rules/branches/main":
+		case "GET " + repo:
 			if auth != instToken || revoked {
 				http.Error(w, "bad token", http.StatusUnauthorized)
 				return
 			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(effectiveRulesFixture))
-		case "GET " + repo + "/rulesets/1":
-			if auth != instToken || revoked {
-				http.Error(w, "bad token", http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"id":1,"target":"branch","enforcement":"active","bypass_actors":[]}`))
-		case "GET " + repo + "/rulesets/2":
-			if auth != instToken || revoked {
-				http.Error(w, "bad token", http.StatusUnauthorized)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"id":2,"target":"branch","enforcement":"active","bypass_actors":[]}`))
+			_, _ = w.Write([]byte(`{"id":7,"full_name":"owner/repo","default_branch":"main"}`))
 		case "DELETE /installation/token":
 			if auth != instToken {
 				http.Error(w, "bad token", http.StatusUnauthorized)
@@ -395,14 +381,13 @@ func runAppKeyCLIFlow(t *testing.T, cfg appKeyCLIConfig) {
 	}
 	verifyPermissions("post-enroll")
 
-	// 3. Verify signing + scoped token + rulesets + revocation with key1.
+	// 3. Verify signing + scoped token + repo identity + revocation with key1 (no rulesets, no personal gh).
 	pubEnv := []string{"BASECAMP_GITHUB_SYNTHETIC_ENDPOINT=" + ghServer.URL}
 	pubArgs := []string{
 		"publish", "-verify-app", "-execution-events",
 		"-repo", "owner/repo", "-repo-id", "7",
 		"-app-id", "5", "-installation-id", "6",
 		"-app-key-dir", keyDir,
-		"-ci-check", "checks/test", "-ci-app-id", "42",
 	}
 	code, stdout, stderr = runAs(nil, pubEnv, cfg.basecampBin, pubArgs...)
 	if code != 0 {
@@ -412,13 +397,15 @@ func runAppKeyCLIFlow(t *testing.T, cfg appKeyCLIConfig) {
 	for _, want := range []string{
 		`"stage":"app_signing","outcome":"passed"`,
 		`"stage":"app_scope","outcome":"passed"`,
-		`"stage":"repository_protection","outcome":"passed"`,
 		`"stage":"installation_token_cleanup","outcome":"passed"`,
 		`"stage":"publisher","outcome":"passed"`,
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("verify-key1 missing event %s in:\n%s", want, stdout)
 		}
+	}
+	if strings.Contains(stdout, "repository_protection") {
+		t.Fatalf("verify-key1 unexpectedly emitted obsolete repository_protection stage:\n%s", stdout)
 	}
 
 	// 4. Replace key1 with key2 (PKCS#8) atomically over private stdin pipe.
@@ -508,9 +495,6 @@ func runAppKeyCLIFlow(t *testing.T, cfg appKeyCLIConfig) {
 			"app_id":              5,
 			"installation_id":     6,
 			"app_key_dir":         keyDir,
-			"required_check":      "checks/test",
-			"ci_app_id":           42,
-			"github_home":         secretsDir,
 			"publisher":           cfg.basecampBin,
 			"publisher_sha256":    strings.Repeat("b", 64),
 			"allowed_paths":       []string{"README.md"},
@@ -549,14 +533,25 @@ func runAppKeyCLIFlow(t *testing.T, cfg appKeyCLIConfig) {
 			t.Fatalf("expected overlapping policy dir rejection, got code=%d stderr=%s", code, stderr)
 		}
 
-		// Legacy app_keychain field in standing policy must be rejected by strict JSON decoding.
-		legacyPath := filepath.Join(secretsDir, "legacy-policy.json")
-		if err := os.WriteFile(legacyPath, []byte(`{"app_keychain":"/tmp/old.keychain-db"}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		code, _, stderr = runAs(pem1, nil, cfg.basecampBin, "app-key", "-policy", legacyPath, "enroll")
-		if code == 0 || !strings.Contains(stderr, "invalid standing policy JSON") {
-			t.Fatalf("expected legacy app_keychain rejection, got code=%d stderr=%s", code, stderr)
+		// Legacy app_keychain and obsolete governance fields in standing policy must be rejected by strict JSON decoding.
+		for _, legacy := range []struct {
+			name, body string
+		}{
+			{"app_keychain", `{"app_keychain":"/tmp/old.keychain-db"}`},
+			{"required_check", `{"required_check":"checks/test"}`},
+			{"ci_app_id", `{"ci_app_id":42}`},
+			{"ruleset_gh", `{"ruleset_gh":"/usr/bin/gh"}`},
+			{"github_home", `{"github_home":"/tmp/home"}`},
+			{"owner_review_ruleset_id", `{"owner_review_ruleset_id":3}`},
+		} {
+			legacyPath := filepath.Join(secretsDir, "legacy-"+legacy.name+".json")
+			if err := os.WriteFile(legacyPath, []byte(legacy.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, _, stderr = runAs(pem1, nil, cfg.basecampBin, "app-key", "-policy", legacyPath, "enroll")
+			if code == 0 || !strings.Contains(stderr, "invalid standing policy JSON") {
+				t.Fatalf("expected legacy %s rejection, got code=%d stderr=%s", legacy.name, code, stderr)
+			}
 		}
 	}
 }
