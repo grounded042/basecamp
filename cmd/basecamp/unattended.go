@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -155,6 +156,9 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
 		return failPolicy(errors.New("standing policy requires an absolute subscription store separate from app_key_dir"))
 	}
+	if err := siwc.ValidateModelSlug(p.Subscription.Model); err != nil {
+		return failPolicy(errors.New("standing policy requires a valid subscription.model (run basecamp subscription -policy <file> models to list available models)"))
+	}
 	if p.TargetBranch != "" {
 		if err := publish.ValidateBranchName(p.TargetBranch); err != nil {
 			return failPolicy(err)
@@ -252,6 +256,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		}
 		access, err := session(ctx, "access")
 		reason := execution.SessionUnavailable
+		var httpStatus int
 		switch {
 		case errors.Is(err, siwc.ErrSessionMissing):
 			reason = execution.SessionMissing
@@ -263,13 +268,34 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			reason = execution.RenewalNotReady
 		case errors.Is(err, siwc.ErrRenewalFailed):
 			reason = execution.RenewalFailed
+		case errors.Is(err, siwc.ErrModelNotAvailable):
+			reason = execution.EligibilityFailed
+		case errors.Is(err, siwc.ErrModelCatalogHTTP):
+			reason = execution.ModelCatalogHTTPFailed
+			var mce *siwc.ModelCatalogError
+			if errors.As(err, &mce) && mce.Status >= 100 && mce.Status <= 599 {
+				httpStatus = mce.Status
+			}
+		case errors.Is(err, siwc.ErrModelCatalogMalformed):
+			reason = execution.ModelCatalogMalformed
+		case errors.Is(err, siwc.ErrModelCatalogNetwork):
+			reason = execution.ModelCatalogNetworkFailed
 		case errors.Is(err, siwc.ErrEligibility):
 			reason = execution.EligibilityFailed
 		case err == nil:
 			reason = execution.SessionInvalid
-			agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), nil)
+			agent, err = codex.NewSubscription(p.Codex, p.Subscription.Model, strings.NewReader(access), nil)
 		}
-		result := execution.Finish(ctx, execution.Subscription, reason, err)
+		var result error
+		if err != nil {
+			ev := execution.Failure(execution.Subscription, reason, err)
+			if ev.Reason == execution.ModelCatalogHTTPFailed && httpStatus != 0 {
+				ev.HTTPStatus = httpStatus
+			}
+			result = errors.Join(err, execution.Record(ctx, ev))
+		} else {
+			result = execution.Mark(ctx, execution.Subscription, execution.Passed)
+		}
 		if reason == execution.SessionStorage && (errors.Is(err, siwc.ErrRevokedAfterStorageFailure) || errors.Is(err, siwc.ErrRevocationFailed)) {
 			outcome := execution.Failed
 			var revokeReason execution.Reason = execution.CleanupFailed
@@ -345,14 +371,21 @@ func runSubscription(ctx context.Context, args []string) error {
 		return err
 	}
 	action := flags.Arg(0)
-	if flags.NArg() != 1 || (action != "enroll" && action != "revoke") {
-		return errors.New("usage: basecamp subscription -policy /absolute/policy.json enroll|revoke")
+	if flags.NArg() != 1 || (action != "enroll" && action != "models" && action != "revoke") {
+		return errors.New("usage: basecamp subscription -policy /absolute/policy.json enroll|models|revoke")
 	}
 	p, _, lock, err := loadStandingPolicy(*file)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if action == "models" {
+		models, err := p.Subscription.ListModels(ctx)
+		if err != nil {
+			return err
+		}
+		return writeSubscriptionModels(os.Stdout, p.Subscription.Model, models)
+	}
 	if action == "enroll" {
 		if err := p.checkUsage(time.Now()); err != nil {
 			return err
@@ -377,6 +410,27 @@ func runSubscription(ctx context.Context, args []string) error {
 		fmt.Println("Standing ChatGPT session revocation confirmed and the local credential record removed.")
 	}
 	return nil
+}
+
+type subscriptionModelsOutput struct {
+	ConfiguredModel          string       `json:"configured_model,omitempty"`
+	ConfiguredModelAvailable *bool        `json:"configured_model_available,omitempty"`
+	Models                   []siwc.Model `json:"models"`
+}
+
+func writeSubscriptionModels(w io.Writer, configuredModel string, models []siwc.Model) error {
+	if models == nil {
+		models = []siwc.Model{}
+	}
+	out := subscriptionModelsOutput{Models: models}
+	if configuredModel != "" {
+		available := slices.ContainsFunc(models, func(m siwc.Model) bool { return m.Slug == configuredModel })
+		out.ConfiguredModel = configuredModel
+		out.ConfiguredModelAvailable = &available
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }
 
 func sameOrNestedPath(a, b string) bool {

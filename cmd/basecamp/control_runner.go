@@ -17,6 +17,7 @@ import (
 	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/secretstore"
+	"github.com/grounded042/basecamp/internal/siwc"
 )
 
 const mockTimeout = 10 * time.Second
@@ -145,10 +146,11 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 		return profile, errors.New("standing attempt ledger is unavailable")
 	}
 	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
+	profile.Model = p.Subscription.Model
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
 	profile.InferenceRequests = codex.SubscriptionRequestLimit
 	profile.WorkerSeconds = int(standingWorkerTimeout.Seconds())
-	profile.Allowed = r.allowStanding && p.checkUsage(time.Now()) == nil && used < p.MaxAttempts
+	profile.Allowed = r.allowStanding && p.checkUsage(time.Now()) == nil && siwc.ValidateModelSlug(p.Subscription.Model) == nil && used < p.MaxAttempts
 	return profile, nil
 }
 

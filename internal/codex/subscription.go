@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -16,7 +17,6 @@ import (
 
 const (
 	subscriptionProvider    = "basecamp-subscription"
-	subscriptionModel       = "gpt-6.1-sol"
 	subscriptionURL         = "https://api.openai.com/v1/responses"
 	subscriptionAudience    = "https://api.openai.com/v1"
 	subscriptionTokenEnv    = "ACCESS_TOKEN"
@@ -24,10 +24,24 @@ const (
 	SubscriptionJobTimeout  = 3 * time.Minute
 )
 
-// NewSubscription reads one app-issued SIWC access token from a private pipe.
-// The trusted OAuth client owns issuance and revocation. OpenAI verifies the
-// access token, while this local preflight rejects the wrong credential type.
-func NewSubscription(binary string, input io.Reader, audit io.Writer) (Agent, error) {
+var subscriptionModelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$`)
+
+func validateSubscriptionModel(model string) error {
+	if !subscriptionModelPattern.MatchString(model) {
+		return errors.New("subscription mode requires a valid approved model identifier")
+	}
+	return nil
+}
+
+// NewSubscription reads one app-issued SIWC access token from a private pipe
+// and binds Codex configuration, model catalog, and the inference request guard
+// to the explicitly approved model identifier. The trusted OAuth client owns
+// issuance and revocation. OpenAI verifies the access token, while this local
+// preflight rejects the wrong credential type.
+func NewSubscription(binary, model string, input io.Reader, audit io.Writer) (Agent, error) {
+	if err := validateSubscriptionModel(model); err != nil {
+		return Agent{}, err
+	}
 	const maxToken = 8 << 10
 	token, err := io.ReadAll(io.LimitReader(input, maxToken+1))
 	if err != nil || len(token) > maxToken {
@@ -38,7 +52,7 @@ func NewSubscription(binary string, input io.Reader, audit io.Writer) (Agent, er
 		return Agent{}, errors.New("a fresh app-issued Sign in with ChatGPT access token is required")
 	}
 	return Agent{Binary: binary, subscription: &subscription{
-		accessToken: value, target: subscriptionURL, audit: audit,
+		accessToken: value, model: model, target: subscriptionURL, audit: audit,
 	}}, nil
 }
 
@@ -76,29 +90,58 @@ func isPlanAccessToken(token string, now time.Time) bool {
 
 type subscription struct {
 	accessToken string
+	model       string
 	target      string
 	audit       io.Writer
 	transport   http.RoundTripper // synthetic TLS fixture
 }
 
-// Keep the model's Responses Lite wire format and expose direct worker tools.
+// Keep the approved model's Responses Lite wire format and expose direct worker tools.
 // Inference eligibility for this slug comes from the user's SIWC model list.
-const subscriptionCatalog = `{"models":[{
-  "slug":"gpt-6.1-sol","display_name":"GPT-6.1 Sol",
-  "default_reasoning_level":"low",
-  "supported_reasoning_levels":[{"effort":"low","description":"Supervised test"}],
-  "shell_type":"shell_command","visibility":"list","supported_in_api":true,
-  "priority":1,"support_verbosity":false,
-  "tool_mode":"direct","use_responses_lite":true,"apply_patch_tool_type":"freeform",
-  "truncation_policy":{"mode":"tokens","limit":2000},
-  "context_window":32000,"experimental_supported_tools":[],
-  "include_apps_usage_instructions":false,
-  "model_messages":{"instructions_template":"Complete the narrowly scoped task in the selected worker workspace using its direct tools. Keep the response brief."}
-}]}`
+func subscriptionCatalogJSON(model string) (string, error) {
+	if err := validateSubscriptionModel(model); err != nil {
+		return "", err
+	}
+	catalog := map[string]any{
+		"models": []map[string]any{{
+			"slug":                    model,
+			"display_name":            model,
+			"default_reasoning_level": "low",
+			"supported_reasoning_levels": []map[string]string{{
+				"effort":      "low",
+				"description": "Supervised test",
+			}},
+			"shell_type":                      "shell_command",
+			"visibility":                      "list",
+			"supported_in_api":                true,
+			"priority":                        1,
+			"support_verbosity":               false,
+			"tool_mode":                       "direct",
+			"use_responses_lite":              true,
+			"apply_patch_tool_type":           "freeform",
+			"truncation_policy":               map[string]any{"mode": "tokens", "limit": 2000},
+			"context_window":                  32000,
+			"experimental_supported_tools":    []string{},
+			"include_apps_usage_instructions": false,
+			"model_messages": map[string]string{
+				"instructions_template": "Complete the narrowly scoped task in the selected worker workspace using its direct tools. Keep the response brief.",
+			},
+		}},
+	}
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
 
 func (s *subscription) writeProfile(home, baseURL, execAddr, token string) error {
+	catalog, err := subscriptionCatalogJSON(s.model)
+	if err != nil {
+		return err
+	}
 	config := "model_reasoning_effort = \"low\"\n" +
-		profileConfig(subscriptionModel, subscriptionProvider) + fmt.Sprintf(`
+		profileConfig(s.model, subscriptionProvider) + fmt.Sprintf(`
 use_agent_identity = false
 code_mode_only = false
 image_generation = false
@@ -122,10 +165,13 @@ stream_max_retries = 0
 supports_websockets = false
 requires_openai_auth = false
 `, baseURL+"/v1")
-	return writeConfig(home, config, execAddr, token, subscriptionCatalog)
+	return writeConfig(home, config, execAddr, token, catalog)
 }
 
 func (s *subscription) startInference(ctx context.Context) (*inference, string, func(), error) {
+	if err := validateSubscriptionModel(s.model); err != nil {
+		return nil, "", nil, err
+	}
 	transport := s.transport
 	if transport == nil {
 		transport = &http.Transport{
@@ -143,7 +189,7 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 	}
 	addr := listener.Addr().String()
 	gate := &inference{
-		host: addr, path: "/" + randomHex(), target: s.target, model: subscriptionModel, transport: transport, observe: ctx, bearer: "Bearer " + s.accessToken,
+		host: addr, path: "/" + randomHex(), target: s.target, model: s.model, transport: transport, observe: ctx, bearer: "Bearer " + s.accessToken,
 	}
 	ctx, stop := context.WithCancel(ctx)
 	server := &http.Server{

@@ -342,6 +342,7 @@ done
 		"subscription": map[string]any{
 			"registration": regPath,
 			"store_dir":    storeDir,
+			"model":        DefaultModel,
 		},
 	}
 	policyJSON, _ := json.MarshalIndent(policyObj, "", "  ")
@@ -568,6 +569,35 @@ done
 	}
 	verifyStore("post-enroll")
 
+	// 3b. Run `basecamp subscription -policy <policy> models` using the enrolled session
+	//     and verify available model identifiers/display names with zero credential leakage.
+	code, modelsOut, modelsErr := runAs("", []string{"BASECAMP_SIWC_SYNTHETIC_ENDPOINT=" + provider.URL},
+		cfg.basecampBin, "subscription", "-policy", policyPath, "models")
+	if code != 0 {
+		t.Fatalf("subscription models failed (%d): stdout=%s stderr=%s", code, modelsOut, modelsErr)
+	}
+	var modelsPayload struct {
+		ConfiguredModel          string  `json:"configured_model"`
+		ConfiguredModelAvailable *bool   `json:"configured_model_available"`
+		Models                   []Model `json:"models"`
+	}
+	if err := json.Unmarshal([]byte(modelsOut), &modelsPayload); err != nil {
+		t.Fatalf("invalid models JSON output: %v\n%s", err, modelsOut)
+	}
+	if modelsPayload.ConfiguredModel != DefaultModel || modelsPayload.ConfiguredModelAvailable == nil || !*modelsPayload.ConfiguredModelAvailable ||
+		len(modelsPayload.Models) != 1 || modelsPayload.Models[0].Slug != DefaultModel || modelsPayload.Models[0].DisplayName != "Sol" {
+		t.Fatalf("unexpected subscription models payload: %+v", modelsPayload)
+	}
+	mu.Lock()
+	for _, secret := range append([]string{"synthetic-rt-1"}, issuedAccessTokens...) {
+		if strings.Contains(modelsOut, secret) || strings.Contains(modelsErr, secret) {
+			mu.Unlock()
+			t.Fatal("secret leaked in subscription models output")
+		}
+	}
+	mu.Unlock()
+	verifyStore("post-models")
+
 	// 4. Expire credentials.expiresAt in session.json (pure Go/shell, zero Node!)
 	//    and run `basecamp unattended` standing preflight rotation.
 	var sessionBytes string
@@ -601,9 +631,9 @@ done
 		t.Fatalf("unexpected unattended preflight stderr:\n%s", rotErr)
 	}
 	mu.Lock()
-	if refreshCount != 1 || modelsChecks != 1 {
+	if refreshCount != 1 || modelsChecks != 2 {
 		mu.Unlock()
-		t.Fatalf("expected 1 refresh and 1 models check, got refreshes=%d models=%d", refreshCount, modelsChecks)
+		t.Fatalf("expected 1 refresh and 2 models checks (list + preflight), got refreshes=%d models=%d", refreshCount, modelsChecks)
 	}
 	for _, secret := range append([]string{"synthetic-rt-1", "synthetic-rt-2"}, issuedAccessTokens...) {
 		if strings.Contains(rotOut, secret) || strings.Contains(rotErr, secret) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -191,6 +192,7 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
 		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"},
+		Subscription:    siwc.Config{Model: siwc.DefaultModel},
 	}
 	var draft int64
 	ctx = execution.WithObserver(ctx, func(event execution.Event) error {
@@ -227,21 +229,30 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                  string
+		model                                                 string
+		omitModel                                             bool
 		publisherFailure                                      bool
 		sessionErr                                            error
 		invalidToken, expire, exhausted, changePolicy, cancel bool
 		wantStage                                             execution.Stage
 		wantReason                                            execution.Reason
+		wantHTTPStatus                                        int
 		wantAttempts, wantPublisher, wantSession              int
 	}{
 		{name: "expired", expire: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "exhausted", exhausted: true, wantStage: execution.Policy, wantReason: execution.AllowanceExhausted, wantAttempts: 1},
+		{name: "missing model in policy", omitModel: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
+		{name: "invalid model in policy", model: "bad model", wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
 		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
 		{name: "unsafe subscription store", sessionErr: siwc.ErrUnsafeStore, wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "renewal intent write refused before dispatch", sessionErr: siwc.ErrRotationStorage, wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revoked", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevokedAfterStorageFailure), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revocation unconfirmed", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevocationFailed), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
+		{name: "missing approved model", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindMissingModel, Model: "gpt-6.2-sol", Status: 200, Cause: siwc.ErrModelNotAvailable}), wantStage: execution.Subscription, wantReason: execution.EligibilityFailed, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog provider HTTP 503", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindHTTPFailure, Model: "gpt-6.2-sol", Status: 503, Code: "service_unavailable", Cause: siwc.ErrModelCatalogHTTP}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogHTTPFailed, wantHTTPStatus: 503, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog malformed", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindMalformed, Model: "gpt-6.2-sol", Status: 200, Code: "invalid_model_catalog", Cause: siwc.ErrModelCatalogMalformed}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogMalformed, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog network failure", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindNetwork, Model: "gpt-6.2-sol", Code: "network_error", Cause: siwc.ErrModelCatalogNetwork}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogNetworkFailed, wantPublisher: 1, wantSession: 1},
 		{name: "invalid access token", invalidToken: true, wantStage: execution.Subscription, wantReason: execution.SessionInvalid, wantPublisher: 1, wantSession: 1},
 		{name: "policy changed during preflight", changePolicy: true, wantStage: execution.Admission, wantReason: execution.PolicyUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "cancel before reservation", cancel: true, wantStage: execution.Admission, wantReason: execution.Canceled, wantPublisher: 1, wantSession: 1},
@@ -301,6 +312,10 @@ done
 			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			model := tc.model
+			if model == "" && !tc.omitModel {
+				model = siwc.DefaultModel
+			}
 			p := standingPolicy{
 				ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
@@ -308,6 +323,7 @@ done
 				InstallationID: 3,
 				AppKeyDir:      filepath.Join(dir, "github-app"), Publisher: path,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))), AllowedPaths: []string{"README.md"},
+				Subscription: siwc.Config{Model: model},
 			}
 			if tc.expire {
 				p.ExpiresAt = time.Now().Add(-time.Minute)
@@ -366,7 +382,7 @@ done
 			}
 			n, _ := countAttempts(dir)
 			calls, _ := os.ReadFile(seen)
-			if firstFailure.Stage != tc.wantStage || firstFailure.Reason != tc.wantReason || n != tc.wantAttempts ||
+			if firstFailure.Stage != tc.wantStage || firstFailure.Reason != tc.wantReason || firstFailure.HTTPStatus != tc.wantHTTPStatus || n != tc.wantAttempts ||
 				strings.Count(string(calls), "verify") != tc.wantPublisher || sessionCalls != tc.wantSession {
 				t.Fatalf("stage or side effects: events %v, attempts %d, publisher %q, SIWC %d", events, n, calls, sessionCalls)
 			}
@@ -466,6 +482,7 @@ done
 		Subscription: siwc.Config{
 			Registration: regPath,
 			StoreDir:     storeDir,
+			Model:        siwc.DefaultModel,
 		},
 	}
 
@@ -613,6 +630,7 @@ done
 				AppKeyDir: filepath.Join(dir, "github-app"), Publisher: pubPath,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))),
 				AllowedPaths:    []string{"README.md"},
+				Subscription:    siwc.Config{Model: siwc.DefaultModel},
 			}
 			session := func(context.Context, string) (string, error) {
 				payload := fmt.Sprintf(`{"iss":"https://auth.openai.com","aud":"https://api.openai.com/v1","client_id":"oaiapp_fixture","scope":"chatgpt.tokens.use.direct resource.invoke","exp":%d}`, time.Now().Add(time.Hour).Unix())
@@ -639,5 +657,45 @@ done
 				t.Fatalf("resolve-default-branch calls=%d want=%d:\n%s", got, tc.wantResolveCalls, calls)
 			}
 		})
+	}
+}
+
+func TestSubscriptionModelsOutputFormatting(t *testing.T) {
+	var buf bytes.Buffer
+	models := []siwc.Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "custom-model", DisplayName: "Custom Model"},
+	}
+	if err := writeSubscriptionModels(&buf, "gpt-6.2-sol", models); err != nil {
+		t.Fatal(err)
+	}
+	var got subscriptionModelsOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, buf.String())
+	}
+	if got.ConfiguredModel != "gpt-6.2-sol" || got.ConfiguredModelAvailable == nil || !*got.ConfiguredModelAvailable ||
+		len(got.Models) != 2 || got.Models[0].Slug != "gpt-6.2-sol" || got.Models[0].DisplayName != "GPT-6.2 Sol" {
+		t.Fatalf("unexpected formatted models output: %+v", got)
+	}
+
+	buf.Reset()
+	if err := writeSubscriptionModels(&buf, "gpt-6.1-sol", models); err != nil {
+		t.Fatal(err)
+	}
+	got = subscriptionModelsOutput{}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ConfiguredModel != "gpt-6.1-sol" || got.ConfiguredModelAvailable == nil || *got.ConfiguredModelAvailable {
+		t.Fatalf("expected unavailable configured model to report false: %+v", got)
+	}
+
+	// Empty catalog with no configured model encodes [] (never null) and omits configured fields.
+	buf.Reset()
+	if err := writeSubscriptionModels(&buf, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"models": []`) || strings.Contains(buf.String(), "configured_model") {
+		t.Fatalf("unexpected empty catalog JSON:\n%s", buf.String())
 	}
 }

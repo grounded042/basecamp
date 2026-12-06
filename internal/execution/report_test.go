@@ -28,9 +28,13 @@ func TestReportUsesOnlyAllowlistedFields(t *testing.T) {
 		{Stage: legacyProtection, Outcome: Passed},
 		{Stage: legacyProtection, Outcome: Failed, Reason: legacyProtectionFailed},
 		{Stage: Base, Outcome: Failed, Reason: legacyBaseFailed},
+		{Stage: Subscription, Outcome: Failed, Reason: EligibilityFailed},
+		{Stage: Subscription, Outcome: Failed, Reason: ModelCatalogHTTPFailed, HTTPStatus: 503},
+		{Stage: Subscription, Outcome: Failed, Reason: ModelCatalogMalformed},
+		{Stage: Subscription, Outcome: Failed, Reason: ModelCatalogNetworkFailed},
 	} {
 		if !historical.Valid() {
-			t.Fatalf("rejected historical publishing event in version 1 snapshot: %+v", historical)
+			t.Fatalf("rejected valid execution event: %+v", historical)
 		}
 	}
 }

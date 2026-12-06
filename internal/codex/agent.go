@@ -101,7 +101,10 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	var key, modelAddr string
 	var checkResult func() error
 	if a.subscription != nil {
-		model, provider = subscriptionModel, subscriptionProvider
+		if err := validateSubscriptionModel(a.subscription.model); err != nil {
+			return nil, err
+		}
+		model, provider = a.subscription.model, subscriptionProvider
 		gate, baseURL, closeGate, err := a.subscription.startInference(safeCtx)
 		if err != nil {
 			return nil, err

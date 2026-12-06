@@ -24,12 +24,13 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
 	DefaultIssuer   = "https://auth.openai.com"
 	DefaultResource = "https://api.openai.com/v1"
-	DefaultModel    = "gpt-6.1-sol"
+	DefaultModel    = "gpt-6.2-sol"
 	DefaultAppName  = "basecamp"
 	CallbackPath    = "/auth/callback"
 	CompletePath    = "/auth/complete"
@@ -56,8 +57,10 @@ const (
 var (
 	requiredScopes    = []string{"chatgpt.tokens.use.direct", "resource.invoke"}
 	safeIDPattern     = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.:[\]-]*$`)
+	modelSlugPattern  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$`)
 	callbackClientPat = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,200}$`)
 	providerReqIDPat  = regexp.MustCompile(`^req_[a-zA-Z0-9_-]{1,96}$`)
+	errBodyTooLarge   = errors.New("response body exceeded bounded limit")
 
 	permanentRefreshCodes = map[string]bool{
 		"invalid_grant":             true,
@@ -199,8 +202,28 @@ type SessionRecord struct {
 
 // Model is a listed model returned by GET /v1/models.
 type Model struct {
-	Slug        string
-	DisplayName string
+	Slug        string `json:"slug"`
+	DisplayName string `json:"display_name"`
+}
+
+// ValidateModelSlug verifies that slug is a bounded, safe SIWC model identifier.
+func ValidateModelSlug(slug string) error {
+	if !modelSlugPattern.MatchString(slug) {
+		return errors.New("invalid subscription model identifier")
+	}
+	return nil
+}
+
+func validDisplayName(s string) bool {
+	if strings.TrimSpace(s) == "" || len(s) > 200 || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return false
+		}
+	}
+	return true
 }
 
 // AuthorizeOptions configures a single OAuth 2.0 + PKCE + OIDC sign-in attempt.
@@ -414,7 +437,7 @@ func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
-		return nil, errors.New("response body exceeded bounded limit")
+		return nil, errBodyTooLarge
 	}
 	return data, nil
 }
@@ -1387,8 +1410,21 @@ func (c *Client) ListModels(ctx context.Context, accessToken string) ([]Model, e
 	}
 	defer resp.Body.Close()
 
+	reqID := safeIdentifier(resp.Header.Get("X-Request-Id"), 160)
 	body, err := readBoundedBody(resp.Body, maxProtocolBody)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return nil, parseAPIError(nil, resp.StatusCode, resp.Header.Get("X-Request-Id"))
+			}
+			return nil, &ProtocolError{
+				Code:      "invalid_model_catalog",
+				Status:    resp.StatusCode,
+				Retryable: true,
+				RequestID: reqID,
+				Message:   "OpenAI returned an oversized model catalog",
+			}
+		}
 		return nil, classifyReadError(ctx, err)
 	}
 	var parsed any
@@ -1407,15 +1443,27 @@ func (c *Client) ListModels(ctx context.Context, accessToken string) ([]Model, e
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(body, &catalog); err != nil || catalog.Models == nil {
-		return nil, &ProtocolError{Code: "invalid_model_catalog", Status: resp.StatusCode, Retryable: true, Message: "OpenAI returned an unexpected model catalog"}
+		return nil, &ProtocolError{
+			Code:      "invalid_model_catalog",
+			Status:    resp.StatusCode,
+			Retryable: true,
+			RequestID: reqID,
+			Message:   "OpenAI returned an unexpected model catalog",
+		}
 	}
 	out := make([]Model, 0, len(*catalog.Models))
 	for _, m := range *catalog.Models {
 		if m.Visibility != "list" {
 			continue
 		}
-		if strings.TrimSpace(m.Slug) == "" || len(m.Slug) > 200 || strings.TrimSpace(m.DisplayName) == "" || len(m.DisplayName) > 200 {
-			return nil, &ProtocolError{Code: "invalid_model_catalog", Status: resp.StatusCode, Retryable: true, Message: "OpenAI returned an incomplete model listing"}
+		if ValidateModelSlug(m.Slug) != nil || !validDisplayName(m.DisplayName) {
+			return nil, &ProtocolError{
+				Code:      "invalid_model_catalog",
+				Status:    resp.StatusCode,
+				Retryable: true,
+				RequestID: reqID,
+				Message:   "OpenAI returned an incomplete model listing",
+			}
 		}
 		out = append(out, Model{Slug: m.Slug, DisplayName: m.DisplayName})
 	}

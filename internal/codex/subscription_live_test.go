@@ -63,7 +63,8 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	}
 	req := job.Request{Task: "Run a small synthetic subscription job.", Source: source}
 
-	fixture := &fixture{key: accessToken, model: subscriptionModel, workspace: remotewire.Workspace, canary: hostCanary}
+	const testModel = "gpt-6.2-sol"
+	fixture := &fixture{key: accessToken, model: testModel, workspace: remotewire.Workspace, canary: hostCanary}
 	var hits, revokedHits atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != inferencePath || r.Header.Get("Authorization") != "Bearer "+accessToken ||
@@ -95,7 +96,7 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	defer upstream.Close()
 
 	var audit strings.Builder
-	agent, err := NewSubscription(binary, strings.NewReader(accessToken), &audit)
+	agent, err := NewSubscription(binary, testModel, strings.NewReader(accessToken), &audit)
 	if err != nil {
 		t.Fatal(err)
 	}

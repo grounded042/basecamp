@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/siwc"
 )
 
 func TestControlStandingGrantAndLedger(t *testing.T) {
@@ -21,7 +22,11 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	policy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1", ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	policy := standingPolicy{
+		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1",
+		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true,
+		Subscription: siwc.Config{Model: siwc.DefaultModel},
+	}
 	data, err := json.Marshal(policy)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +46,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 	r := projectRunner{dir: grants}
 	p, err := r.Profile("demo", "")
-	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 || p.RepositoryID != 7 || p.TargetBranch != "release/v1" {
+	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 || p.RepositoryID != 7 || p.TargetBranch != "release/v1" || p.Model != siwc.DefaultModel {
 		t.Fatalf("disabled standing project displayed unexpected allowances: %+v %v", p, err)
 	}
 	r.allowStanding = true
@@ -68,6 +73,8 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 
 	// Standing policy without explicit target_branch must not assume "main".
+	// Standing policy without explicit subscription.model still loads cleanly (preserving
+	// existing durable registrations) while failing closed with Allowed=false.
 	defaultPolicy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
 	defaultData, err := json.Marshal(defaultPolicy)
 	if err != nil {
@@ -85,8 +92,8 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	dp, err := r.Profile("default-branch", "")
-	if err != nil || dp.TargetBranch != "" {
-		t.Fatalf("standing profile without explicit target_branch must not assume main: profile=%+v err=%v", dp, err)
+	if err != nil || dp.TargetBranch != "" || dp.Model != "" || dp.Allowed {
+		t.Fatalf("standing profile without explicit target_branch/model must not assume main or allow standing: profile=%+v err=%v", dp, err)
 	}
 }
 

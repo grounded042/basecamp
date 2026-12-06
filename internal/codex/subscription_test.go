@@ -31,23 +31,108 @@ func syntheticPlanToken(changes map[string]any) string {
 
 func TestPlanTokenPreflight(t *testing.T) {
 	for _, tc := range []struct {
-		name, token string
-		allow       bool
+		name, model, token string
+		allow              bool
 	}{
-		{"synthetic", syntheticPlanToken(nil), true},
-		{"no token", "", false}, {"API key", "sk-synthetic", false},
-		{"legacy audience", syntheticPlanToken(map[string]any{"aud": "codex"}), false},
-		{"issuer", syntheticPlanToken(map[string]any{"iss": "https://other.invalid"}), false},
-		{"scope", syntheticPlanToken(map[string]any{"scope": "resource.invoke"}), false},
-		{"client", syntheticPlanToken(map[string]any{"client_id": "dynamic_agent_client"}), false},
-		{"expired", syntheticPlanToken(map[string]any{"exp": time.Now().Unix()}), false},
-		{"short-lived", syntheticPlanToken(map[string]any{"exp": time.Now().Add(time.Minute).Unix()}), false},
-		{"oversized", strings.Repeat("A", 9000), false},
+		{"synthetic", "gpt-6.2-sol", syntheticPlanToken(nil), true},
+		{"custom approved model", "custom-sol-2026.1", syntheticPlanToken(nil), true},
+		{"empty model", "", syntheticPlanToken(nil), false},
+		{"model with whitespace", "gpt-6.2 sol", syntheticPlanToken(nil), false},
+		{"model with quotes", `gpt-6.2"sol`, syntheticPlanToken(nil), false},
+		{"model with control char", "gpt-6.2\nsol", syntheticPlanToken(nil), false},
+		{"no token", "gpt-6.2-sol", "", false},
+		{"API key", "gpt-6.2-sol", "sk-synthetic", false},
+		{"legacy audience", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"aud": "codex"}), false},
+		{"issuer", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"iss": "https://other.invalid"}), false},
+		{"scope", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"scope": "resource.invoke"}), false},
+		{"client", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"client_id": "dynamic_agent_client"}), false},
+		{"expired", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"exp": time.Now().Unix()}), false},
+		{"short-lived", "gpt-6.2-sol", syntheticPlanToken(map[string]any{"exp": time.Now().Add(time.Minute).Unix()}), false},
+		{"oversized", "gpt-6.2-sol", strings.Repeat("A", 9000), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			agent, err := NewSubscription("/reviewed/bin/codex", strings.NewReader(tc.token), nil)
+			agent, err := NewSubscription("/reviewed/bin/codex", tc.model, strings.NewReader(tc.token), nil)
 			if (err == nil) != tc.allow || (agent.subscription != nil) != tc.allow {
 				t.Fatal("unexpected SIWC credential classification")
+			}
+			if tc.allow && agent.subscription.model != tc.model {
+				t.Fatalf("subscription model=%q want=%q", agent.subscription.model, tc.model)
+			}
+		})
+	}
+}
+
+func TestSubscriptionModelConsistency(t *testing.T) {
+	for _, model := range []string{"gpt-6.2-sol", "custom-approved-model"} {
+		t.Run(model, func(t *testing.T) {
+			agent, err := NewSubscription("/reviewed/bin/codex", model, strings.NewReader(syntheticPlanToken(nil)), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := t.TempDir()
+			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability"); err != nil {
+				t.Fatal(err)
+			}
+
+			configBytes, err := os.ReadFile(filepath.Join(home, "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			configText := string(configBytes)
+			if !strings.Contains(configText, `model = "`+model+`"`) {
+				t.Fatalf("config.toml did not bind configured model %q:\n%s", model, configText)
+			}
+			if strings.Contains(configText, "gpt-6.1-sol") {
+				t.Fatalf("config.toml still contains hardcoded legacy model:\n%s", configText)
+			}
+
+			catalogBytes, err := os.ReadFile(filepath.Join(home, "models.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(catalogBytes), "gpt-6.1-sol") {
+				t.Fatalf("models.json still contains hardcoded legacy model:\n%s", catalogBytes)
+			}
+			var parsed struct {
+				Models []struct {
+					Slug                  string `json:"slug"`
+					DisplayName           string `json:"display_name"`
+					ToolMode              string `json:"tool_mode"`
+					UseResponsesLite      bool   `json:"use_responses_lite"`
+					ApplyPatchToolType    string `json:"apply_patch_tool_type"`
+					ShellType             string `json:"shell_type"`
+					DefaultReasoningLevel string `json:"default_reasoning_level"`
+				} `json:"models"`
+			}
+			if err := json.Unmarshal(catalogBytes, &parsed); err != nil || len(parsed.Models) != 1 {
+				t.Fatalf("invalid models.json: err=%v raw=%s", err, catalogBytes)
+			}
+			entry := parsed.Models[0]
+			if entry.Slug != model || entry.DisplayName != model || entry.ToolMode != "direct" ||
+				!entry.UseResponsesLite || entry.ApplyPatchToolType != "freeform" ||
+				entry.ShellType != "shell_command" || entry.DefaultReasoningLevel != "low" {
+				t.Fatalf("unexpected models.json entry: %+v", entry)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			gate, _, closeGate, err := agent.subscription.startInference(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeGate()
+			if gate.model != model {
+				t.Fatalf("inference guard model=%q want=%q", gate.model, model)
+			}
+			allowedBody := strings.Replace(requestBody, "reviewed", model, 1)
+			if _, err := gate.prepareRequest([]byte(allowedBody)); err != nil {
+				t.Fatalf("inference guard rejected configured model %q: %v", model, err)
+			}
+			for _, wrong := range []string{"gpt-6.1-sol", "other-model"} {
+				rejectedBody := strings.Replace(requestBody, "reviewed", wrong, 1)
+				if _, err := gate.prepareRequest([]byte(rejectedBody)); err == nil {
+					t.Fatalf("inference guard accepted mismatched model %q when configured for %q", wrong, model)
+				}
 			}
 		})
 	}
@@ -106,20 +191,47 @@ func TestLiveSubscriptionHost(t *testing.T) {
 	if err := checkVersion(ctx, binary, home, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&subscription{}).writeProfile(home, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability"); err != nil {
-		t.Fatal(err)
-	}
-	app, err := startRPC(hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, binary),
-		binary, "app-server", "--listen", "stdio://"), home, ""))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer app.close()
-	if err := initialize(ctx, app); err != nil {
-		t.Fatal(err)
-	}
-	if err := app.call(ctx, "fs/readFile", map[string]string{"path": outsideCanary}, nil); err == nil {
-		t.Fatal("app-server exposed a host filesystem RPC")
+	for _, wantModel := range []string{"gpt-6.2-sol", "basecamp-custom-sol"} {
+		modelHome := privateTemp(t)
+		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability"); err != nil {
+			t.Fatal(err)
+		}
+		app, err := startRPC(hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),
+			binary, "app-server", "--listen", "stdio://"), modelHome, ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := initialize(ctx, app); err != nil {
+			app.close()
+			t.Fatal(err)
+		}
+		var listed struct {
+			Data []struct {
+				ID                     string `json:"id"`
+				Model                  string `json:"model"`
+				DefaultReasoningEffort string `json:"defaultReasoningEffort"`
+			} `json:"data"`
+		}
+		if err := app.call(ctx, "model/list", map[string]any{}, &listed); err != nil {
+			app.close()
+			t.Fatalf("model/list failed for %q: %v", wantModel, err)
+		}
+		found := false
+		for _, entry := range listed.Data {
+			if (entry.ID == wantModel || entry.Model == wantModel) && entry.DefaultReasoningEffort == "low" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			app.close()
+			t.Fatalf("pinned Codex 0.169.0 did not load catalog model %q: %+v", wantModel, listed.Data)
+		}
+		if err := app.call(ctx, "fs/readFile", map[string]string{"path": outsideCanary}, nil); err == nil {
+			app.close()
+			t.Fatal("app-server exposed a host filesystem RPC")
+		}
+		app.close()
 	}
 }
 
@@ -147,7 +259,8 @@ func TestLiveSubscriptionRedirect(t *testing.T) {
 		w.WriteHeader(http.StatusTemporaryRedirect)
 	}))
 	defer approved.Close()
-	s := subscription{target: approved.URL + inferencePath, accessToken: "synthetic", transport: approved.Client().Transport}
+	const testModel = "gpt-6.2-sol"
+	s := subscription{target: approved.URL + inferencePath, model: testModel, accessToken: "synthetic", transport: approved.Client().Transport}
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
 	gate, baseURL, closeGate, err := s.startInference(ctx)
@@ -155,7 +268,7 @@ func TestLiveSubscriptionRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer closeGate()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+inferencePath, strings.NewReader(strings.Replace(requestBody, "reviewed", subscriptionModel, 1)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+inferencePath, strings.NewReader(strings.Replace(requestBody, "reviewed", testModel, 1)))
 	if err != nil {
 		t.Fatal(err)
 	}

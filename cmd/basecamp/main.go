@@ -17,6 +17,7 @@ import (
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/publish"
+	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
@@ -76,6 +77,7 @@ func run(ctx context.Context, args []string) error {
 	task := flags.String("task", "", "task text")
 	agentName := flags.String("agent", "mock", "agent (mock, codex-synthetic, or codex-subscription preview)")
 	codexBin := flags.String("codex-bin", "", "absolute path to the reviewed Codex native executable for subscription mode")
+	modelFlag := flags.String("model", "", "approved subscription model identifier for codex-subscription mode (defaults to "+siwc.DefaultModel+")")
 	included := flags.Bool("confirm-included-usage", false, "attest that the supervised ChatGPT trial has included allowance and automatic purchases are off")
 	image := flags.String("image", "", "reviewed offline job image")
 	digest := flags.String("image-sha256", "", "reviewed SHA-256 of the job image")
@@ -89,11 +91,19 @@ func run(ctx context.Context, args []string) error {
 	if err := diskio.ValidateTask(*task); err != nil {
 		return err
 	}
+	var selectedModel string
 	if *agentName == "codex-subscription" {
+		selectedModel = *modelFlag
+		if selectedModel == "" {
+			selectedModel = siwc.DefaultModel
+		}
+		if err := siwc.ValidateModelSlug(selectedModel); err != nil {
+			return err
+		}
 		if !filepath.IsAbs(*codexBin) || !*included || *timeout > codex.SubscriptionJobTimeout {
 			return errors.New("codex-subscription requires -codex-bin, -confirm-included-usage, a private stdin token pipe, and -timeout of at most 3m")
 		}
-	} else if *codexBin != "" || *included {
+	} else if *codexBin != "" || *included || *modelFlag != "" {
 		return errors.New("subscription authentication options require -agent codex-subscription")
 	}
 	if draft != nil {
@@ -135,7 +145,7 @@ func run(ctx context.Context, args []string) error {
 		if !localTokenInput(os.Stdin) {
 			return errors.New("subscription requires the app-issued access token on a private stdin pipe or Unix socket")
 		}
-		agent, err = codex.NewSubscription(*codexBin, os.Stdin, os.Stderr)
+		agent, err = codex.NewSubscription(*codexBin, selectedModel, os.Stdin, os.Stderr)
 		if err != nil {
 			return err
 		}

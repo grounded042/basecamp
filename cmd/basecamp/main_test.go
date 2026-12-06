@@ -47,3 +47,21 @@ func TestLocalTokenInput(t *testing.T) {
 		t.Fatalf("read the buffered synthetic token: %v", err)
 	}
 }
+
+func TestRunRejectsInvalidSubscriptionModelFlag(t *testing.T) {
+	if err := run(t.Context(), []string{
+		"run", "-agent", "mock", "-model", "gpt-6.2-sol",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected -model to be rejected for non-subscription agent")
+	}
+	if err := run(t.Context(), []string{
+		"run", "-agent", "codex-subscription", "-codex-bin", "/usr/bin/false",
+		"-confirm-included-usage", "-timeout", "1m", "-model", "bad model",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected invalid -model to be rejected for codex-subscription")
+	}
+}

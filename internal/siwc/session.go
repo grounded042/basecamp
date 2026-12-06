@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -39,7 +40,95 @@ var (
 	ErrRenewalNotReady            = errors.New("subscription renewal is not yet eligible")
 	ErrRenewalFailed              = errors.New("subscription renewal failed; check authorization and enrollment")
 	ErrEligibility                = errors.New("could not verify subscription model eligibility")
+	ErrModelNotAvailable          = errors.New("approved subscription model is not listed in the account model catalog")
+	ErrModelCatalogHTTP           = errors.New("OpenAI model catalog request failed")
+	ErrModelCatalogMalformed      = errors.New("OpenAI returned a malformed model catalog")
+	ErrModelCatalogNetwork        = errors.New("network failure while querying OpenAI model catalog")
 )
+
+const (
+	ModelCatalogKindMissingModel = "missing_model"
+	ModelCatalogKindHTTPFailure  = "http_failure"
+	ModelCatalogKindMalformed    = "malformed_catalog"
+	ModelCatalogKindNetwork      = "network_failure"
+)
+
+// ModelCatalogError carries safe, credential-free classification metadata for
+// GET /v1/models and approved-model eligibility failures.
+type ModelCatalogError struct {
+	Kind        string
+	Model       string
+	Status      int
+	Code        string
+	RequestID   string
+	ListedCount int
+	Cause       error
+}
+
+func (e *ModelCatalogError) Error() string {
+	var b strings.Builder
+	switch e.Kind {
+	case ModelCatalogKindMissingModel:
+		if e.Model != "" {
+			fmt.Fprintf(&b, "approved subscription model %q is not listed in the account model catalog (%d listed)", e.Model, e.ListedCount)
+		} else {
+			fmt.Fprintf(&b, "approved subscription model is not listed in the account model catalog (%d listed)", e.ListedCount)
+		}
+	case ModelCatalogKindHTTPFailure:
+		fmt.Fprintf(&b, "OpenAI model catalog request failed with HTTP %d", e.Status)
+		if e.Code != "" {
+			fmt.Fprintf(&b, " (code %s)", e.Code)
+		}
+	case ModelCatalogKindMalformed:
+		if e.Status > 0 {
+			fmt.Fprintf(&b, "OpenAI returned a malformed model catalog (HTTP %d)", e.Status)
+		} else {
+			b.WriteString("OpenAI returned a malformed model catalog")
+		}
+	case ModelCatalogKindNetwork:
+		b.WriteString("network failure while querying OpenAI model catalog")
+	default:
+		b.WriteString("could not verify subscription model catalog")
+	}
+	if e.RequestID != "" {
+		fmt.Fprintf(&b, " [request_id=%s]", e.RequestID)
+	}
+	return b.String()
+}
+
+func (e *ModelCatalogError) Unwrap() error { return e.Cause }
+
+func classifyModelCatalogError(err error, model string) *ModelCatalogError {
+	var pe *ProtocolError
+	if errors.As(err, &pe) {
+		switch {
+		case pe.Code == "invalid_model_catalog":
+			return &ModelCatalogError{
+				Kind:      ModelCatalogKindMalformed,
+				Model:     model,
+				Status:    pe.Status,
+				Code:      pe.Code,
+				RequestID: pe.RequestID,
+				Cause:     ErrModelCatalogMalformed,
+			}
+		case pe.Status > 0:
+			return &ModelCatalogError{
+				Kind:      ModelCatalogKindHTTPFailure,
+				Model:     model,
+				Status:    pe.Status,
+				Code:      pe.Code,
+				RequestID: pe.RequestID,
+				Cause:     ErrModelCatalogHTTP,
+			}
+		}
+	}
+	return &ModelCatalogError{
+		Kind:  ModelCatalogKindNetwork,
+		Model: model,
+		Code:  "network_error",
+		Cause: ErrModelCatalogNetwork,
+	}
+}
 
 var (
 	hostIDPattern   = regexp.MustCompile(`^urn:uuid:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$`)
@@ -49,10 +138,22 @@ var (
 type Config struct {
 	Registration string                              `json:"registration"`
 	StoreDir     string                              `json:"store_dir,omitempty"`
+	Model        string                              `json:"model,omitempty"`
 	Authorize    func(context.Context, string) error `json:"-"`
 
 	client *Client
 	hooks  *storeHooks
+}
+
+func (c Config) effectiveModel() (string, error) {
+	model := c.Model
+	if model == "" {
+		model = DefaultModel
+	}
+	if err := ValidateModelSlug(model); err != nil {
+		return "", err
+	}
+	return model, nil
 }
 
 type sessionStore interface {
@@ -75,6 +176,64 @@ func (c Config) effectiveClient() *Client {
 	return NewClient()
 }
 
+// ListModels fetches the account's listed SIWC model catalog using the existing
+// enrolled session and the same durable credential lifecycle as Action("access"),
+// without returning or exposing any credentials.
+func (c Config) ListModels(ctx context.Context) (_ []Model, err error) {
+	reg, store, rawRecord, err := c.openSession(ctx, false, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, store.close()) }()
+
+	client := c.effectiveClient()
+	_, models, err := c.fetchModelsWithSession(ctx, client, store, reg, rawRecord, "")
+	if err != nil {
+		return nil, err
+	}
+	return models, nil
+}
+
+func (c Config) openSession(ctx context.Context, createStore, allowCorruptRead bool) (RegistrationRecord, sessionStore, []byte, error) {
+	for _, name := range []string{c.Registration, c.StoreDir} {
+		if !filepath.IsAbs(name) || filepath.Clean(name) != name || strings.ContainsRune(name, 0) {
+			return RegistrationRecord{}, nil, nil, errors.New("standing SIWC requires clean absolute paths to the registration and store directory")
+		}
+	}
+	owner, err := currentOwner()
+	if err != nil {
+		return RegistrationRecord{}, nil, nil, err
+	}
+	if c.hooks != nil && c.hooks.owner != nil {
+		owner = *c.hooks.owner
+	}
+	reg, err := readRegistration(c.Registration, owner)
+	if err != nil {
+		return RegistrationRecord{}, nil, nil, err
+	}
+
+	store, err := openStore(ctx, c.StoreDir, createStore, c.hooks)
+	if err != nil {
+		return RegistrationRecord{}, nil, nil, err
+	}
+
+	rawRecord, err := store.read()
+	if err != nil {
+		if allowCorruptRead {
+			// Allow revoke to clean up a truncated/corrupted local credential file
+			// while warning that remote revocation could not be confirmed.
+			rmErr := store.remove()
+			closeErr := store.close()
+			if rmErr != nil {
+				return RegistrationRecord{}, nil, nil, errors.Join(err, rmErr, closeErr)
+			}
+			return RegistrationRecord{}, nil, nil, errors.Join(ErrRevocationUnconfirmed, errors.New("cleared unreadable local session file, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings"), closeErr)
+		}
+		return RegistrationRecord{}, nil, nil, errors.Join(err, store.close())
+	}
+	return reg, store, rawRecord, nil
+}
+
 func (c Config) Action(ctx context.Context, action string) (_ string, err error) {
 	if action != "enroll" && action != "access" && action != "revoke" {
 		return "", errors.New("unknown standing SIWC operation")
@@ -82,41 +241,18 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 	if action == "enroll" && c.Authorize == nil {
 		return "", errors.New("standing SIWC enrollment requires an owner browser authorization handoff")
 	}
-	for _, name := range []string{c.Registration, c.StoreDir} {
-		if !filepath.IsAbs(name) || filepath.Clean(name) != name || strings.ContainsRune(name, 0) {
-			return "", errors.New("standing SIWC requires clean absolute paths to the registration and store directory")
+	var approvedModel string
+	if action == "access" {
+		approvedModel, err = c.effectiveModel()
+		if err != nil {
+			return "", errors.Join(ErrEligibility, err)
 		}
 	}
-	owner, err := currentOwner()
-	if err != nil {
-		return "", err
-	}
-	if c.hooks != nil && c.hooks.owner != nil {
-		owner = *c.hooks.owner
-	}
-	reg, err := readRegistration(c.Registration, owner)
-	if err != nil {
-		return "", err
-	}
-
-	store, err := openStore(ctx, c.StoreDir, action == "enroll", c.hooks)
+	reg, store, rawRecord, err := c.openSession(ctx, action == "enroll", action == "revoke")
 	if err != nil {
 		return "", err
 	}
 	defer func() { err = errors.Join(err, store.close()) }()
-
-	rawRecord, err := store.read()
-	if err != nil {
-		if action == "revoke" {
-			// Allow revoke to clean up a truncated/corrupted local credential file
-			// while warning that remote revocation could not be confirmed.
-			if rmErr := store.remove(); rmErr != nil {
-				return "", errors.Join(err, rmErr)
-			}
-			return "", errors.Join(ErrRevocationUnconfirmed, errors.New("cleared unreadable local session file, but remote revocation could not be confirmed; verify Basecamp is disconnected in ChatGPT Settings"))
-		}
-		return "", err
-	}
 
 	client := c.effectiveClient()
 
@@ -124,7 +260,8 @@ func (c Config) Action(ctx context.Context, action string) (_ string, err error)
 	case "enroll":
 		return "", c.actionEnroll(ctx, client, store, reg, rawRecord)
 	case "access":
-		return c.actionAccess(ctx, client, store, reg, rawRecord)
+		accessToken, _, err := c.fetchModelsWithSession(ctx, client, store, reg, rawRecord, approvedModel)
+		return accessToken, err
 	case "revoke":
 		return "", c.actionRevoke(ctx, client, store, reg, rawRecord)
 	default:
@@ -222,14 +359,14 @@ func (c Config) revokeRejectedEnroll(client *Client, store sessionStore, issued 
 	return errors.Join(ErrRevocationUnconfirmed, ErrRevocationFailed, cause, cleanupErr)
 }
 
-func (c Config) actionAccess(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte) (string, error) {
+func (c Config) fetchModelsWithSession(ctx context.Context, client *Client, store sessionStore, reg RegistrationRecord, rawRecord []byte, requireModel string) (string, []Model, error) {
 	if len(rawRecord) == 0 || string(rawRecord) == enrollmentProbe {
-		return "", ErrSessionMissing
+		return "", nil, ErrSessionMissing
 	}
 
 	var rec SessionRecord
 	if err := json.Unmarshal(rawRecord, &rec); err != nil {
-		return "", ErrSessionInvalid
+		return "", nil, ErrSessionInvalid
 	}
 
 	accessCtx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -237,20 +374,20 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 
 	switch rec.Status {
 	case StatusReauthRequired:
-		return "", ErrRenewalFailed
+		return "", nil, ErrRenewalFailed
 
 	case StatusRefreshInProgress:
 		// A previous process recorded refresh intent and did not durably record
 		// a replacement. Never blindly retry a potentially consumed refresh token.
 		cleanupErr := store.writeMarker(reasonRefreshInterrupted, false)
-		return "", errors.Join(ErrRenewalFailed, cleanupErr)
+		return "", nil, errors.Join(ErrRenewalFailed, cleanupErr)
 
 	case StatusRevocationInProgress:
 		// A previous process durably invalidated local credentials for explicit
 		// revocation and terminated before recording the outcome. Never reuse
 		// credentials or claim remote revocation.
 		cleanupErr := store.writeMarker(reasonRevocationInterrupted, false)
-		return "", errors.Join(ErrRenewalFailed, cleanupErr)
+		return "", nil, errors.Join(ErrRenewalFailed, cleanupErr)
 
 	case StatusAccessCheckInProgress:
 		// A previous process durably stripped the access token and recorded its
@@ -258,17 +395,17 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 		// suffered post-rejection storage failures. Never reuse the checked
 		// access token; recover cleanly through a durable refresh transaction.
 		if !usableAccessCheckSession(&rec, reg) {
-			return "", ErrSessionInvalid
+			return "", nil, ErrSessionInvalid
 		}
 		nextRec, err := c.beginRefresh(accessCtx, client, store, reg, &rec)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		rec = *nextRec
 
 	case StatusConnected:
 		if !usableConnectedSession(&rec, reg) {
-			return "", ErrSessionInvalid
+			return "", nil, ErrSessionInvalid
 		}
 		nowMs := client.currentTime().UnixMilli()
 		minLifeMs := minimumAccessLifetime.Milliseconds()
@@ -278,7 +415,7 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 		if needsRefresh {
 			nextRec, err := c.beginRefresh(accessCtx, client, store, reg, &rec)
 			if err != nil {
-				return "", err
+				return "", nil, err
 			}
 			rec = *nextRec
 		}
@@ -287,13 +424,13 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 		// Fall through to verify and promote the durably checkpointed replacement.
 
 	default:
-		return "", ErrSessionInvalid
+		return "", nil, ErrSessionInvalid
 	}
 
 	if rec.Status == StatusReplacementPendingVerification {
 		promoted, err := c.verifyReplacement(accessCtx, client, store, reg, &rec)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		nowMs := client.currentTime().UnixMilli()
 		minLifeMs := minimumAccessLifetime.Milliseconds()
@@ -311,12 +448,12 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 			}
 			encoded, encErr := encodeSessionRecord(&toPersist, reg)
 			if encErr != nil {
-				return "", errors.Join(ErrRotationStorage, encErr)
+				return "", nil, errors.Join(ErrRotationStorage, encErr)
 			}
 			if writeErr := store.write(encoded); writeErr != nil {
-				return "", errors.Join(ErrRotationStorage, writeErr)
+				return "", nil, errors.Join(ErrRotationStorage, writeErr)
 			}
-			return "", ErrSessionInvalid
+			return "", nil, ErrSessionInvalid
 		}
 		rec = *promoted
 	}
@@ -325,12 +462,12 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 	minLifeMs := minimumAccessLifetime.Milliseconds()
 	accessToken := rec.Credentials.AccessToken
 	if accessToken == "" || rec.Credentials.ExpiresAt <= nowMs+minLifeMs {
-		return "", ErrSessionInvalid
+		return "", nil, ErrSessionInvalid
 	}
 	if rec.RejectedAccessSHA256 != "" && sha256Hex(accessToken) == rec.RejectedAccessSHA256 {
 		// Prevent repeated use of a previously rejected access token even if
 		// re-issued by a misbehaving server.
-		return "", ErrSessionInvalid
+		return "", nil, ErrSessionInvalid
 	}
 
 	// Establish durable safety state BEFORE calling /v1/models: strip the
@@ -354,13 +491,13 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 	}
 	checkingBytes, err := encodeSessionRecord(&checkingRec, reg)
 	if err != nil {
-		return "", errors.Join(ErrRotationStorage, err)
+		return "", nil, errors.Join(ErrRotationStorage, err)
 	}
 	if err := store.write(checkingBytes); err != nil {
 		// Safety state could not be persisted before /v1/models: stop without
 		// dispatching the request (leaving any replacement_pending_verification
 		// checkpoint or connected record intact and unrevoked).
-		return "", errors.Join(ErrRotationStorage, err)
+		return "", nil, errors.Join(ErrRotationStorage, err)
 	}
 
 	models, err := client.ListModels(accessCtx, accessToken)
@@ -380,7 +517,7 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 			} else if writeErr := store.write(encoded); writeErr != nil {
 				cleanupErr = errors.Join(writeErr, store.failClosed(reasonCredentialRejected, false))
 			}
-			return "", errors.Join(ErrSessionInvalid, cleanupErr)
+			return "", nil, errors.Join(ErrSessionInvalid, cleanupErr)
 		}
 		// Only restore the checked access token when the provider returned a
 		// definitive non-rejection HTTP status (e.g. 5xx, 429, or 200 catalog
@@ -392,25 +529,39 @@ func (c Config) actionAccess(ctx context.Context, client *Client, store sessionS
 				_ = store.write(restoredBytes)
 			}
 		}
-		return "", errors.Join(ErrEligibility, ctx.Err())
+		catalogErr := classifyModelCatalogError(err, requireModel)
+		if requireModel != "" {
+			return "", nil, errors.Join(ErrEligibility, catalogErr, ctx.Err())
+		}
+		return "", nil, errors.Join(catalogErr, ctx.Err())
 	}
-	if !slices.ContainsFunc(models, func(m Model) bool { return m.Slug == DefaultModel }) {
+	if requireModel != "" && !slices.ContainsFunc(models, func(m Model) bool { return m.Slug == requireModel }) {
 		if restoredBytes, encErr := encodeSessionRecord(&rec, reg); encErr == nil {
 			_ = store.write(restoredBytes)
 		}
-		return "", ErrEligibility
+		missingErr := &ModelCatalogError{
+			Kind:        ModelCatalogKindMissingModel,
+			Model:       requireModel,
+			Status:      http.StatusOK,
+			ListedCount: len(models),
+			Cause:       ErrModelNotAvailable,
+		}
+		return "", nil, errors.Join(ErrEligibility, missingErr)
 	}
 	connectedBytes, err := encodeSessionRecord(&rec, reg)
 	if err != nil {
-		return "", errors.Join(ErrRotationStorage, err)
+		return "", nil, errors.Join(ErrRotationStorage, err)
 	}
 	if err := store.write(connectedBytes); err != nil {
 		// Refuse to release the access token until connected state is durably
 		// restored; access_check_in_progress remains on disk with the refresh
 		// token intact for clean recovery without reauthorization.
-		return "", errors.Join(ErrRotationStorage, err)
+		return "", nil, errors.Join(ErrRotationStorage, err)
 	}
-	return accessToken, nil
+	if requireModel == "" {
+		return "", models, nil
+	}
+	return accessToken, models, nil
 }
 
 // beginRefresh executes steps 1-4 of a durable refresh transaction:

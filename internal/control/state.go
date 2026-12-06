@@ -40,6 +40,7 @@ type Profile struct {
 	Repository   string    `json:"repository,omitempty"`
 	RepositoryID int64     `json:"repository_id,omitempty"`
 	TargetBranch string    `json:"target_branch,omitempty"`
+	Model        string    `json:"model,omitempty"`
 	Allowed      bool      `json:"allowed"`
 	ExpiresAt    time.Time `json:"expires_at,omitzero"`
 	AttemptsUsed int       `json:"attempts_used"`

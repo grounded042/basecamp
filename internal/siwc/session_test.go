@@ -78,6 +78,7 @@ type syntheticProvider struct {
 	customRefreshExpiresS int64
 	customIDExpOffsetS    int64
 	onJWKS                func()
+	modelsHandler         func(http.ResponseWriter, *http.Request)
 }
 
 func newSyntheticProvider(t *testing.T, clientID, subject string) *syntheticProvider {
@@ -461,6 +462,13 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(authHdr, "Bearer ") {
 			sp.seenAccessTokens = append(sp.seenAccessTokens, strings.TrimPrefix(authHdr, "Bearer "))
 		}
+		if sp.modelsHandler != nil {
+			h := sp.modelsHandler
+			sp.mu.Unlock()
+			h(w, r)
+			sp.mu.Lock()
+			return
+		}
 		switch sp.modelsMode {
 		case "401":
 			w.WriteHeader(http.StatusUnauthorized)
@@ -484,7 +492,7 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"models": []map[string]any{
 				{"slug": "hidden-model", "display_name": "Hidden", "visibility": "hide"},
-				{"slug": DefaultModel, "display_name": "GPT-6.1 Sol", "visibility": "list"},
+				{"slug": DefaultModel, "display_name": "GPT-6.2 Sol", "visibility": "list"},
 			},
 		})
 	default:
@@ -1854,6 +1862,254 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 	if len(sp.seenAccessTokens) != 0 {
 		sp.mu.Unlock()
 		t.Fatalf("rejected access token was reused: %v", sp.seenAccessTokens)
+	}
+	sp.mu.Unlock()
+}
+
+func TestListModelsAndCatalogDiagnostics(t *testing.T) {
+	service := evalTempServiceDir(t)
+	now := time.Now().UTC()
+	sp := newSyntheticProvider(t, "oaiapp_models_diag", "acct-models-diag")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, sp.hostID, sp.clientID, sp.subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(service, "siwc")
+
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        "gpt-6.2-sol",
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(func() time.Time { return now }),
+	}
+
+	// Unenrolled store fails closed with ErrSessionMissing.
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrSessionMissing) {
+		t.Fatalf("expected ErrSessionMissing before enrollment, got %v", err)
+	}
+
+	// Enroll session.
+	if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	readStatus := func() SessionRecord {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec SessionRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	// 1. ListModels returns listed models (slug + display_name) in server order,
+	//    filters hidden entries, preserves connected state, and does not refresh.
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": []map[string]any{
+				{"slug": "hidden-internal", "display_name": "Hidden", "visibility": "hide"},
+				{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+				{"slug": "custom-model-2026", "display_name": "Custom 2026", "visibility": "list"},
+			},
+		})
+	}
+	sp.mu.Unlock()
+
+	models, err := cfg.ListModels(t.Context())
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	wantModels := []Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "custom-model-2026", DisplayName: "Custom 2026"},
+	}
+	if len(models) != len(wantModels) || models[0] != wantModels[0] || models[1] != wantModels[1] {
+		t.Fatalf("unexpected models: got %+v want %+v", models, wantModels)
+	}
+	if rec := readStatus(); rec.Status != StatusConnected || rec.Credentials == nil || rec.Credentials.AccessToken == "" {
+		t.Fatalf("expected connected record restored after ListModels, got %+v", rec)
+	}
+
+	// 2. Explicit configured model is honored consistently (custom model passes;
+	//    unavailable model fails closed without silently substituting listed models).
+	customCfg := cfg
+	customCfg.Model = "custom-model-2026"
+	if tok, err := customCfg.Action(t.Context(), "access"); err != nil || tok == "" {
+		t.Fatalf("expected custom configured model to pass eligibility, got tok=%q err=%v", tok, err)
+	}
+
+	missingCfg := cfg
+	missingCfg.Model = "gpt-6.1-sol"
+	if tok, err := missingCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) || !errors.Is(err, ErrModelNotAvailable) {
+		t.Fatalf("expected missing model to fail closed with ErrEligibility+ErrModelNotAvailable, got tok=%q err=%v", tok, err)
+	} else {
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMissingModel || mce.Model != "gpt-6.1-sol" || mce.ListedCount != 2 {
+			t.Fatalf("unexpected ModelCatalogError for missing model: %+v (%v)", mce, err)
+		}
+		if rec := readStatus(); rec.Status != StatusConnected {
+			t.Fatalf("expected connected session preserved on missing model, got %q", rec.Status)
+		}
+	}
+
+	// Hidden model with matching slug must NOT satisfy eligibility.
+	hiddenCfg := cfg
+	hiddenCfg.Model = "hidden-internal"
+	if tok, err := hiddenCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrModelNotAvailable) {
+		t.Fatalf("expected hidden model to fail closed with ErrModelNotAvailable, got tok=%q err=%v", tok, err)
+	}
+
+	// 3. Provider HTTP failure (503 with X-Request-Id and secret canary in message):
+	//    distinct ErrModelCatalogHTTP, restores connected session, leaks no body/token.
+	const secretCanary = "synthetic-raw-body-secret-canary"
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-Id", "req_synth_503")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    "service_unavailable",
+				"message": secretCanary,
+			},
+		})
+	}
+	sp.mu.Unlock()
+
+	recBefore := readStatus()
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"ListModels", func() error { _, err := cfg.ListModels(t.Context()); return err }},
+		{"Action(access)", func() error { _, err := cfg.Action(t.Context(), "access"); return err }},
+	} {
+		err := call.fn()
+		if !errors.Is(err, ErrModelCatalogHTTP) {
+			t.Fatalf("%s: expected ErrModelCatalogHTTP, got %v", call.name, err)
+		}
+		if call.name == "Action(access)" && !errors.Is(err, ErrEligibility) {
+			t.Fatalf("%s: expected ErrEligibility wrapper, got %v", call.name, err)
+		}
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindHTTPFailure || mce.Status != http.StatusServiceUnavailable || mce.RequestID != "req_synth_503" {
+			t.Fatalf("%s: unexpected ModelCatalogError: %+v (%v)", call.name, mce, err)
+		}
+		if strings.Contains(err.Error(), secretCanary) || strings.Contains(err.Error(), recBefore.Credentials.AccessToken) || strings.Contains(err.Error(), recBefore.Credentials.RefreshToken) {
+			t.Fatalf("%s: diagnostic leaked secret or raw response: %v", call.name, err)
+		}
+		if rec := readStatus(); rec.Status != StatusConnected {
+			t.Fatalf("%s: expected connected record restored after definitive HTTP 503, got %q", call.name, rec.Status)
+		}
+	}
+
+	// 4. Malformed catalog cases (invalid JSON, wrong schema, bad slug, control char
+	//    in display_name, oversized 200 body): all return ErrModelCatalogMalformed.
+	malformedCases := []struct {
+		name string
+		body string
+	}{
+		{"invalid JSON", "<html>not json " + secretCanary + "</html>"},
+		{"missing models key", `{"data":[{"id":"gpt-6.2-sol"}]}`},
+		{"null models", `{"models":null}`},
+		{"bad slug whitespace", `{"models":[{"slug":"gpt 6.2","display_name":"Bad","visibility":"list"}]}`},
+		{"control char display_name", "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"display_name\":\"Bad\\u001b[31m\",\"visibility\":\"list\"}]}"},
+		{"oversized 200 body", `{"models":[],"pad":"` + strings.Repeat("a", maxProtocolBody+64) + `"}`},
+	}
+	for _, mc := range malformedCases {
+		t.Run("malformed_"+mc.name, func(t *testing.T) {
+			sp.mu.Lock()
+			sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Request-Id", "req_synth_malformed")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(mc.body))
+			}
+			sp.mu.Unlock()
+
+			for _, err := range []error{
+				func() error { _, e := cfg.ListModels(t.Context()); return e }(),
+				func() error { _, e := cfg.Action(t.Context(), "access"); return e }(),
+			} {
+				if !errors.Is(err, ErrModelCatalogMalformed) {
+					t.Fatalf("expected ErrModelCatalogMalformed, got %v", err)
+				}
+				var mce *ModelCatalogError
+				if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMalformed || mce.Status != http.StatusOK {
+					t.Fatalf("unexpected ModelCatalogError: %+v (%v)", mce, err)
+				}
+				if strings.Contains(err.Error(), secretCanary) {
+					t.Fatalf("malformed diagnostic leaked raw response: %v", err)
+				}
+				if rec := readStatus(); rec.Status != StatusConnected {
+					t.Fatalf("expected connected record restored on malformed 200 catalog, got %q", rec.Status)
+				}
+			}
+		})
+	}
+
+	// 5. Network failure (dropped connection): returns ErrModelCatalogNetwork and
+	//    leaves access_check_in_progress on disk so the next ListModels refreshes cleanly.
+	sp.mu.Lock()
+	sp.modelsHandler = nil
+	sp.modelsMode = "lost-response"
+	refreshesBefore := sp.refreshCount
+	sp.mu.Unlock()
+
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrModelCatalogNetwork) {
+		t.Fatalf("expected ErrModelCatalogNetwork on dropped response, got %v", err)
+	} else {
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindNetwork {
+			t.Fatalf("unexpected ModelCatalogError for network failure: %+v (%v)", mce, err)
+		}
+	}
+	if rec := readStatus(); rec.Status != StatusAccessCheckInProgress {
+		t.Fatalf("expected access_check_in_progress after ambiguous network failure, got %q", rec.Status)
+	}
+
+	// Recovery via ListModels automatically runs durable refresh rotation.
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.mu.Unlock()
+	models, err = cfg.ListModels(t.Context())
+	if err != nil || len(models) != 1 || models[0].Slug != DefaultModel {
+		t.Fatalf("expected ListModels recovery after network failure, got models=%+v err=%v", models, err)
+	}
+	sp.mu.Lock()
+	if sp.refreshCount != refreshesBefore+1 {
+		sp.mu.Unlock()
+		t.Fatalf("expected 1 recovery refresh, got %d (before=%d)", sp.refreshCount, refreshesBefore)
+	}
+	sp.mu.Unlock()
+
+	// 6. ListModels handles HTTP 401 rejection safely: strips access token, never reuses it,
+	//    and subsequent ListModels refreshes cleanly.
+	rejectedTok := readStatus().Credentials.AccessToken
+	sp.mu.Lock()
+	sp.modelsMode = "401"
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid on 401, got %v", err)
+	}
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if models, err := cfg.ListModels(t.Context()); err != nil || len(models) != 1 {
+		t.Fatalf("expected ListModels to recover after 401 via refresh, got models=%+v err=%v", models, err)
+	}
+	sp.mu.Lock()
+	for _, seen := range sp.seenAccessTokens {
+		if seen == rejectedTok {
+			sp.mu.Unlock()
+			t.Fatal("ListModels reused previously rejected 401 access token")
+		}
 	}
 	sp.mu.Unlock()
 }
