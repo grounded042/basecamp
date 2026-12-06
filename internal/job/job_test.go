@@ -100,3 +100,138 @@ func TestProvisionFailureAndCleanupAreBothRecorded(t *testing.T) {
 		t.Fatalf("missing failure and cleanup evidence: %v", events)
 	}
 }
+
+func TestProvisioningDoesNotConsumeTaskDurationLimit(t *testing.T) {
+	// Provisioning takes longer than the explicit TaskTimeout; agent execution
+	// must still receive the full TaskTimeout after provisioning completes.
+	provisioner := provisionFunc(func(provCtx context.Context) (Worker, error) {
+		if _, hasDeadline := provCtx.Deadline(); !hasDeadline {
+			t.Error("provisioning context must remain bounded")
+		}
+		time.Sleep(80 * time.Millisecond)
+		return destroyFunc(func(context.Context) error { return nil }), nil
+	})
+	agent := agentFunc(func(agentCtx context.Context, _ Worker, _ Request) ([]byte, error) {
+		select {
+		case <-agentCtx.Done():
+			return nil, context.Cause(agentCtx)
+		case <-time.After(30 * time.Millisecond):
+			return []byte("patch-ok"), nil
+		}
+	})
+	patch, err := RunWithOptions(t.Context(), provisioner, agent, Request{Task: "long provision"}, Options{
+		ProvisionTimeout: 2 * time.Second,
+		TaskTimeout:      65 * time.Millisecond,
+	})
+	if err != nil || string(patch) != "patch-ok" {
+		t.Fatalf("provisioning consumed task duration limit: patch=%q err=%v", patch, err)
+	}
+
+	// Verify explicit TaskTimeout IS enforced when agent exceeds it after provisioning.
+	var events []execution.Event
+	ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	slowAgent := agentFunc(func(agentCtx context.Context, _ Worker, _ Request) ([]byte, error) {
+		<-agentCtx.Done()
+		cause := context.Cause(agentCtx)
+		return nil, execution.Finish(agentCtx, execution.Turn, execution.TurnFailed, cause)
+	})
+	var cleaned bool
+	cleanedProvisioner := provisionFunc(func(context.Context) (Worker, error) {
+		time.Sleep(60 * time.Millisecond)
+		return destroyFunc(func(context.Context) error {
+			cleaned = true
+			return nil
+		}), nil
+	})
+	patch, err = RunWithOptions(ctx, cleanedProvisioner, slowAgent, Request{Task: "exceed explicit limit"}, Options{
+		ProvisionTimeout: 2 * time.Second,
+		TaskTimeout:      40 * time.Millisecond,
+	})
+	if patch != nil || !cleaned || !errors.Is(err, execution.ErrTaskDurationLimit) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected explicit task duration limit failure with cleanup: patch=%q cleaned=%t err=%v", patch, cleaned, err)
+	}
+	foundLimit := false
+	for _, ev := range events {
+		if ev.Stage == execution.Turn && ev.Outcome == execution.Failed && ev.Reason == execution.TaskDurationLimit {
+			foundLimit = true
+		}
+	}
+	if !foundLimit {
+		t.Fatalf("missing durable owner_task_duration_limit_reached event: %v", events)
+	}
+}
+
+func TestJobRunWithoutTaskTimeoutHasNoArbitraryDeadline(t *testing.T) {
+	var provHasDeadline, agentHasDeadline bool
+	provisioner := provisionFunc(func(provCtx context.Context) (Worker, error) {
+		_, provHasDeadline = provCtx.Deadline()
+		return destroyFunc(func(context.Context) error { return nil }), nil
+	})
+	agent := agentFunc(func(agentCtx context.Context, _ Worker, _ Request) ([]byte, error) {
+		_, agentHasDeadline = agentCtx.Deadline()
+		return []byte("patch"), nil
+	})
+	if _, err := Run(context.Background(), provisioner, agent, Request{Task: "unbounded"}); err != nil {
+		t.Fatal(err)
+	}
+	if !provHasDeadline || agentHasDeadline {
+		t.Fatalf("provHasDeadline=%t (want true), agentHasDeadline=%t (want false)", provHasDeadline, agentHasDeadline)
+	}
+}
+
+func TestBoundedStartupAndCleanupFailures(t *testing.T) {
+	t.Run("bounded provisioning timeout triggers cleanup", func(t *testing.T) {
+		var events []execution.Event
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		var cleaned bool
+		provisioner := provisionFunc(func(provCtx context.Context) (Worker, error) {
+			<-provCtx.Done()
+			return destroyFunc(func(cleanupCtx context.Context) error {
+				if cleanupCtx.Err() != nil {
+					t.Error("cleanup inherited provisioning timeout")
+				}
+				cleaned = true
+				return nil
+			}), provCtx.Err()
+		})
+		patch, err := RunWithOptions(ctx, provisioner, nil, Request{}, Options{ProvisionTimeout: 30 * time.Millisecond})
+		if patch != nil || !cleaned || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected bounded provision timeout with cleanup: patch=%q cleaned=%t err=%v", patch, cleaned, err)
+		}
+		if len(events) < 4 || events[1].Stage != execution.Provision || events[1].Reason != execution.TimedOut ||
+			events[3].Stage != execution.WorkerCleanup || events[3].Outcome != execution.Passed {
+			t.Fatalf("unexpected startup timeout evidence: %v", events)
+		}
+	})
+
+	t.Run("bounded cleanup timeout withholds patch", func(t *testing.T) {
+		var events []execution.Event
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		provisioner := provisionFunc(func(context.Context) (Worker, error) {
+			return destroyFunc(func(cleanupCtx context.Context) error {
+				<-cleanupCtx.Done()
+				return cleanupCtx.Err()
+			}), nil
+		})
+		agent := agentFunc(func(context.Context, Worker, Request) ([]byte, error) {
+			return []byte("patch"), nil
+		})
+		patch, err := RunWithOptions(ctx, provisioner, agent, Request{}, Options{CleanupTimeout: 30 * time.Millisecond})
+		if patch != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected bounded cleanup timeout withholding patch: patch=%q err=%v", patch, err)
+		}
+		last := events[len(events)-1]
+		if last.Stage != execution.WorkerCleanup || last.Outcome != execution.Failed || last.Reason != execution.TimedOut {
+			t.Fatalf("unexpected cleanup timeout evidence: %v", events)
+		}
+	})
+}

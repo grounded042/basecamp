@@ -2424,3 +2424,95 @@ func TestModelCatalogCompatibilityRegressions(t *testing.T) {
 		t.Fatalf("expected Discover to preserve 256 KiB maxProtocolBody limit, got %v", err)
 	}
 }
+
+func TestLongRunningRepeatedRefreshRotationsWithEarliestRefresh(t *testing.T) {
+	serviceDir := evalTempServiceDir(t)
+	regPath := filepath.Join(serviceDir, "registration.json")
+	storeDir := filepath.Join(serviceDir, "siwc")
+	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_longrun","subject":"acct-longrun"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := newSyntheticProvider(t, "oaiapp_longrun", "acct-longrun")
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	sp.mu.Lock()
+	sp.activeRefresh["rt-initial"] = true
+	sp.customRefreshExpiresS = 3600 // each refresh issues a 60m access token
+	sp.mu.Unlock()
+
+	if err := os.Mkdir(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	earliestMs := now.Add(8 * time.Minute).UnixMilli()
+	initial := SessionRecord{
+		Version:  1,
+		ClientID: "oaiapp_longrun",
+		Subject:  "acct-longrun",
+		Status:   StatusConnected,
+		Scopes:   strings.Fields(RequestedScopes),
+		SavedAt:  now.Format(time.RFC3339Nano),
+		Credentials: &StoredCredentials{
+			AccessToken:       "at-initial",
+			RefreshToken:      "rt-initial",
+			ExpiresAt:         now.Add(10 * time.Minute).UnixMilli(),
+			EarliestRefreshAt: json.RawMessage(fmt.Sprintf("%d", earliestMs/1000)),
+		},
+	}
+	raw, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "session.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        DefaultModel,
+		client:       sp.newClient(nowFn),
+	}
+
+	// 1. At T+7m (3m left <= minimumAccessLifetime 4m, before earliest_refresh_at T+8m):
+	// SIWC respects earliest_refresh_at and returns ErrRenewalNotReady without refreshing.
+	now = now.Add(7 * time.Minute)
+	if _, err := cfg.Action(t.Context(), "access"); !errors.Is(err, ErrRenewalNotReady) {
+		t.Fatalf("expected ErrRenewalNotReady before earliest_refresh_at, got %v", err)
+	}
+
+	// 2. At T+8m30s (past earliest_refresh_at): durable refresh rotation #1 succeeds.
+	now = now.Add(90 * time.Second)
+	tok1, err := cfg.Action(t.Context(), "access")
+	if err != nil || tok1 == "" || tok1 == "at-initial" {
+		t.Fatalf("first durable rotation failed: tok=%q err=%v", tok1, err)
+	}
+
+	// 3. At T+66m (over an hour later, 2m30s left on tok1): durable refresh rotation #2 succeeds.
+	now = now.Add(57*time.Minute + 30*time.Second)
+	tok2, err := cfg.Action(t.Context(), "access")
+	if err != nil || tok2 == "" || tok2 == tok1 {
+		t.Fatalf("second durable rotation failed: tok=%q err=%v", tok2, err)
+	}
+
+	// 4. At T+124m, provider rejects refresh with invalid_grant: durably records reauth_required.
+	sp.mu.Lock()
+	sp.refreshMode = "invalid_grant"
+	sp.mu.Unlock()
+	now = now.Add(58 * time.Minute)
+	if _, err := cfg.Action(t.Context(), "access"); !errors.Is(err, ErrRenewalFailed) {
+		t.Fatalf("expected ErrRenewalFailed on invalid_grant, got %v", err)
+	}
+	persisted, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finalRec SessionRecord
+	if err := json.Unmarshal(persisted, &finalRec); err != nil {
+		t.Fatal(err)
+	}
+	if finalRec.Status != StatusReauthRequired || finalRec.Reason != reasonCredentialRejected || finalRec.Credentials != nil {
+		t.Fatalf("expected durable tokenless reauth_required after invalid_grant, got %+v", finalRec)
+	}
+}

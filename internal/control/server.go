@@ -424,8 +424,20 @@ func (s *server) runNext(ctx context.Context) bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		current := s.state.Jobs[j.ID]
+		if report.Stage == execution.Provider {
+			switch report.Outcome {
+			case execution.Dispatched:
+				current.InferenceDispatched++
+			case execution.Forwarded:
+				current.InferenceForwarded++
+			}
+		}
 		if len(current.Events) >= maxExecutionEvents {
-			return errors.New("standing evidence budget exhausted")
+			compacted, ok := compactRoutineProviderEvent(current.Events)
+			if !ok {
+				return errors.New("standing evidence budget exhausted")
+			}
+			current.Events = compacted
 		}
 		if current.Failure == nil && report.Outcome == execution.Failed {
 			current.Failure = &report
@@ -483,9 +495,31 @@ func active(status string) bool {
 	return status == Queued || status == Checking || status == Running || status == Canceling
 }
 
-// Three provider request pairs and repeated GitHub protection and base checks
-// fit within this limit, with space for failure and cleanup events.
-const maxExecutionEvents = 88
+// Bound per-job event retention in state.json while keeping long-running tasks
+// with many inference requests running without aborting. Routine intermediate
+// provider dispatch/forward events are compacted only when this ceiling is
+// reached; total counts remain durable in InferenceDispatched/InferenceForwarded
+// and all lifecycle, renewal, failure, publishing, and cleanup events are kept.
+const maxExecutionEvents = 512
+
+func compactRoutineProviderEvent(events []Event) ([]Event, bool) {
+	seenProvider := false
+	for i, ev := range events {
+		if ev.Execution != nil && ev.Execution.Stage == execution.Provider &&
+			(ev.Execution.Outcome == execution.Dispatched || ev.Execution.Outcome == execution.Forwarded) {
+			if !seenProvider {
+				// Preserve the earliest provider event for first-dispatch forensics.
+				seenProvider = true
+				continue
+			}
+			out := make([]Event, 0, len(events)-1)
+			out = append(out, events[:i]...)
+			out = append(out, events[i+1:]...)
+			return out, true
+		}
+	}
+	return events, false
+}
 
 func addEvent(j *Job, message string) {
 	if len(j.Events) < maxExecutionEvents+4 && len(message) <= 240 {

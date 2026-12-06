@@ -51,6 +51,6 @@ in {
     RestrictAddressFamilies = lib.mkForce ["AF_UNIX" "AF_INET" "AF_VSOCK" "AF_NETLINK"];
     IPAddressDeny = "any";
     IPAddressAllow = "localhost";
-    TimeoutStartSec = lib.mkForce "225s";
+    TimeoutStartSec = lib.mkForce "infinity";
   };
 }

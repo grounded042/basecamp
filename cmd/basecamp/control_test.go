@@ -46,8 +46,19 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 	r := projectRunner{dir: grants}
 	p, err := r.Profile("demo", "")
-	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.InferenceRequests != 3 || p.WorkerSeconds != 120 || p.RepositoryID != 7 || p.TargetBranch != "release/v1" || p.Model != siwc.DefaultModel {
+	if err != nil || p.Allowed || p.AttemptLimit != 1 || p.MaxInferenceRequests != nil || p.MaxTaskSeconds != nil ||
+		p.LegacyInferenceRequests != nil || p.LegacyWorkerSeconds != nil ||
+		p.RepositoryID != 7 || p.TargetBranch != "release/v1" || p.Model != siwc.DefaultModel {
 		t.Fatalf("disabled standing project displayed unexpected allowances: %+v %v", p, err)
+	}
+	profileJSON, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"max_inference_requests", "max_task_seconds", "inference_requests_per_job", "worker_seconds"} {
+		if strings.Contains(string(profileJSON), forbidden) {
+			t.Fatalf("standing profile with unset limits unexpectedly emitted %q: %s", forbidden, profileJSON)
+		}
 	}
 	r.allowStanding = true
 	if view, err := r.Profile("demo", p.Pin); err != nil || !view.Allowed {
@@ -70,6 +81,49 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	}
 	if _, err := r.Profile("demo", p.Pin); err == nil {
 		t.Fatal("executor mode changed without re-registration")
+	}
+
+	// Standing policy with explicit optional owner limits reports them accurately,
+	// while non-positive explicit limits fail closed.
+	maxReq, maxSec := 12, 900
+	limitedPolicy := standingPolicy{
+		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
+		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 2, IncludedUsageOnly: true,
+		MaxInferenceRequests: &maxReq, MaxTaskSeconds: &maxSec,
+		Subscription: siwc.Config{Model: siwc.DefaultModel},
+	}
+	limitedData, err := json.Marshal(limitedPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limitedPath := filepath.Join(standing, "limited-policy.json")
+	if err := os.WriteFile(limitedPath, limitedData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	limitedGrant, _ := json.Marshal(projectGrant{Mode: "standing", Policy: limitedPath, SHA256: fmt.Sprintf("%x", sha256.Sum256(limitedData))})
+	if err := os.WriteFile(filepath.Join(grants, "limited.json"), limitedGrant, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lp, err := r.Profile("limited", "")
+	if err != nil || !lp.Allowed || lp.MaxInferenceRequests == nil || *lp.MaxInferenceRequests != 12 ||
+		lp.MaxTaskSeconds == nil || *lp.MaxTaskSeconds != 900 {
+		t.Fatalf("expected explicit owner limits on profile, got %+v err=%v", lp, err)
+	}
+
+	zero := 0
+	badLimitPolicy := limitedPolicy
+	badLimitPolicy.MaxTaskSeconds = &zero
+	badData, _ := json.Marshal(badLimitPolicy)
+	badPath := filepath.Join(standing, "bad-limit-policy.json")
+	if err := os.WriteFile(badPath, badData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badGrant, _ := json.Marshal(projectGrant{Mode: "standing", Policy: badPath, SHA256: fmt.Sprintf("%x", sha256.Sum256(badData))})
+	if err := os.WriteFile(filepath.Join(grants, "bad-limit.json"), badGrant, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if bp, err := r.Profile("bad-limit", ""); err != nil || bp.Allowed {
+		t.Fatalf("expected non-positive explicit max_task_seconds to fail closed, got %+v err=%v", bp, err)
 	}
 
 	// Standing policy without explicit target_branch must not assume "main".

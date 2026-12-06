@@ -11,28 +11,50 @@ import (
 	"mime"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/siwc"
 )
 
 const (
-	// SubscriptionRequestLimit is the per-job inference attempt ceiling.
-	SubscriptionRequestLimit = 3
-	maxInferenceInput        = 256 << 10
-	maxInferenceOutput       = 1 << 20
-	inferencePath            = "/v1/responses"
+	// maxInferenceInput bounds host memory for one stateless Responses API
+	// request while accommodating multi-turn coding context.
+	maxInferenceInput  = 2 << 20
+	maxInferenceOutput = 1 << 20
+	inferencePath      = "/v1/responses"
 )
 
 type inference struct {
 	host, path        string
 	target, model     string
-	bearer            string
+	localToken        string
+	localBearer       string
+	accessToken       string
+	tokenExp          time.Time
+	refresher         func(context.Context) (string, error)
+	maxRequests       int // 0 = unset (no arbitrary cap)
+	now               func() time.Time
 	transport         http.RoundTripper
 	mu                sync.Mutex
 	started, finished int
 	active            bool
 	failure           error
 	observe           context.Context
+}
+
+func (g *inference) currentTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *inference) expectedLocalBearer() string {
+	if g.localBearer != "" {
+		return g.localBearer
+	}
+	return "Bearer " + g.accessToken
 }
 
 func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +64,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(r.Header.Values("Authorization")) != 1 ||
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(g.bearer)) != 1 {
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(g.expectedLocalBearer())) != 1 {
 		http.Error(w, "ChatGPT plan authorization required", http.StatusUnauthorized)
 		return
 	}
@@ -59,20 +81,21 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.mu.Lock()
-	if g.failure != nil || g.started >= SubscriptionRequestLimit || g.active {
+	if g.failure != nil || g.active {
 		g.mu.Unlock()
-		g.failWith(execution.RequestDenied, 0, errors.New("subscription inference limit reached"))
+		g.failWith(execution.RequestDenied, 0, errors.New("subscription inference unavailable"))
 		http.Error(w, "inference unavailable", http.StatusTooManyRequests)
 		return
 	}
-	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
-		g.failure = err
+	if g.maxRequests > 0 && g.started >= g.maxRequests {
+		limit := g.maxRequests
 		g.mu.Unlock()
-		http.Error(w, "inference unavailable", http.StatusServiceUnavailable)
+		g.failWith(execution.InferenceLimitReached, 0, fmt.Errorf("owner-configured inference request limit reached (%d)", limit))
+		http.Error(w, "inference limit reached", http.StatusTooManyRequests)
 		return
 	}
-	g.started++
 	g.active = true
+	token, exp := g.accessToken, g.tokenExp
 	g.mu.Unlock()
 	defer func() {
 		g.mu.Lock()
@@ -80,15 +103,29 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(r.Context(), subscriptionTurnTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.target, bytes.NewReader(body))
+	token, err = g.ensureAccessToken(r.Context(), token, exp)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+
+	g.mu.Lock()
+	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
+		g.failure = err
+		g.mu.Unlock()
+		http.Error(w, "inference unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	g.started++
+	g.mu.Unlock()
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.target, bytes.NewReader(body))
 	if err != nil {
 		g.failWith(execution.ProviderUnavailable, 0, errors.New("invalid subscription destination"))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	req.Header.Set("Authorization", g.bearer)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Originator", "basecamp")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -97,15 +134,22 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// RoundTrip issues a single HTTP request. A redirect is a provider error.
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
-		g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider unavailable"))
+		if r.Context().Err() != nil {
+			g.failWith(execution.ProviderUnavailable, 0, fmt.Errorf("subscription request stopped: %w", context.Cause(r.Context())))
+		} else {
+			g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider unavailable"))
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		reason := execution.ProviderRejected
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		switch resp.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
 			reason = execution.ProviderCredential
+		case http.StatusTooManyRequests:
+			reason = execution.ProviderUsageExhausted
 		}
 		g.failWith(reason, resp.StatusCode, fmt.Errorf("subscription provider rejected inference (HTTP %d)", resp.StatusCode))
 		w.WriteHeader(http.StatusBadGateway)
@@ -126,6 +170,9 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		responseErr = errors.New("provider response is not an event stream")
 	}
 	if responseErr != nil {
+		if r.Context().Err() != nil {
+			responseErr = fmt.Errorf("subscription response stopped: %w", context.Cause(r.Context()))
+		}
 		g.failWith(execution.StreamInvalid, 0, responseErr)
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -137,6 +184,9 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		responseErr = streamInferenceResponse(flushingWriter{w}, resp.Body)
 	}
 	if responseErr != nil {
+		if r.Context().Err() != nil {
+			responseErr = fmt.Errorf("subscription response stopped: %w", context.Cause(r.Context()))
+		}
 		g.failWith(execution.StreamInvalid, 0, responseErr)
 		return
 	}
@@ -146,6 +196,69 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.failure = err
 	}
 	g.mu.Unlock()
+}
+
+// ensureAccessToken verifies that the current upstream SIWC access token is
+// usable before dispatching an inference request, renewing through the durable
+// SIWC credential lifecycle when the token approaches expiry.
+func (g *inference) ensureAccessToken(ctx context.Context, token string, exp time.Time) (string, error) {
+	if exp.IsZero() {
+		return token, nil
+	}
+	now := g.currentTime()
+	if exp.After(now.Add(proactiveRefreshWindow)) {
+		return token, nil
+	}
+	if g.refresher == nil {
+		if exp.After(now.Add(minUsableAccessLifetime)) {
+			return token, nil
+		}
+		err := errors.New("subscription access token expired; reauthorization or renewal is required")
+		g.failWith(execution.ProviderCredential, 0, err)
+		return "", err
+	}
+
+	refreshed, err := g.refresher(ctx)
+	if err != nil {
+		// Respect OpenAI's earliest_refresh_at restriction while the existing
+		// access token remains validly usable.
+		if errors.Is(err, siwc.ErrRenewalNotReady) && exp.After(g.currentTime().Add(minUsableAccessLifetime)) {
+			return token, nil
+		}
+		reason, httpStatus := ClassifySubscriptionError(err)
+		g.failSubscriptionRenewal(reason, httpStatus, err)
+		return "", err
+	}
+	newExp, ok := parsePlanAccessToken(refreshed)
+	if !ok || !newExp.After(g.currentTime().Add(minUsableAccessLifetime)) {
+		err := errors.Join(siwc.ErrSessionInvalid, errors.New("renewed subscription access token is invalid or expiring"))
+		g.failSubscriptionRenewal(execution.SessionInvalid, 0, err)
+		return "", err
+	}
+	g.mu.Lock()
+	g.accessToken = refreshed
+	g.tokenExp = newExp
+	if err := g.record(execution.Event{Stage: execution.SubscriptionRenewal, Outcome: execution.Passed}); err != nil {
+		if g.failure == nil {
+			g.failure = err
+		}
+		g.mu.Unlock()
+		return "", err
+	}
+	g.mu.Unlock()
+	return refreshed, nil
+}
+
+func (g *inference) failSubscriptionRenewal(reason execution.Reason, httpStatus int, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.failure == nil {
+		if g.observe != nil {
+			g.failure = RecordSubscriptionFailure(g.observe, execution.SubscriptionRenewal, reason, httpStatus, err)
+		} else {
+			g.failure = err
+		}
+	}
 }
 
 func streamInferenceResponse(w io.Writer, body io.Reader) error {
@@ -268,8 +381,15 @@ func (g *inference) result(audit io.Writer) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if audit != nil {
-		if _, err := fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (limit %d).\n",
-			g.started, g.finished, SubscriptionRequestLimit); err != nil {
+		var err error
+		if g.maxRequests > 0 {
+			_, err = fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (limit %d).\n",
+				g.started, g.finished, g.maxRequests)
+		} else {
+			_, err = fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (no request cap).\n",
+				g.started, g.finished)
+		}
+		if err != nil {
 			return errors.New("cannot record subscription inference usage")
 		}
 	}

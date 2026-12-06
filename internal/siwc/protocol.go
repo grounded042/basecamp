@@ -44,7 +44,7 @@ const (
 	StatusRevocationInProgress           = "revocation_in_progress"
 	StatusReauthRequired                 = "reauth_required"
 
-	minimumAccessLifetime = 4 * time.Minute // leaves room for the Go adapter's 3m preflight
+	minimumAccessLifetime = 4 * time.Minute // proactive renewal threshold for durable SIWC sessions
 	clockTolerance        = 5 * time.Second
 	maxProtocolBody       = 256 << 10
 	maxModelCatalogBody   = 4 << 20

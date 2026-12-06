@@ -81,12 +81,13 @@ func run(ctx context.Context, args []string) error {
 	included := flags.Bool("confirm-included-usage", false, "attest that the supervised ChatGPT trial has included allowance and automatic purchases are off")
 	image := flags.String("image", "", "reviewed offline job image")
 	digest := flags.String("image-sha256", "", "reviewed SHA-256 of the job image")
-	timeout := flags.Duration("timeout", 5*time.Minute, "job deadline")
+	timeout := flags.Duration("timeout", 0, "optional task duration limit applied after worker provisioning (unset by default)")
+	maxInference := flags.Int("max-inference-requests", 0, "optional inference request limit for codex-subscription (unset by default)")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
-	if flags.NArg() != 0 || *image == "" || *digest == "" || *timeout <= 0 {
-		return errors.New("expected a job image, its reviewed digest, and a positive timeout")
+	if flags.NArg() != 0 || *image == "" || *digest == "" || *timeout < 0 || *maxInference < 0 {
+		return errors.New("expected a job image, its reviewed digest, and non-negative optional limits")
 	}
 	if err := diskio.ValidateTask(*task); err != nil {
 		return err
@@ -100,11 +101,11 @@ func run(ctx context.Context, args []string) error {
 		if err := siwc.ValidateModelSlug(selectedModel); err != nil {
 			return err
 		}
-		if !filepath.IsAbs(*codexBin) || !*included || *timeout > codex.SubscriptionJobTimeout {
-			return errors.New("codex-subscription requires -codex-bin, -confirm-included-usage, a private stdin token pipe, and -timeout of at most 3m")
+		if !filepath.IsAbs(*codexBin) || !*included {
+			return errors.New("codex-subscription requires -codex-bin, -confirm-included-usage, and a private stdin token pipe")
 		}
-	} else if *codexBin != "" || *included || *modelFlag != "" {
-		return errors.New("subscription authentication options require -agent codex-subscription")
+	} else if *codexBin != "" || *included || *modelFlag != "" || *maxInference != 0 {
+		return errors.New("subscription authentication and inference options require -agent codex-subscription")
 	}
 	if draft != nil {
 		if err := draft.validate(ctx); err != nil {
@@ -145,21 +146,24 @@ func run(ctx context.Context, args []string) error {
 		if !localTokenInput(os.Stdin) {
 			return errors.New("subscription requires the app-issued access token on a private stdin pipe or Unix socket")
 		}
-		agent, err = codex.NewSubscription(*codexBin, selectedModel, os.Stdin, os.Stderr)
+		agent, err = codex.NewSubscriptionWithOptions(*codexBin, selectedModel, os.Stdin, codex.SubscriptionOptions{
+			Audit:       os.Stderr,
+			MaxRequests: *maxInference,
+		})
 		if err != nil {
 			return err
 		}
 	default:
 		return errors.New("agent must be mock, codex-synthetic, or codex-subscription")
 	}
-	jobCtx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
+	readCtx, cancelRead := context.WithTimeout(ctx, 60*time.Second)
 	var source job.Source
 	if draft != nil {
-		source, err = gitinput.ReadCommit(jobCtx, git, draft.request.Source, draft.request.Base)
+		source, err = gitinput.ReadCommit(readCtx, git, draft.request.Source, draft.request.Base)
 	} else {
-		source, err = gitinput.Read(jobCtx, git, repo)
+		source, err = gitinput.Read(readCtx, git, repo)
 	}
+	cancelRead()
 	if err != nil {
 		return err
 	}
@@ -189,14 +193,14 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer terminal.Close()
 	}
-	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent, job.Request{Source: source, Task: *task})
+	patch, err := job.RunWithOptions(ctx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent,
+		job.Request{Source: source, Task: *task}, job.Options{TaskTimeout: *timeout})
 	if err != nil {
 		return err
 	}
-	if err := jobCtx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cancel()
 	if draft != nil {
 		return draft.reviewAndPublish(ctx, terminal, patch)
 	}

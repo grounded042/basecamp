@@ -17,6 +17,7 @@ import (
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
@@ -698,4 +699,212 @@ func TestSubscriptionModelsOutputFormatting(t *testing.T) {
 	if !strings.Contains(buf.String(), `"models": []`) || strings.Contains(buf.String(), "configured_model") {
 		t.Fatalf("unexpected empty catalog JSON:\n%s", buf.String())
 	}
+}
+
+type syntheticProvisioner struct {
+	provision func(context.Context) (job.Worker, error)
+}
+
+func (p syntheticProvisioner) Provision(ctx context.Context) (job.Worker, error) {
+	return p.provision(ctx)
+}
+
+type syntheticWorker struct {
+	destroy func(context.Context) error
+}
+
+func (w syntheticWorker) Destroy(ctx context.Context) error { return w.destroy(ctx) }
+
+type syntheticAgent struct {
+	run func(context.Context, job.Worker, job.Request) ([]byte, error)
+}
+
+func (a syntheticAgent) Run(ctx context.Context, w job.Worker, req job.Request) ([]byte, error) {
+	return a.run(ctx, w, req)
+}
+
+func TestStandingExecutionLifecycle(t *testing.T) {
+	setupFixture := func(t *testing.T, expiresAt time.Time) (string, standingPolicy) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		git := func(args ...string) {
+			t.Helper()
+			if out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput(); err != nil {
+				t.Fatalf("fixture git %v: %v %s", args, err, out)
+			}
+		}
+		git("init", "--quiet", "--template=", "--object-format=sha1", "--initial-branch=main")
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("baseline\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "--", "README.md")
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "base")
+
+		pubPath := filepath.Join(dir, "publisher")
+		pubScript := `#!/bin/sh
+set -eu
+mode=$2
+for stage in app_signing app_scope repository_base installation_token_cleanup; do
+  printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+done
+if [ "$mode" = -confirm-publish ]; then
+  printf '{"stage":"github_branch","outcome":"passed"}\n'
+  printf '{"stage":"github_draft","outcome":"passed","pull_request":17}\n'
+fi
+printf '{"stage":"publisher","outcome":"passed"}\n'
+`
+		if err := os.WriteFile(pubPath, []byte(pubScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := standingPolicy{
+			ExpiresAt: expiresAt, MaxAttempts: 1, IncludedUsageOnly: true,
+			Tart: "/usr/bin/false", Image: filepath.Join(dir, "img"), ImageSHA256: strings.Repeat("a", 64),
+			Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, TargetBranch: "main",
+			AppID: 2, InstallationID: 3, AppKeyDir: filepath.Join(dir, "github-app"),
+			Publisher: pubPath, PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))),
+			AllowedPaths: []string{"README.md"},
+			Subscription: siwc.Config{Model: siwc.DefaultModel},
+		}
+		return dir, p
+	}
+
+	validPatch := []byte("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-baseline\n+updated\n")
+
+	t.Run("unset limits impose no 120s or 6m deadline and preserve policy expiry", func(t *testing.T) {
+		wantExpiry := time.Now().Add(10 * time.Hour).Truncate(time.Second)
+		dir, p := setupFixture(t, wantExpiry)
+
+		var agentDeadline time.Time
+		var hasDeadline, cleaned bool
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(context.Context) error { cleaned = true; return nil }}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			agentDeadline, hasDeadline = agentCtx.Deadline()
+			return validPatch, nil
+		}}
+
+		var draft int64
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			if e.Stage == execution.Draft && e.Outcome == execution.Passed {
+				draft = e.PullRequest
+			}
+			return nil
+		})
+		if err := p.executeJob(ctx, dir, "Update README", nil, agent, standingExecution{
+			id:          "long-unbounded",
+			provisioner: prov,
+		}); err != nil {
+			t.Fatalf("standing job failed: %v", err)
+		}
+		if !hasDeadline || !agentDeadline.Equal(wantExpiry) {
+			t.Fatalf("expected agent deadline to equal standing policy expiry %v, got has=%t deadline=%v", wantExpiry, hasDeadline, agentDeadline)
+		}
+		if !cleaned || draft != 17 {
+			t.Fatalf("expected cleanup and draft #17, got cleaned=%t draft=%d", cleaned, draft)
+		}
+	})
+
+	t.Run("standing policy expiry stops active execution and preserves attempt charge", func(t *testing.T) {
+		dir, p := setupFixture(t, time.Now().Add(250*time.Millisecond))
+
+		var cleaned bool
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(cleanupCtx context.Context) error {
+				if cleanupCtx.Err() != nil {
+					t.Error("cleanup inherited policy expiry")
+				}
+				cleaned = true
+				return nil
+			}}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			<-agentCtx.Done()
+			cause := context.Cause(agentCtx)
+			return nil, execution.Finish(agentCtx, execution.Turn, execution.TurnFailed, cause)
+		}}
+
+		var events []execution.Event
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		err := p.executeJob(ctx, dir, "Long task hitting policy expiry", nil, agent, standingExecution{
+			id:          "policy-expiry",
+			provisioner: prov,
+		})
+		if !errors.Is(err, execution.ErrPolicyExpired) || !cleaned {
+			t.Fatalf("expected ErrPolicyExpired with cleanup, got cleaned=%t err=%v", cleaned, err)
+		}
+		if n, _ := countAttempts(dir); n != 1 {
+			t.Fatalf("attempt must remain charged (no automatic refund), got %d", n)
+		}
+		foundExpired := false
+		for _, ev := range events {
+			if ev.Outcome == execution.Failed && ev.Reason == execution.PolicyExpired {
+				foundExpired = true
+			}
+		}
+		if !foundExpired {
+			t.Fatalf("missing durable standing_authorization_expired event: %v", events)
+		}
+	})
+
+	t.Run("owner cancellation stops active execution with deterministic cleanup", func(t *testing.T) {
+		dir, p := setupFixture(t, time.Now().Add(time.Hour))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var cleaned bool
+		started := make(chan struct{})
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(cleanupCtx context.Context) error {
+				if cleanupCtx.Err() != nil {
+					t.Error("cleanup inherited owner cancellation")
+				}
+				cleaned = true
+				return nil
+			}}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			close(started)
+			<-agentCtx.Done()
+			cause := context.Cause(agentCtx)
+			return nil, execution.Finish(agentCtx, execution.Turn, execution.TurnFailed, cause)
+		}}
+
+		var events []execution.Event
+		obsCtx := execution.WithObserver(ctx, func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- p.executeJob(obsCtx, dir, "Cancel active standing job", nil, agent, standingExecution{
+				id:          "owner-cancel",
+				provisioner: prov,
+			})
+		}()
+		<-started
+		cancel()
+		err := <-done
+		if !errors.Is(err, context.Canceled) || !cleaned {
+			t.Fatalf("expected context.Canceled with cleanup, got cleaned=%t err=%v", cleaned, err)
+		}
+		if n, _ := countAttempts(dir); n != 1 {
+			t.Fatalf("charged attempt must remain charged on cancel, got %d", n)
+		}
+		foundCancel := false
+		for _, ev := range events {
+			if ev.Stage == execution.Turn && ev.Outcome == execution.Failed && ev.Reason == execution.Canceled {
+				foundCancel = true
+			}
+		}
+		if !foundCancel {
+			t.Fatalf("missing durable canceled event: %v", events)
+		}
+	})
 }
