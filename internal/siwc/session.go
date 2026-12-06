@@ -51,18 +51,29 @@ const (
 	ModelCatalogKindHTTPFailure  = "http_failure"
 	ModelCatalogKindMalformed    = "malformed_catalog"
 	ModelCatalogKindNetwork      = "network_failure"
+
+	ModelCatalogReasonOversizedResponse  = "oversized_response"
+	ModelCatalogReasonInvalidJSON        = "invalid_json"
+	ModelCatalogReasonMissingModelsArray = "missing_models_array"
+	ModelCatalogReasonInvalidFieldType   = "invalid_field_type"
+	ModelCatalogReasonInvalidSlug        = "invalid_slug"
+	ModelCatalogReasonInvalidDisplayName = "invalid_display_name"
 )
 
 // ModelCatalogError carries safe, credential-free classification metadata for
 // GET /v1/models and approved-model eligibility failures.
 type ModelCatalogError struct {
-	Kind        string
-	Model       string
-	Status      int
-	Code        string
-	RequestID   string
-	ListedCount int
-	Cause       error
+	Kind              string
+	Reason            string
+	Model             string
+	Status            int
+	Code              string
+	RequestID         string
+	ResponseBytes     int64
+	HasResponseBytes  bool
+	ResponseTruncated bool
+	ListedCount       int
+	Cause             error
 }
 
 func (e *ModelCatalogError) Error() string {
@@ -80,10 +91,23 @@ func (e *ModelCatalogError) Error() string {
 			fmt.Fprintf(&b, " (code %s)", e.Code)
 		}
 	case ModelCatalogKindMalformed:
+		b.WriteString("OpenAI returned a malformed model catalog")
+		var details []string
 		if e.Status > 0 {
-			fmt.Fprintf(&b, "OpenAI returned a malformed model catalog (HTTP %d)", e.Status)
-		} else {
-			b.WriteString("OpenAI returned a malformed model catalog")
+			details = append(details, fmt.Sprintf("HTTP %d", e.Status))
+		}
+		if e.Reason != "" {
+			details = append(details, e.Reason)
+		}
+		if e.HasResponseBytes {
+			if e.ResponseTruncated {
+				details = append(details, fmt.Sprintf(">%d bytes", e.ResponseBytes))
+			} else {
+				details = append(details, fmt.Sprintf("%d bytes", e.ResponseBytes))
+			}
+		}
+		if len(details) > 0 {
+			fmt.Fprintf(&b, " (%s)", strings.Join(details, ", "))
 		}
 	case ModelCatalogKindNetwork:
 		b.WriteString("network failure while querying OpenAI model catalog")
@@ -104,12 +128,16 @@ func classifyModelCatalogError(err error, model string) *ModelCatalogError {
 		switch {
 		case pe.Code == "invalid_model_catalog":
 			return &ModelCatalogError{
-				Kind:      ModelCatalogKindMalformed,
-				Model:     model,
-				Status:    pe.Status,
-				Code:      pe.Code,
-				RequestID: pe.RequestID,
-				Cause:     ErrModelCatalogMalformed,
+				Kind:              ModelCatalogKindMalformed,
+				Reason:            pe.Reason,
+				Model:             model,
+				Status:            pe.Status,
+				Code:              pe.Code,
+				RequestID:         pe.RequestID,
+				ResponseBytes:     pe.ResponseBytes,
+				HasResponseBytes:  pe.HasResponseBytes,
+				ResponseTruncated: pe.ResponseTruncated,
+				Cause:             ErrModelCatalogMalformed,
 			}
 		case pe.Status > 0:
 			return &ModelCatalogError{

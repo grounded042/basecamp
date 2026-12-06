@@ -47,6 +47,7 @@ const (
 	minimumAccessLifetime = 4 * time.Minute // leaves room for the Go adapter's 3m preflight
 	clockTolerance        = 5 * time.Second
 	maxProtocolBody       = 256 << 10
+	maxModelCatalogBody   = 4 << 20
 	defaultRevokeBackoff  = 300 * time.Millisecond
 	cleanupRevokeTimeout  = 20 * time.Second
 	completeGraceTimeout  = 500 * time.Millisecond
@@ -87,12 +88,16 @@ var (
 // ProtocolError carries safe, bounded classification metadata without secrets
 // or raw response bodies.
 type ProtocolError struct {
-	Code      string
-	Status    int
-	Retryable bool
-	RequestID string
-	Message   string
-	Cause     error
+	Code              string
+	Reason            string
+	Status            int
+	ResponseBytes     int64
+	HasResponseBytes  bool
+	ResponseTruncated bool
+	Retryable         bool
+	RequestID         string
+	Message           string
+	Cause             error
 }
 
 func (e *ProtocolError) Error() string {
@@ -206,7 +211,8 @@ type Model struct {
 	DisplayName string `json:"display_name"`
 }
 
-// ValidateModelSlug verifies that slug is a bounded, safe SIWC model identifier.
+// ValidateModelSlug verifies that slug is a bounded, safe SIWC model identifier
+// for outbound configuration and inference requests.
 func ValidateModelSlug(slug string) error {
 	if !modelSlugPattern.MatchString(slug) {
 		return errors.New("invalid subscription model identifier")
@@ -214,16 +220,43 @@ func ValidateModelSlug(slug string) error {
 	return nil
 }
 
-func validDisplayName(s string) bool {
-	if strings.TrimSpace(s) == "" || len(s) > 200 || !utf8.ValidString(s) {
+func validCatalogString(s string) bool {
+	if strings.TrimSpace(s) == "" || !utf8.ValidString(s) {
 		return false
 	}
+	return utf16Len(s) <= 200
+}
+
+func utf16Len(s string) int {
+	n := 0
 	for _, r := range s {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-			return false
+		if r >= 0x10000 {
+			n += 2
+		} else {
+			n++
 		}
 	}
-	return true
+	return n
+}
+
+type catalogFieldState int
+
+const (
+	catalogFieldMissing catalogFieldState = iota
+	catalogFieldWrongType
+	catalogFieldString
+)
+
+func decodeCatalogStringField(entry map[string]json.RawMessage, key string) (string, catalogFieldState) {
+	raw, ok := entry[key]
+	if !ok {
+		return "", catalogFieldMissing
+	}
+	var s *string
+	if err := json.Unmarshal(raw, &s); err != nil || s == nil {
+		return "", catalogFieldWrongType
+	}
+	return *s, catalogFieldString
 }
 
 // AuthorizeOptions configures a single OAuth 2.0 + PKCE + OIDC sign-in attempt.
@@ -1411,61 +1444,92 @@ func (c *Client) ListModels(ctx context.Context, accessToken string) ([]Model, e
 	defer resp.Body.Close()
 
 	reqID := safeIdentifier(resp.Header.Get("X-Request-Id"), 160)
-	body, err := readBoundedBody(resp.Body, maxProtocolBody)
+	body, err := readBoundedBody(resp.Body, maxModelCatalogBody)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
 			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 				return nil, parseAPIError(nil, resp.StatusCode, resp.Header.Get("X-Request-Id"))
 			}
+			respBytes := int64(maxModelCatalogBody)
+			truncated := true
+			if resp.ContentLength > maxModelCatalogBody {
+				respBytes = resp.ContentLength
+				truncated = false
+			}
 			return nil, &ProtocolError{
-				Code:      "invalid_model_catalog",
-				Status:    resp.StatusCode,
-				Retryable: true,
-				RequestID: reqID,
-				Message:   "OpenAI returned an oversized model catalog",
+				Code:              "invalid_model_catalog",
+				Reason:            ModelCatalogReasonOversizedResponse,
+				Status:            resp.StatusCode,
+				ResponseBytes:     respBytes,
+				HasResponseBytes:  true,
+				ResponseTruncated: truncated,
+				Retryable:         true,
+				RequestID:         reqID,
+				Message:           "OpenAI returned an oversized model catalog",
 			}
 		}
 		return nil, classifyReadError(ctx, err)
 	}
-	var parsed any
-	decodeErr := json.Unmarshal(body, &parsed)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if decodeErr != nil {
+		var parsed any
+		if json.Unmarshal(body, &parsed) != nil {
 			parsed = nil
 		}
 		return nil, parseAPIError(parsed, resp.StatusCode, resp.Header.Get("X-Request-Id"))
 	}
-	var catalog struct {
-		Models *[]struct {
-			Slug        string `json:"slug"`
-			DisplayName string `json:"display_name"`
-			Visibility  string `json:"visibility"`
-		} `json:"models"`
-	}
-	if err := json.Unmarshal(body, &catalog); err != nil || catalog.Models == nil {
-		return nil, &ProtocolError{
-			Code:      "invalid_model_catalog",
-			Status:    resp.StatusCode,
-			Retryable: true,
-			RequestID: reqID,
-			Message:   "OpenAI returned an unexpected model catalog",
+
+	respBytes := int64(len(body))
+	malformed := func(reason, msg string) error {
+		return &ProtocolError{
+			Code:             "invalid_model_catalog",
+			Reason:           reason,
+			Status:           resp.StatusCode,
+			ResponseBytes:    respBytes,
+			HasResponseBytes: true,
+			Retryable:        true,
+			RequestID:        reqID,
+			Message:          msg,
 		}
 	}
-	out := make([]Model, 0, len(*catalog.Models))
-	for _, m := range *catalog.Models {
-		if m.Visibility != "list" {
+
+	if !json.Valid(body) {
+		return nil, malformed(ModelCatalogReasonInvalidJSON, "OpenAI returned invalid JSON in the model catalog")
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return nil, malformed(ModelCatalogReasonMissingModelsArray, "OpenAI returned a model catalog without a models array")
+	}
+	rawModels, hasModels := root["models"]
+	var rawEntries []json.RawMessage
+	if !hasModels || json.Unmarshal(rawModels, &rawEntries) != nil || rawEntries == nil {
+		return nil, malformed(ModelCatalogReasonMissingModelsArray, "OpenAI returned a model catalog without a models array")
+	}
+
+	out := make([]Model, 0, len(rawEntries))
+	for _, rawEntry := range rawEntries {
+		var entry map[string]json.RawMessage
+		if err := json.Unmarshal(rawEntry, &entry); err != nil || entry == nil {
 			continue
 		}
-		if ValidateModelSlug(m.Slug) != nil || !validDisplayName(m.DisplayName) {
-			return nil, &ProtocolError{
-				Code:      "invalid_model_catalog",
-				Status:    resp.StatusCode,
-				Retryable: true,
-				RequestID: reqID,
-				Message:   "OpenAI returned an incomplete model listing",
-			}
+		visibility, visState := decodeCatalogStringField(entry, "visibility")
+		if visState != catalogFieldString || visibility != "list" {
+			continue
 		}
-		out = append(out, Model{Slug: m.Slug, DisplayName: m.DisplayName})
+		slug, slugState := decodeCatalogStringField(entry, "slug")
+		if slugState == catalogFieldWrongType {
+			return nil, malformed(ModelCatalogReasonInvalidFieldType, "OpenAI returned a listed model with a non-string slug")
+		}
+		if slugState == catalogFieldMissing || !validCatalogString(slug) {
+			return nil, malformed(ModelCatalogReasonInvalidSlug, "OpenAI returned a listed model with an invalid slug")
+		}
+		displayName, nameState := decodeCatalogStringField(entry, "display_name")
+		if nameState == catalogFieldWrongType {
+			return nil, malformed(ModelCatalogReasonInvalidFieldType, "OpenAI returned a listed model with a non-string display name")
+		}
+		if nameState == catalogFieldMissing || !validCatalogString(displayName) {
+			return nil, malformed(ModelCatalogReasonInvalidDisplayName, "OpenAI returned a listed model with an invalid display name")
+		}
+		out = append(out, Model{Slug: slug, DisplayName: displayName})
 	}
 	return out, nil
 }

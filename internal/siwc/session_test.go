@@ -2008,29 +2008,139 @@ func TestListModelsAndCatalogDiagnostics(t *testing.T) {
 		}
 	}
 
-	// 4. Malformed catalog cases (invalid JSON, wrong schema, bad slug, control char
-	//    in display_name, oversized 200 body): all return ErrModelCatalogMalformed.
+	// 4. Malformed catalog cases distinguishing oversized response, invalid JSON,
+	//    missing models array, invalid field type, invalid slug, and invalid display
+	//    name with response byte counts and zero leakage of body/secrets/account IDs.
 	malformedCases := []struct {
-		name string
-		body string
+		name           string
+		body           string
+		chunked        bool
+		wantReason     string
+		wantBytes      int64
+		wantTruncated  bool
+		wantBytesLabel string
 	}{
-		{"invalid JSON", "<html>not json " + secretCanary + "</html>"},
-		{"missing models key", `{"data":[{"id":"gpt-6.2-sol"}]}`},
-		{"null models", `{"models":null}`},
-		{"bad slug whitespace", `{"models":[{"slug":"gpt 6.2","display_name":"Bad","visibility":"list"}]}`},
-		{"control char display_name", "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"display_name\":\"Bad\\u001b[31m\",\"visibility\":\"list\"}]}"},
-		{"oversized 200 body", `{"models":[],"pad":"` + strings.Repeat("a", maxProtocolBody+64) + `"}`},
+		{
+			name:           "invalid JSON",
+			body:           "<html>not json " + secretCanary + "</html>",
+			wantReason:     ModelCatalogReasonInvalidJSON,
+			wantBytes:      int64(len("<html>not json " + secretCanary + "</html>")),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len("<html>not json "+secretCanary+"</html>")),
+		},
+		{
+			name:           "empty body invalid JSON",
+			body:           "",
+			wantReason:     ModelCatalogReasonInvalidJSON,
+			wantBytes:      0,
+			wantBytesLabel: "0 bytes",
+		},
+		{
+			name:           "missing models key",
+			body:           `{"data":[{"id":"gpt-6.2-sol"}],"secret":"` + secretCanary + `"}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"data":[{"id":"gpt-6.2-sol"}],"secret":"` + secretCanary + `"}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"data":[{"id":"gpt-6.2-sol"}],"secret":"`+secretCanary+`"}`)),
+		},
+		{
+			name:           "null models",
+			body:           `{"models":null}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"models":null}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":null}`)),
+		},
+		{
+			name:           "non-array models",
+			body:           `{"models":{"slug":"gpt-6.2-sol"}}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"models":{"slug":"gpt-6.2-sol"}}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":{"slug":"gpt-6.2-sol"}}`)),
+		},
+		{
+			name:           "top-level array",
+			body:           `[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`)),
+		},
+		{
+			name:           "visible non-string slug",
+			body:           `{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidFieldType,
+			wantBytes:      int64(len(`{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible null display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidFieldType,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible blank slug",
+			body:           `{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidSlug,
+			wantBytes:      int64(len(`{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible overlong slug",
+			body:           `{"models":[{"slug":"` + strings.Repeat("s", 201) + `","display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidSlug,
+			wantBytes:      int64(len(`{"models":[{"slug":"` + strings.Repeat("s", 201) + `","display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"`+strings.Repeat("s", 201)+`","display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible blank display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidDisplayName,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible missing display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidDisplayName,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)),
+		},
+		{
+			name:           "oversized 200 body with content-length",
+			body:           `{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`,
+			wantReason:     ModelCatalogReasonOversizedResponse,
+			wantBytes:      int64(len(`{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[],"pad":"`+strings.Repeat("a", maxModelCatalogBody+64)+`"}`)),
+		},
+		{
+			name:           "oversized 200 chunked body",
+			body:           `{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`,
+			chunked:        true,
+			wantReason:     ModelCatalogReasonOversizedResponse,
+			wantBytes:      maxModelCatalogBody,
+			wantTruncated:  true,
+			wantBytesLabel: fmt.Sprintf(">%d bytes", maxModelCatalogBody),
+		},
 	}
 	for _, mc := range malformedCases {
 		t.Run("malformed_"+mc.name, func(t *testing.T) {
 			sp.mu.Lock()
 			sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("X-Request-Id", "req_synth_malformed")
+				if mc.chunked {
+					w.WriteHeader(http.StatusOK)
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					_, _ = w.Write([]byte(mc.body))
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(mc.body)))
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(mc.body))
 			}
 			sp.mu.Unlock()
 
+			recBeforeCase := readStatus()
 			for _, err := range []error{
 				func() error { _, e := cfg.ListModels(t.Context()); return e }(),
 				func() error { _, e := cfg.Action(t.Context(), "access"); return e }(),
@@ -2039,11 +2149,28 @@ func TestListModelsAndCatalogDiagnostics(t *testing.T) {
 					t.Fatalf("expected ErrModelCatalogMalformed, got %v", err)
 				}
 				var mce *ModelCatalogError
-				if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMalformed || mce.Status != http.StatusOK {
-					t.Fatalf("unexpected ModelCatalogError: %+v (%v)", mce, err)
+				if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMalformed || mce.Status != http.StatusOK ||
+					mce.Reason != mc.wantReason || !mce.HasResponseBytes ||
+					mce.ResponseBytes != mc.wantBytes || mce.ResponseTruncated != mc.wantTruncated {
+					t.Fatalf("unexpected ModelCatalogError: got %+v (%v); want reason=%q bytes=%d truncated=%v",
+						mce, err, mc.wantReason, mc.wantBytes, mc.wantTruncated)
 				}
-				if strings.Contains(err.Error(), secretCanary) {
-					t.Fatalf("malformed diagnostic leaked raw response: %v", err)
+				msg := err.Error()
+				if !strings.Contains(msg, mc.wantReason) || !strings.Contains(msg, mc.wantBytesLabel) || !strings.Contains(msg, "req_synth_malformed") {
+					t.Fatalf("diagnostic missing reason/bytes/request_id: %q", msg)
+				}
+				for _, forbidden := range []string{
+					secretCanary,
+					recBeforeCase.Credentials.AccessToken,
+					recBeforeCase.Credentials.RefreshToken,
+					"Bearer ",
+					"Authorization",
+					sp.subject,
+					"owner@example.invalid",
+				} {
+					if strings.Contains(msg, forbidden) {
+						t.Fatalf("malformed diagnostic leaked %q: %v", forbidden, err)
+					}
 				}
 				if rec := readStatus(); rec.Status != StatusConnected {
 					t.Fatalf("expected connected record restored on malformed 200 catalog, got %q", rec.Status)
@@ -2112,4 +2239,188 @@ func TestListModelsAndCatalogDiagnostics(t *testing.T) {
 		}
 	}
 	sp.mu.Unlock()
+}
+
+func TestModelCatalogCompatibilityRegressions(t *testing.T) {
+	service := evalTempServiceDir(t)
+	now := time.Now().UTC()
+	sp := newSyntheticProvider(t, "oaiapp_models_compat", "acct-models-compat")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, sp.hostID, sp.clientID, sp.subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(service, "siwc")
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        "gpt-6.2-sol",
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(func() time.Time { return now }),
+	}
+	if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	// 1. Large realistic catalog (>256 KiB, <4 MiB) containing irrelevant top-level
+	//    and per-model metadata, non-object elements, hidden entries with unexpected
+	//    field types, and reference-compatible slugs/display names parses cleanly.
+	longInstructions := strings.Repeat("You are a helpful coding assistant. ", 600) // ~21.6 KiB per entry
+	unicodeDisplayName := strings.Repeat("—", 100)                                  // 300 UTF-8 bytes, 100 UTF-16 code units
+	entries := []any{
+		// Non-object elements in models array must be ignored (matching !isObject(model)).
+		nil,
+		42,
+		"non-object-entry",
+		[]string{"unexpected"},
+		true,
+		// Hidden entries with unexpected field types must be ignored before field validation.
+		map[string]any{
+			"visibility":   "hide",
+			"slug":         12345,
+			"display_name": map[string]any{"en": "Hidden Object Name"},
+			"capabilities": []any{"tools", map[string]any{"vision": true}},
+		},
+		map[string]any{
+			"visibility":   nil,
+			"slug":         nil,
+			"display_name": []string{"array-name"},
+		},
+		map[string]any{
+			"visibility":   999,
+			"slug":         "",
+			"display_name": false,
+		},
+		map[string]any{
+			"slug":         "missing-visibility-entry",
+			"display_name": 123,
+		},
+		// Listed entry with rich irrelevant metadata.
+		map[string]any{
+			"slug":                       "gpt-6.2-sol",
+			"display_name":               "GPT-6.2 Sol",
+			"visibility":                 "list",
+			"description":                "Primary coding model",
+			"default_reasoning_level":    "medium",
+			"supported_reasoning_levels": []map[string]any{{"effort": "low", "description": "Fast"}, {"effort": "high", "description": "Thorough"}},
+			"context_window":             272000,
+			"base_instructions":          longInstructions,
+			"experimental_flags":         map[string]any{"nested": []any{1, true, nil, "ok"}},
+		},
+		// Listed entry accepted by models.ts (non-strict slug punctuation/spaces,
+		// tab in display name, Unicode > 200 UTF-8 bytes but <= 200 UTF-16 units).
+		map[string]any{
+			"slug":         "gpt-5.4+preview (2026)",
+			"display_name": "GPT-5.4+\tPreview",
+			"visibility":   "list",
+		},
+		map[string]any{
+			"slug":         "gpt-unicode-name",
+			"display_name": unicodeDisplayName,
+			"visibility":   "list",
+		},
+	}
+	// Pad with realistic hidden models so total payload comfortably exceeds maxProtocolBody (256 KiB).
+	for i := 0; i < 16; i++ {
+		entries = append(entries, map[string]any{
+			"slug":              fmt.Sprintf("internal-hidden-%02d", i),
+			"display_name":      map[string]any{"internal_id": i},
+			"visibility":        "hide",
+			"base_instructions": longInstructions,
+			"metadata":          map[string]any{"priority": i, "tags": []string{"internal", "canary"}},
+		})
+	}
+	largePayload, err := json.Marshal(map[string]any{
+		"etag":           "v2-large-catalog",
+		"client_version": "0.169.0",
+		"categories":     []map[string]any{{"id": "coding", "order": 1}},
+		"models":         entries,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(largePayload) <= maxProtocolBody || len(largePayload) >= maxModelCatalogBody {
+		t.Fatalf("expected realistic large fixture between %d and %d bytes, got %d", maxProtocolBody, maxModelCatalogBody, len(largePayload))
+	}
+
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(largePayload)
+	}
+	sp.mu.Unlock()
+
+	models, err := cfg.ListModels(t.Context())
+	if err != nil {
+		t.Fatalf("ListModels rejected valid large realistic catalog (%d bytes): %v", len(largePayload), err)
+	}
+	want := []Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "gpt-5.4+preview (2026)", DisplayName: "GPT-5.4+\tPreview"},
+		{Slug: "gpt-unicode-name", DisplayName: unicodeDisplayName},
+	}
+	if len(models) != len(want) {
+		t.Fatalf("got %d models %+v, want %d %+v", len(models), models, len(want), want)
+	}
+	for i := range want {
+		if models[i] != want[i] {
+			t.Fatalf("model[%d] = %+v, want %+v", i, models[i], want[i])
+		}
+	}
+
+	// Eligibility succeeds for safe configured model present in large catalog.
+	if tok, err := cfg.Action(t.Context(), "access"); err != nil || tok == "" {
+		t.Fatalf("Action(access) failed on large realistic catalog: tok=%q err=%v", tok, err)
+	}
+
+	// Outbound model configuration validation remains strict and rejects unsafe slugs
+	// even if listed in the catalog.
+	unsafeCfg := cfg
+	unsafeCfg.Model = "gpt-5.4+preview (2026)"
+	if err := ValidateModelSlug(unsafeCfg.Model); err == nil {
+		t.Fatalf("ValidateModelSlug unexpectedly accepted unsafe outbound slug %q", unsafeCfg.Model)
+	}
+	if tok, err := unsafeCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) {
+		t.Fatalf("expected outbound unsafe model config to fail closed, got tok=%q err=%v", tok, err)
+	}
+
+	// 2. Malformed visible entry after valid hidden entries fails with the exact reason
+	//    and byte count while preserving hidden-entry tolerance.
+	mixedBad := `{"meta":{"ignored":true},"models":[{"visibility":"hide","slug":123,"display_name":false},{"visibility":"list","slug":"gpt-6.2-sol","display_name":["not-a-string"]}]}`
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(mixedBad))
+	}
+	sp.mu.Unlock()
+
+	_, err = cfg.ListModels(t.Context())
+	var mce *ModelCatalogError
+	if !errors.Is(err, ErrModelCatalogMalformed) || !errors.As(err, &mce) ||
+		mce.Reason != ModelCatalogReasonInvalidFieldType ||
+		!mce.HasResponseBytes || mce.ResponseBytes != int64(len(mixedBad)) || mce.ResponseTruncated {
+		t.Fatalf("expected invalid_field_type with %d bytes, got mce=%+v err=%v", len(mixedBad), mce, err)
+	}
+
+	// 3. Existing authentication response limit (maxProtocolBody = 256 KiB) is preserved.
+	oversizedDiscovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"issuer":"` + DefaultIssuer + `","pad":"` + strings.Repeat("x", maxProtocolBody+64) + `"}`))
+	}))
+	defer oversizedDiscovery.Close()
+	discURL, _ := url.Parse(oversizedDiscovery.URL)
+	base := newProtocolHTTPClient(5 * time.Second)
+	baseTr := base.Transport
+	base.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Scheme = "http"
+		cloned.URL.Host = discURL.Host
+		cloned.Host = discURL.Host
+		return baseTr.RoundTrip(cloned)
+	})
+	authClient := &Client{issuer: DefaultIssuer, resource: DefaultResource, httpClient: base}
+	if _, err := authClient.Discover(t.Context()); err == nil || !errors.Is(err, errBodyTooLarge) {
+		t.Fatalf("expected Discover to preserve 256 KiB maxProtocolBody limit, got %v", err)
+	}
 }
