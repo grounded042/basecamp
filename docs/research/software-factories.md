@@ -1,0 +1,28 @@
+# External architectural research: software factories
+
+Status: Architectural inspiration recorded from owner-supplied research summaries. These references are **not** approved dependencies, implementation authorizations, or requirements to adopt external tools, frameworks, or codebases. See [architecture](../architecture.md) for Basecamp's design and security invariants, and [roadmap](../roadmap.md) for phased milestones and pending evaluations.
+
+## Source provenance and verification boundary
+
+- **Supplied research summaries:** All external reference summaries and owner-endorsed lessons below were supplied directly by the owner without external network access.
+- **Independently verified findings:** None of the external systems listed here were fetched, audited, compiled, or benchmarked as part of recording this document. Do not treat supplied summaries as independently verified source audits, security reviews, or runtime evaluations.
+- **Relationship to pending evaluations:** Candidates such as Symphony and Attractor remain tracked under [pending evaluations](../roadmap.md#pending-evaluations) for independent technical assessment if Basecamp later considers reusing specific ideas or specifications. Any future adoption of external code or dependencies requires explicit owner approval, provenance review, license review, and security verification.
+
+## Owner-endorsed references and lessons
+
+| Reference | Owner-endorsed lessons | Relevant Basecamp direction |
+| --- | --- | --- |
+| [FactoryFactoryImpl](https://mcroydon.github.io/FactoryFactoryImpl/) | Incremental factory maturity, replaceable providers, implementation feedback loops, and monitoring-driven work discovery. | Phased progression across [Milestones 0–5](../roadmap.md#long-term-roadmap-milestones), provider-independent adapters, closed-loop feedback, and deferred discovery separated from implementation authority (Milestone 4). |
+| [StrongDM Software Factory](https://factory.strongdm.ai/) | Independent behavioral acceptance scenarios and verification of intent rather than merely passing implementation-controlled tests. | Protected acceptance criteria and independent isolated verification that implementation agents cannot modify or weaken (Milestone 3 and permanent security invariants). |
+| [OpenAI Symphony](https://github.com/openai/symphony) | Durable work coordination, scheduling, and reconciliation. | Trusted daemon ownership of durable work state, explicit scheduling boundaries, and safe reconciliation across interruptions (Milestones 1–3). |
+| [OpenAI Performance Factory](https://openai.com/index/how-openai-performance-factory-keeps-chatgpt-fast/) | Persistent tasks, event-driven resumption, and engineering workflows independent of individual agent lifetimes. | Separating durable tasks and project context from ephemeral execution attempts and context windows; event-driven resumption on CI or review feedback (Milestones 2–3). |
+| [Stripe Minions](https://stripe.dev/blog/minions-stripes-one-shot-end-to-end-coding-agents-part-2) | Deterministic orchestration combined with agent judgment and automated correction. | Trusted Go state machine and policy enforcement paired with untrusted agent execution and bounded automated revision loops (Milestone 3). |
+| [StrongDM Attractor](https://github.com/strongdm/attractor) | Explicit workflow steps and outcome routing. | Smallest explicit Go workflow steps and deterministic outcome transitions without prematurely adopting a generic workflow engine (Milestone 3). |
+
+## How Basecamp applies these lessons
+
+1. **Deterministic control surrounds untrusted judgment.** Following the deterministic-orchestration pattern (Stripe Minions, Attractor) under Basecamp's security model, trusted Go code owns authorization, credential handling, task assignments, lifecycle state transitions, verification orchestration, and PR-only publication. Agent judgment runs inside isolated, least-privilege workers and never directly grants permissions or mutates trusted control state.
+2. **Work outlives individual agent sessions.** Following persistent task and coordination patterns (OpenAI Performance Factory, OpenAI Symphony), Basecamp separates durable project knowledge (Milestone 2) and durable tasks (Milestone 3) from individual execution attempts, provider sessions, and context-window limits. Interrupted or event-paused work resumes through explicit trusted reconciliation rather than opaque agent loops.
+3. **Verification tests intent independently.** Following behavioral acceptance verification (StrongDM Software Factory), implementation agents cannot edit protected acceptance criteria, verification harnesses, or security tests. Independent isolated verification checks behavioral intent alongside deterministic build, test, and CI checks.
+4. **Incremental maturity with strict authority separation.** Following staged factory evolution (FactoryFactoryImpl), Basecamp stabilizes reliable everyday owner-directed operation and operator ergonomics first (Milestone 1) before adding project-oriented Outpost workflows (Milestone 2), closed-loop revisions (Milestone 3), deferred monitoring-driven work discovery separated from implementation authority (Milestone 4), and PR-only self-improvement proposals subject to human review (Milestone 5).
+5. **Simplicity and dependency discipline remain mandatory.** Basecamp adapts architectural patterns in small, auditable Go standard-library-first code rather than importing heavy frameworks or generic workflow engines prematurely, and preserves its prohibition on JavaScript, TypeScript, Node.js, and npm dependencies in Basecamp's own implementation, build, runtime, and tests.

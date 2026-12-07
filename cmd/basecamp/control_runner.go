@@ -17,6 +17,7 @@ import (
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/secretstore"
 	"github.com/grounded042/basecamp/internal/siwc"
+	"github.com/grounded042/basecamp/internal/tart"
 )
 
 const mockTimeout = 10 * time.Second
@@ -177,7 +178,7 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	defer lock.Close()
-	return nil, policy.executeJob(ctx, dir, j.Task, policy.Subscription.Action, nil,
+	return nil, policy.executeJob(tart.WithStorageNotice(ctx, log), dir, j.Task, policy.Subscription.Action, nil,
 		standingExecution{id: j.ID, recheck: func() error {
 			if _, _, err := r.grant(p.ID, p.Pin); err != nil {
 				return err
