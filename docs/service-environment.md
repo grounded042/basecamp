@@ -35,6 +35,7 @@ Enabling `services.basecamp.enable = true` reuses the verified dedicated-account
 | `services.basecamp.package` | `package` (`basecamp`) | Pinned production `basecamp` package (`CGO_ENABLED=0`, zero synthetic endpoint overrides, zero Keychain/JS/Node deps). |
 | `services.basecamp.accountId` | `int` (`5500`) | Reserved non-admin UID and GID for `basecamp`. |
 | `services.basecamp.allowStanding` | `bool` (`false`) | Pass `-allow-standing` to `basecamp serve` (fail-closed default; still requires registered SHA-256-pinned policies, unexpired allowance, and enrolled credentials). |
+| `services.basecamp.tartStorage` | `null` or APFS volume settings (`null`) | Opt in to [dedicated Tart execution storage](tart-storage.md). |
 | `services.basecamp.rex.enable` | `bool` (`true`) | Enable the dedicated headless Rex server LaunchDaemon (`org.basecamp.rex`) when `services.basecamp.enable = true`; set `false` to opt out. |
 | `services.basecamp.rex.package` | `package` (`rex-server`) | Pinned Basecamp `rex-server` package (`1.0.1`, API revision 31) providing the complete vendor-signed `libexec/RexServer.rex` bundle. |
 

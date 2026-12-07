@@ -3,6 +3,7 @@ package tart
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -33,6 +34,10 @@ type Provisioner struct {
 type worker struct {
 	tart string
 	dir  string
+
+	storage     *os.Root
+	storageName string
+	storageInfo os.FileInfo
 }
 
 func (p Provisioner) Provision(ctx context.Context) (job.Worker, error) {
@@ -63,10 +68,68 @@ func (p Provisioner) Provision(ctx context.Context) (job.Worker, error) {
 		return nil, err
 	}
 	w := &worker{tart: p.Tart, dir: dir}
+	if err := w.attachStorage(ctx); err != nil {
+		return w, err
+	}
 	if err := w.prepare(ctx, p.Image, strings.ToLower(p.SHA256)); err != nil {
 		return w, err
 	}
 	return w, nil
+}
+
+func (w *worker) attachStorage(ctx context.Context) error {
+	cfg, err := storageFromEnv()
+	if err != nil || cfg == nil {
+		return storageNotice(ctx, "", err)
+	}
+	root, warning, err := cfg.open()
+	if err != nil {
+		return storageNotice(ctx, "", err)
+	}
+	if err := w.useStorage(root); err != nil {
+		root.Close()
+		return storageNotice(ctx, "", err)
+	}
+	return storageNotice(ctx, warning, nil)
+}
+
+func (w *worker) useStorage(root *os.Root) error {
+	var nonce [8]byte
+	rand.Read(nonce[:])
+	name := "job-" + hex.EncodeToString(nonce[:])
+	if err := root.Mkdir(name, 0o700); err != nil {
+		return err
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return errors.Join(err, root.RemoveAll(name))
+	}
+	w.storage, w.storageName, w.storageInfo = root, name, info
+	return nil
+}
+
+func (w *worker) tartHome() string {
+	if w.storage != nil {
+		return filepath.Join(w.storage.Name(), w.storageName)
+	}
+	return filepath.Join(w.dir, "tart")
+}
+
+func (w *worker) vmPath(name string) string {
+	return filepath.Join(w.tartHome(), "vms", vmName, name)
+}
+
+func (w *worker) checkStorage() error {
+	if w.storage == nil {
+		return nil
+	}
+	// The open root pins the volume. Refuse a missing or replaced inventory
+	// before Tart can resolve its absolute path and create directories there.
+	info, err := os.Lstat(w.tartHome())
+	if err != nil || !os.SameFile(info, w.storageInfo) {
+		return fmt.Errorf("external Tart inventory is unavailable or changed at %s", w.tartHome())
+	}
+	return nil
 }
 
 func (w *worker) prepare(ctx context.Context, image, digest string) error {
@@ -83,7 +146,11 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 	if err := os.Symlink(self, filepath.Join(bin, "softnet")); err != nil {
 		return err
 	}
-	version, err := w.command(ctx, "--version").Output()
+	cmd, err := w.command(ctx, "--version")
+	if err != nil {
+		return err
+	}
+	version, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("check Tart version: %w", err)
 	}
@@ -96,7 +163,7 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 	if err := w.checked(ctx, "set", "--cpu", "4", "--memory", "4096", "--disk", image, vmName); err != nil {
 		return err
 	}
-	path := filepath.Join(w.dir, "tart", "vms", vmName, "disk.img")
+	path := w.vmPath("disk.img")
 	copyInfo, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -115,14 +182,20 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 }
 
 func (w *worker) Destroy(ctx context.Context) error {
-	dir := filepath.Join(w.dir, "tart", "vms", vmName)
+	if w.storage != nil {
+		defer w.storage.Close()
+	}
+	if err := w.checkStorage(); err != nil {
+		return err
+	}
+	dir := w.vmPath("")
 	if _, err := os.Lstat(dir); err == nil {
 		// The foreground VM command has exited. If its VM is still marked
 		// running, try an explicit stop in this private inventory.
 		if err := w.checked(ctx, "delete", vmName); err != nil {
 			stopErr := w.checked(ctx, "stop", "--timeout", "10", vmName)
 			if retryErr := w.checked(ctx, "delete", vmName); retryErr != nil {
-				return fmt.Errorf("%w (private Tart home: %s)", errors.Join(err, stopErr, retryErr), filepath.Join(w.dir, "tart"))
+				return fmt.Errorf("%w (private Tart home: %s)", errors.Join(err, stopErr, retryErr), w.tartHome())
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -131,25 +204,40 @@ func (w *worker) Destroy(ctx context.Context) error {
 	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("Tart VM still present at %s", dir)
 	}
+	if w.storage != nil {
+		if err := w.storage.RemoveAll(w.storageName); err != nil {
+			return fmt.Errorf("remove private Tart home %s: %w", w.tartHome(), err)
+		}
+	}
 	return os.RemoveAll(w.dir)
 }
 
-func (w *worker) command(ctx context.Context, args ...string) *exec.Cmd {
+func (w *worker) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	if err := w.checkStorage(); err != nil {
+		return nil, err
+	}
 	cmd := exec.CommandContext(ctx, w.tart, args...)
 	cmd.Dir = w.dir
+	if w.storage != nil {
+		cmd.Dir = w.tartHome()
+	}
 	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = []string{
 		"HOME=" + w.dir,
-		"TART_HOME=" + filepath.Join(w.dir, "tart"),
+		"TART_HOME=" + w.tartHome(),
 		"TMPDIR=" + w.dir,
 		"PATH=" + filepath.Join(w.dir, "bin"),
 		"LC_ALL=C",
 	}
-	return cmd
+	return cmd, nil
 }
 
 func (w *worker) checked(ctx context.Context, args ...string) error {
-	return run(ctx, w.command(ctx, args...))
+	cmd, err := w.command(ctx, args...)
+	if err != nil {
+		return err
+	}
+	return run(ctx, cmd)
 }
 
 func run(ctx context.Context, cmd *exec.Cmd) error {
@@ -206,13 +294,20 @@ func verify(ctx context.Context, path, digest string) error {
 
 // bootOffline runs the copy until the guest powers off or the context ends.
 func (w *worker) bootOffline(ctx context.Context, input, result string) error {
-	return run(ctx, w.bootCommand(ctx, input, result))
+	cmd, err := w.bootCommand(ctx, input, result)
+	if err != nil {
+		return err
+	}
+	return run(ctx, cmd)
 }
 
-func (w *worker) bootCommand(ctx context.Context, input, result string) *exec.Cmd {
-	cmd := w.command(ctx, "run", "--no-graphics", "--no-audio", "--no-clipboard",
+func (w *worker) bootCommand(ctx context.Context, input, result string) (*exec.Cmd, error) {
+	cmd, err := w.command(ctx, "run", "--no-graphics", "--no-audio", "--no-clipboard",
 		"--no-pointer", "--no-keyboard", "--net-softnet",
 		"--disk="+input+":ro", "--disk="+result, "--", vmName)
+	if err != nil {
+		return nil, err
+	}
 	// Cancel the whole private process group, including Tart's packet sink,
 	// before the job runner deletes this VM. No fallback attachment is tried.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -223,5 +318,5 @@ func (w *worker) bootCommand(ctx context.Context, input, result string) *exec.Cm
 		}
 		return err
 	}
-	return cmd
+	return cmd, nil
 }

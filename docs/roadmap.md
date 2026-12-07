@@ -30,6 +30,8 @@ The owner approved evaluating the maintained ghostty-next fork and prefers upstr
 
 The disposable Basecamp relay subsequently connected the pinned GhosttyNextKit surface to the same live Rex 1.0.1 fixture on macOS and iPhone 17e Simulator. Both native live checks and recorded snapshot regressions passed. The live Go test verified synthetic access denial, ordered canonical resize and ownership handoff with a concurrent Rex attachment, independent official Rex CLI access across reconnect, and slow-reader eviction with the PTY still responsive. Fresh attachment restores the current screen and history. In-stream resize applies Rex's grid with the mirror's clip/pad behavior. Owner review and physical-device acceptance are pending. Remote authentication, production transport and isolation, and attachment to an actual isolated task remain gated. [Live relay evidence and reproduction](outpost-terminal-spike.md#live-basecamp-terminal-relay--2026-12-04-utc)
 
+The dedicated service has a candidate for optional APFS-backed Tart job inventories. External storage refusal, capacity thresholds, subprocess environment, and the default temporary inventory have deterministic coverage. Verification with the provisioned SSD and a live offline worker remains an owner-operated acceptance step. See [dedicated Tart storage](tart-storage.md).
+
 ## Current implementation priorities
 
 These are proposed slices for review, not a blanket implementation order or authorization. Work on product design and read-only technical diagnosis can proceed independently. No new coding-agent assignment until the owner approves a bounded scope, acceptance criteria, development allowance and stopping conditions.

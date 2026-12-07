@@ -41,6 +41,14 @@
             # standing policy are enrolled and explicitly authorized.
             allowStanding = false;
 
+            # Optional dedicated APFS storage, provisioned before activation.
+            # tartStorage = {
+            #   mountPoint = "/Volumes/Basecamp";
+            #   volumeUUID = "REPLACE-WITH-THE-APFS-VOLUME-UUID";
+            #   warnFreeGB = 150;
+            #   minFreeGB = 100;
+            # };
+
             # Dedicated headless Rex LaunchDaemon (org.basecamp.rex) is enabled
             # by default using Basecamp's pinned, vendor-signed rex-server
             # package (Rex 1.0.1, API revision 31). It runs strictly under the

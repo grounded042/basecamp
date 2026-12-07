@@ -34,14 +34,19 @@ func (w *worker) StartRemote(ctx context.Context, req job.Request, verifier [sha
 		return nil, fmt.Errorf("stage result disk: %w", err)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	cmd, err := w.bootCommand(runCtx, input, result)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	s := &remoteSession{
-		socket: filepath.Join(w.dir, "tart", "vms", vmName, "control.sock"),
+		socket: w.vmPath("control.sock"),
 		result: result,
 		stop:   cancel,
 		done:   make(chan struct{}),
 	}
 	go func() {
-		s.runErr = run(runCtx, w.bootCommand(runCtx, input, result))
+		s.runErr = run(runCtx, cmd)
 		close(s.done)
 	}()
 	if err := s.waitReady(ctx); err != nil {
