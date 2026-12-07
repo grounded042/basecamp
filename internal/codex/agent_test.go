@@ -1,16 +1,20 @@
 package codex
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/job"
+	"github.com/grounded042/basecamp/internal/remotewire"
 )
 
 func TestTransportFailureAndCancellation(t *testing.T) {
@@ -102,4 +106,160 @@ func TestExecutorReadinessFailureIsRecorded(t *testing.T) {
 		events[1].Reason != execution.ExecutorFailed {
 		t.Fatalf("unexpected executor evidence: %v", events)
 	}
+}
+
+func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage), onInterrupt func()) (*rpc, func()) {
+	t.Helper()
+	childRead, hostWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &rpc{
+		input:    hostWrite,
+		messages: make(chan rpcMessage),
+		stop:     make(chan struct{}),
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer childRead.Close()
+		defer close(app.messages)
+		scanner := bufio.NewScanner(childRead)
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+				return
+			}
+			reply := func(res any) {
+				b, _ := json.Marshal(res)
+				app.messages <- rpcMessage{ID: req.ID, Result: b}
+			}
+			switch req.Method {
+			case "initialize":
+				reply(map[string]any{})
+			case "initialized":
+			case "environment/info":
+				reply(map[string]any{"cwd": "file://" + remotewire.Workspace})
+			case "thread/start":
+				reply(map[string]any{
+					"cwd":                   remotewire.Workspace,
+					"runtimeWorkspaceRoots": []string{remotewire.Workspace},
+					"model":                 "gpt-6.2-sol",
+					"modelProvider":         subscriptionProvider,
+					"thread":                map[string]string{"id": "thr_1"},
+				})
+			case "environment/status":
+				var p struct {
+					EnvironmentID string `json:"environmentId"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				if p.EnvironmentID == "local" {
+					reply(map[string]string{"status": "unknown"})
+				} else {
+					reply(map[string]string{"status": "ready"})
+				}
+			case "turn/start":
+				reply(map[string]any{"turn": map[string]string{"id": "turn_1", "status": "in_progress"}})
+				if onTurnStart != nil {
+					onTurnStart(app.messages)
+				}
+			case "turn/interrupt":
+				if onInterrupt != nil {
+					onInterrupt()
+				}
+				reply(map[string]any{})
+			}
+		}
+	}()
+	return app, func() {
+		_ = hostWrite.Close()
+		<-done
+	}
+}
+
+func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
+	t.Run("active turn with no deadline runs quietly until completion", func(t *testing.T) {
+		turnStarted := make(chan struct{})
+		completeNow := make(chan struct{})
+		app, cleanup := startSyntheticRPC(t, func(messages chan<- rpcMessage) {
+			close(turnStarted)
+			<-completeNow
+			messages <- rpcMessage{
+				Method: "turn/completed",
+				Params: []byte(`{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}`),
+			}
+		}, nil)
+		defer cleanup()
+
+		readyCalled := make(chan struct{})
+		done := make(chan error, 1)
+		// Pass context.Background() (no deadline) and timeout=0 (unset) to prove
+		// runTurn imposes bounded control deadlines on setup/turn/start without
+		// imposing an arbitrary turn deadline on active execution.
+		go func() {
+			done <- runTurn(context.Background(), app, "long quiet build", "gpt-6.2-sol", subscriptionProvider, 0, func() error {
+				close(readyCalled)
+				return nil
+			})
+		}()
+		select {
+		case <-readyCalled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("setup did not become ready")
+		}
+		select {
+		case <-turnStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("turn/start did not run")
+		}
+		time.Sleep(40 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Fatalf("active quiet turn ended prematurely: %v", err)
+		default:
+		}
+		close(completeNow)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runTurn failed: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("runTurn did not finish after turn/completed")
+		}
+	})
+
+	t.Run("owner cancellation interrupts active turn cleanly", func(t *testing.T) {
+		started := make(chan struct{})
+		interrupted := make(chan struct{})
+		app, cleanup := startSyntheticRPC(t, func(messages chan<- rpcMessage) {
+			// Unbuffered send guarantees runTurn has completed turn/start and
+			// is actively blocked inside waitTurn before cancel() runs.
+			messages <- rpcMessage{Method: "item/started"}
+			close(started)
+		}, func() {
+			close(interrupted)
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- runTurn(ctx, app, "cancel active work", "gpt-6.2-sol", subscriptionProvider, 0, func() error { return nil })
+		}()
+		<-started
+		cancel()
+		select {
+		case <-interrupted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("owner cancellation did not send bounded turn/interrupt")
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
 }

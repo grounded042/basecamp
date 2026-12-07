@@ -13,10 +13,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/secretstore"
+	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
@@ -130,7 +130,8 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	profile := control.Profile{Pin: digest, Mode: grant.Mode}
 	if grant.Mode == "mock" {
 		profile.Allowed = true
-		profile.WorkerSeconds = int(mockTimeout.Seconds())
+		secs := int(mockTimeout.Seconds())
+		profile.MaxTaskSeconds = &secs
 		return profile, nil
 	}
 	dir, err := standingDir(grant.Policy)
@@ -146,10 +147,17 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 		return profile, errors.New("standing attempt ledger is unavailable")
 	}
 	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
+	profile.Model = p.Subscription.Model
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
-	profile.InferenceRequests = codex.SubscriptionRequestLimit
-	profile.WorkerSeconds = int(standingWorkerTimeout.Seconds())
-	profile.Allowed = r.allowStanding && p.checkUsage(time.Now()) == nil && used < p.MaxAttempts
+	if p.MaxInferenceRequests != nil && *p.MaxInferenceRequests > 0 {
+		v := *p.MaxInferenceRequests
+		profile.MaxInferenceRequests = &v
+	}
+	if p.MaxTaskSeconds != nil && *p.MaxTaskSeconds > 0 {
+		v := *p.MaxTaskSeconds
+		profile.MaxTaskSeconds = &v
+	}
+	profile.Allowed = r.allowStanding && p.checkUsage(time.Now()) == nil && siwc.ValidateModelSlug(p.Subscription.Model) == nil && used < p.MaxAttempts
 	return profile, nil
 }
 
@@ -170,8 +178,6 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	defer lock.Close()
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Minute)
-	defer cancel()
 	return nil, policy.executeJob(tart.WithStorageNotice(ctx, log), dir, j.Task, policy.Subscription.Action, nil,
 		standingExecution{id: j.ID, recheck: func() error {
 			if _, _, err := r.grant(p.ID, p.Pin); err != nil {

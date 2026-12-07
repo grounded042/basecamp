@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
+	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
@@ -191,6 +193,7 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 		AppKeyDir: filepath.Join(dir, "github-app"), Publisher: publisher,
 		PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))),
 		AllowedPaths:    []string{"basecamp-command.txt", "basecamp-patch.txt"},
+		Subscription:    siwc.Config{Model: siwc.DefaultModel},
 	}
 	var draft int64
 	ctx = execution.WithObserver(ctx, func(event execution.Event) error {
@@ -227,21 +230,30 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 	for _, tc := range []struct {
 		name                                                  string
+		model                                                 string
+		omitModel                                             bool
 		publisherFailure                                      bool
 		sessionErr                                            error
 		invalidToken, expire, exhausted, changePolicy, cancel bool
 		wantStage                                             execution.Stage
 		wantReason                                            execution.Reason
+		wantHTTPStatus                                        int
 		wantAttempts, wantPublisher, wantSession              int
 	}{
 		{name: "expired", expire: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "exhausted", exhausted: true, wantStage: execution.Policy, wantReason: execution.AllowanceExhausted, wantAttempts: 1},
+		{name: "missing model in policy", omitModel: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
+		{name: "invalid model in policy", model: "bad model", wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
 		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
 		{name: "unsafe subscription store", sessionErr: siwc.ErrUnsafeStore, wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "renewal intent write refused before dispatch", sessionErr: siwc.ErrRotationStorage, wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revoked", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevokedAfterStorageFailure), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
 		{name: "renewal write refused and revocation unconfirmed", sessionErr: errors.Join(siwc.ErrRotationStorage, siwc.ErrRevocationFailed), wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
+		{name: "missing approved model", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindMissingModel, Model: "gpt-6.2-sol", Status: 200, Cause: siwc.ErrModelNotAvailable}), wantStage: execution.Subscription, wantReason: execution.EligibilityFailed, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog provider HTTP 503", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindHTTPFailure, Model: "gpt-6.2-sol", Status: 503, Code: "service_unavailable", Cause: siwc.ErrModelCatalogHTTP}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogHTTPFailed, wantHTTPStatus: 503, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog malformed", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindMalformed, Model: "gpt-6.2-sol", Status: 200, Code: "invalid_model_catalog", Cause: siwc.ErrModelCatalogMalformed}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogMalformed, wantPublisher: 1, wantSession: 1},
+		{name: "model catalog network failure", sessionErr: errors.Join(siwc.ErrEligibility, &siwc.ModelCatalogError{Kind: siwc.ModelCatalogKindNetwork, Model: "gpt-6.2-sol", Code: "network_error", Cause: siwc.ErrModelCatalogNetwork}), wantStage: execution.Subscription, wantReason: execution.ModelCatalogNetworkFailed, wantPublisher: 1, wantSession: 1},
 		{name: "invalid access token", invalidToken: true, wantStage: execution.Subscription, wantReason: execution.SessionInvalid, wantPublisher: 1, wantSession: 1},
 		{name: "policy changed during preflight", changePolicy: true, wantStage: execution.Admission, wantReason: execution.PolicyUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "cancel before reservation", cancel: true, wantStage: execution.Admission, wantReason: execution.Canceled, wantPublisher: 1, wantSession: 1},
@@ -301,6 +313,10 @@ done
 			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			model := tc.model
+			if model == "" && !tc.omitModel {
+				model = siwc.DefaultModel
+			}
 			p := standingPolicy{
 				ExpiresAt: time.Now().Add(time.Minute), MaxAttempts: 1, IncludedUsageOnly: true,
 				Tart: "/usr/bin/false", Image: filepath.Join(dir, "absent-image"), ImageSHA256: strings.Repeat("a", 64),
@@ -308,6 +324,7 @@ done
 				InstallationID: 3,
 				AppKeyDir:      filepath.Join(dir, "github-app"), Publisher: path,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(script))), AllowedPaths: []string{"README.md"},
+				Subscription: siwc.Config{Model: model},
 			}
 			if tc.expire {
 				p.ExpiresAt = time.Now().Add(-time.Minute)
@@ -366,7 +383,7 @@ done
 			}
 			n, _ := countAttempts(dir)
 			calls, _ := os.ReadFile(seen)
-			if firstFailure.Stage != tc.wantStage || firstFailure.Reason != tc.wantReason || n != tc.wantAttempts ||
+			if firstFailure.Stage != tc.wantStage || firstFailure.Reason != tc.wantReason || firstFailure.HTTPStatus != tc.wantHTTPStatus || n != tc.wantAttempts ||
 				strings.Count(string(calls), "verify") != tc.wantPublisher || sessionCalls != tc.wantSession {
 				t.Fatalf("stage or side effects: events %v, attempts %d, publisher %q, SIWC %d", events, n, calls, sessionCalls)
 			}
@@ -466,6 +483,7 @@ done
 		Subscription: siwc.Config{
 			Registration: regPath,
 			StoreDir:     storeDir,
+			Model:        siwc.DefaultModel,
 		},
 	}
 
@@ -613,6 +631,7 @@ done
 				AppKeyDir: filepath.Join(dir, "github-app"), Publisher: pubPath,
 				PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))),
 				AllowedPaths:    []string{"README.md"},
+				Subscription:    siwc.Config{Model: siwc.DefaultModel},
 			}
 			session := func(context.Context, string) (string, error) {
 				payload := fmt.Sprintf(`{"iss":"https://auth.openai.com","aud":"https://api.openai.com/v1","client_id":"oaiapp_fixture","scope":"chatgpt.tokens.use.direct resource.invoke","exp":%d}`, time.Now().Add(time.Hour).Unix())
@@ -640,4 +659,252 @@ done
 			}
 		})
 	}
+}
+
+func TestSubscriptionModelsOutputFormatting(t *testing.T) {
+	var buf bytes.Buffer
+	models := []siwc.Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "custom-model", DisplayName: "Custom Model"},
+	}
+	if err := writeSubscriptionModels(&buf, "gpt-6.2-sol", models); err != nil {
+		t.Fatal(err)
+	}
+	var got subscriptionModelsOutput
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON output: %v\n%s", err, buf.String())
+	}
+	if got.ConfiguredModel != "gpt-6.2-sol" || got.ConfiguredModelAvailable == nil || !*got.ConfiguredModelAvailable ||
+		len(got.Models) != 2 || got.Models[0].Slug != "gpt-6.2-sol" || got.Models[0].DisplayName != "GPT-6.2 Sol" {
+		t.Fatalf("unexpected formatted models output: %+v", got)
+	}
+
+	buf.Reset()
+	if err := writeSubscriptionModels(&buf, "gpt-6.1-sol", models); err != nil {
+		t.Fatal(err)
+	}
+	got = subscriptionModelsOutput{}
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ConfiguredModel != "gpt-6.1-sol" || got.ConfiguredModelAvailable == nil || *got.ConfiguredModelAvailable {
+		t.Fatalf("expected unavailable configured model to report false: %+v", got)
+	}
+
+	// Empty catalog with no configured model encodes [] (never null) and omits configured fields.
+	buf.Reset()
+	if err := writeSubscriptionModels(&buf, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"models": []`) || strings.Contains(buf.String(), "configured_model") {
+		t.Fatalf("unexpected empty catalog JSON:\n%s", buf.String())
+	}
+}
+
+type syntheticProvisioner struct {
+	provision func(context.Context) (job.Worker, error)
+}
+
+func (p syntheticProvisioner) Provision(ctx context.Context) (job.Worker, error) {
+	return p.provision(ctx)
+}
+
+type syntheticWorker struct {
+	destroy func(context.Context) error
+}
+
+func (w syntheticWorker) Destroy(ctx context.Context) error { return w.destroy(ctx) }
+
+type syntheticAgent struct {
+	run func(context.Context, job.Worker, job.Request) ([]byte, error)
+}
+
+func (a syntheticAgent) Run(ctx context.Context, w job.Worker, req job.Request) ([]byte, error) {
+	return a.run(ctx, w, req)
+}
+
+func TestStandingExecutionLifecycle(t *testing.T) {
+	setupFixture := func(t *testing.T, expiresAt time.Time) (string, standingPolicy) {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		git := func(args ...string) {
+			t.Helper()
+			if out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput(); err != nil {
+				t.Fatalf("fixture git %v: %v %s", args, err, out)
+			}
+		}
+		git("init", "--quiet", "--template=", "--object-format=sha1", "--initial-branch=main")
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("baseline\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "--", "README.md")
+		git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "base")
+
+		pubPath := filepath.Join(dir, "publisher")
+		pubScript := `#!/bin/sh
+set -eu
+mode=$2
+for stage in app_signing app_scope repository_base installation_token_cleanup; do
+  printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
+done
+if [ "$mode" = -confirm-publish ]; then
+  printf '{"stage":"github_branch","outcome":"passed"}\n'
+  printf '{"stage":"github_draft","outcome":"passed","pull_request":17}\n'
+fi
+printf '{"stage":"publisher","outcome":"passed"}\n'
+`
+		if err := os.WriteFile(pubPath, []byte(pubScript), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p := standingPolicy{
+			ExpiresAt: expiresAt, MaxAttempts: 1, IncludedUsageOnly: true,
+			Tart: "/usr/bin/false", Image: filepath.Join(dir, "img"), ImageSHA256: strings.Repeat("a", 64),
+			Codex: "/usr/bin/false", Source: dir, Repository: "owner/repo", RepositoryID: 1, TargetBranch: "main",
+			AppID: 2, InstallationID: 3, AppKeyDir: filepath.Join(dir, "github-app"),
+			Publisher: pubPath, PublisherSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(pubScript))),
+			AllowedPaths: []string{"README.md"},
+			Subscription: siwc.Config{Model: siwc.DefaultModel},
+		}
+		return dir, p
+	}
+
+	validPatch := []byte("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-baseline\n+updated\n")
+
+	t.Run("unset limits impose no 120s or 6m deadline and preserve policy expiry", func(t *testing.T) {
+		wantExpiry := time.Now().Add(10 * time.Hour).Truncate(time.Second)
+		dir, p := setupFixture(t, wantExpiry)
+
+		var agentDeadline time.Time
+		var hasDeadline, cleaned bool
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(context.Context) error { cleaned = true; return nil }}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			agentDeadline, hasDeadline = agentCtx.Deadline()
+			return validPatch, nil
+		}}
+
+		var draft int64
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			if e.Stage == execution.Draft && e.Outcome == execution.Passed {
+				draft = e.PullRequest
+			}
+			return nil
+		})
+		if err := p.executeJob(ctx, dir, "Update README", nil, agent, standingExecution{
+			id:          "long-unbounded",
+			provisioner: prov,
+		}); err != nil {
+			t.Fatalf("standing job failed: %v", err)
+		}
+		if !hasDeadline || !agentDeadline.Equal(wantExpiry) {
+			t.Fatalf("expected agent deadline to equal standing policy expiry %v, got has=%t deadline=%v", wantExpiry, hasDeadline, agentDeadline)
+		}
+		if !cleaned || draft != 17 {
+			t.Fatalf("expected cleanup and draft #17, got cleaned=%t draft=%d", cleaned, draft)
+		}
+	})
+
+	t.Run("standing policy expiry stops active execution and preserves attempt charge", func(t *testing.T) {
+		dir, p := setupFixture(t, time.Now().Add(250*time.Millisecond))
+
+		var cleaned bool
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(cleanupCtx context.Context) error {
+				if cleanupCtx.Err() != nil {
+					t.Error("cleanup inherited policy expiry")
+				}
+				cleaned = true
+				return nil
+			}}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			<-agentCtx.Done()
+			cause := context.Cause(agentCtx)
+			return nil, execution.Finish(agentCtx, execution.Turn, execution.TurnFailed, cause)
+		}}
+
+		var events []execution.Event
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		err := p.executeJob(ctx, dir, "Long task hitting policy expiry", nil, agent, standingExecution{
+			id:          "policy-expiry",
+			provisioner: prov,
+		})
+		if !errors.Is(err, execution.ErrPolicyExpired) || !cleaned {
+			t.Fatalf("expected ErrPolicyExpired with cleanup, got cleaned=%t err=%v", cleaned, err)
+		}
+		if n, _ := countAttempts(dir); n != 1 {
+			t.Fatalf("attempt must remain charged (no automatic refund), got %d", n)
+		}
+		foundExpired := false
+		for _, ev := range events {
+			if ev.Outcome == execution.Failed && ev.Reason == execution.PolicyExpired {
+				foundExpired = true
+			}
+		}
+		if !foundExpired {
+			t.Fatalf("missing durable standing_authorization_expired event: %v", events)
+		}
+	})
+
+	t.Run("owner cancellation stops active execution with deterministic cleanup", func(t *testing.T) {
+		dir, p := setupFixture(t, time.Now().Add(time.Hour))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var cleaned bool
+		started := make(chan struct{})
+		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
+			return syntheticWorker{destroy: func(cleanupCtx context.Context) error {
+				if cleanupCtx.Err() != nil {
+					t.Error("cleanup inherited owner cancellation")
+				}
+				cleaned = true
+				return nil
+			}}, nil
+		}}
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+			close(started)
+			<-agentCtx.Done()
+			cause := context.Cause(agentCtx)
+			return nil, execution.Finish(agentCtx, execution.Turn, execution.TurnFailed, cause)
+		}}
+
+		var events []execution.Event
+		obsCtx := execution.WithObserver(ctx, func(e execution.Event) error {
+			events = append(events, e)
+			return nil
+		})
+		done := make(chan error, 1)
+		go func() {
+			done <- p.executeJob(obsCtx, dir, "Cancel active standing job", nil, agent, standingExecution{
+				id:          "owner-cancel",
+				provisioner: prov,
+			})
+		}()
+		<-started
+		cancel()
+		err := <-done
+		if !errors.Is(err, context.Canceled) || !cleaned {
+			t.Fatalf("expected context.Canceled with cleanup, got cleaned=%t err=%v", cleaned, err)
+		}
+		if n, _ := countAttempts(dir); n != 1 {
+			t.Fatalf("charged attempt must remain charged on cancel, got %d", n)
+		}
+		foundCancel := false
+		for _, ev := range events {
+			if ev.Stage == execution.Turn && ev.Outcome == execution.Failed && ev.Reason == execution.Canceled {
+				foundCancel = true
+			}
+		}
+		if !foundCancel {
+			t.Fatalf("missing durable canceled event: %v", events)
+		}
+	})
 }

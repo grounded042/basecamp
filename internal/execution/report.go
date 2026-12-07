@@ -17,6 +17,7 @@ type (
 const (
 	Policy              Stage = "policy"
 	Subscription        Stage = "subscription_preflight"
+	SubscriptionRenewal Stage = "subscription_renewal"
 	PublishingPreflight Stage = "publishing_preflight"
 	Admission           Stage = "attempt_admission"
 	Provision           Stage = "worker_provision"
@@ -50,50 +51,86 @@ const (
 )
 
 const (
-	PolicyUnavailable        Reason = "check_pinned_policy_and_source"
-	AllowanceExhausted       Reason = "standing_allowance_exhausted"
-	SessionUnavailable       Reason = "check_subscription_enrollment_and_store_access"
-	legacySessionUnavailable Reason = "check_subscription_enrollment_and_keychain_access"
-	SessionMissing           Reason = "subscription_item_missing"
-	SessionStorage           Reason = "subscription_rotation_could_not_be_saved"
-	RenewalNotReady          Reason = "wait_for_subscription_renewal_eligibility"
-	RenewalFailed            Reason = "check_subscription_renewal_or_reenroll"
-	EligibilityFailed        Reason = "check_access_to_the_approved_subscription_model"
-	SessionInvalid           Reason = "subscription_access_token_invalid_or_expiring"
-	PublisherUnavailable     Reason = "check_publisher_pin_or_child_protocol"
-	AdmissionBlocked         Reason = "check_if_project_is_paused"
-	LedgerUnavailable        Reason = "check_attempt_ledger"
-	ProvisionFailed          Reason = "check_worker_image_and_tart"
-	ExecutorFailed           Reason = "check_worker_executor_and_host_app_server"
-	TurnFailed               Reason = "agent_turn_failed"
-	RequestDenied            Reason = "provider_request_denied_by_guard"
-	ProviderUnavailable      Reason = "provider_transport_failed_upstream_outcome_unknown"
-	ProviderRejected         Reason = "provider_rejected_request"
-	ProviderCredential       Reason = "provider_rejected_subscription_credentials"
-	StreamInvalid            Reason = "provider_stream_invalid_or_interrupted"
-	UsageIncomplete          Reason = "provider_usage_incomplete"
-	ExportFailed             Reason = "worker_patch_export_failed"
-	PatchRejected            Reason = "patch_staging_or_validation_failed"
-	CleanupFailed            Reason = "verify_cleanup_before_retrying"
-	SigningFailed            Reason = "check_app_key_and_signing_authorization"
-	ScopeFailed              Reason = "check_github_app_installation_scope"
-	legacyProtectionFailed   Reason = "check_required_github_protections_and_ruleset_access"
-	BaseFailed               Reason = "check_pinned_github_base"
-	legacyBaseFailed         Reason = "check_pinned_github_main"
-	CommitFailed             Reason = "github_commit_preparation_failed"
-	BranchFailed             Reason = "reconcile_job_branch_before_retrying"
-	DraftFailed              Reason = "reconcile_draft_before_retrying"
-	TimedOut                 Reason = "deadline_exceeded"
-	Canceled                 Reason = "canceled"
+	PolicyUnavailable         Reason = "check_pinned_policy_and_source"
+	AllowanceExhausted        Reason = "standing_allowance_exhausted"
+	SessionUnavailable        Reason = "check_subscription_enrollment_and_store_access"
+	legacySessionUnavailable  Reason = "check_subscription_enrollment_and_keychain_access"
+	SessionMissing            Reason = "subscription_item_missing"
+	SessionStorage            Reason = "subscription_rotation_could_not_be_saved"
+	RenewalNotReady           Reason = "wait_for_subscription_renewal_eligibility"
+	RenewalFailed             Reason = "check_subscription_renewal_or_reenroll"
+	EligibilityFailed         Reason = "check_access_to_the_approved_subscription_model"
+	ModelCatalogHTTPFailed    Reason = "subscription_model_catalog_http_error"
+	ModelCatalogMalformed     Reason = "subscription_model_catalog_malformed"
+	ModelCatalogNetworkFailed Reason = "subscription_model_catalog_network_error"
+	SessionInvalid            Reason = "subscription_access_token_invalid_or_expiring"
+	PublisherUnavailable      Reason = "check_publisher_pin_or_child_protocol"
+	AdmissionBlocked          Reason = "check_if_project_is_paused"
+	LedgerUnavailable         Reason = "check_attempt_ledger"
+	ProvisionFailed           Reason = "check_worker_image_and_tart"
+	ExecutorFailed            Reason = "check_worker_executor_and_host_app_server"
+	TurnFailed                Reason = "agent_turn_failed"
+	RequestDenied             Reason = "provider_request_denied_by_guard"
+	InferenceLimitReached     Reason = "owner_inference_limit_reached"
+	ProviderUnavailable       Reason = "provider_transport_failed_upstream_outcome_unknown"
+	ProviderRejected          Reason = "provider_rejected_request"
+	ProviderUsageExhausted    Reason = "provider_usage_limit_reached"
+	ProviderCredential        Reason = "provider_rejected_subscription_credentials"
+	StreamInvalid             Reason = "provider_stream_invalid_or_interrupted"
+	UsageIncomplete           Reason = "provider_usage_incomplete"
+	ExportFailed              Reason = "worker_patch_export_failed"
+	PatchRejected             Reason = "patch_staging_or_validation_failed"
+	CleanupFailed             Reason = "verify_cleanup_before_retrying"
+	SigningFailed             Reason = "check_app_key_and_signing_authorization"
+	ScopeFailed               Reason = "check_github_app_installation_scope"
+	legacyProtectionFailed    Reason = "check_required_github_protections_and_ruleset_access"
+	BaseFailed                Reason = "check_pinned_github_base"
+	legacyBaseFailed          Reason = "check_pinned_github_main"
+	CommitFailed              Reason = "github_commit_preparation_failed"
+	BranchFailed              Reason = "reconcile_job_branch_before_retrying"
+	DraftFailed               Reason = "reconcile_draft_before_retrying"
+	PolicyExpired             Reason = "standing_authorization_expired"
+	TaskDurationLimit         Reason = "owner_task_duration_limit_reached"
+	TimedOut                  Reason = "deadline_exceeded"
+	Canceled                  Reason = "canceled"
+)
+
+type deadlineError struct {
+	msg string
+}
+
+func (e deadlineError) Error() string { return e.msg }
+func (e deadlineError) Unwrap() error { return context.DeadlineExceeded }
+
+var (
+	// ErrPolicyExpired is used as a context deadline cause when standing
+	// authorization expires during execution. It wraps context.DeadlineExceeded.
+	ErrPolicyExpired error = deadlineError{msg: "standing authorization expired"}
+
+	// ErrTaskDurationLimit is used as a context deadline cause when an explicit
+	// owner-configured task duration limit is reached. It wraps context.DeadlineExceeded.
+	ErrTaskDurationLimit error = deadlineError{msg: "owner-configured task duration limit reached"}
 )
 
 // The table constrains both stage and reason, including data from a child.
 var stageReasons = map[Stage][]Reason{
-	Policy: {PolicyUnavailable, AllowanceExhausted}, Subscription: {SessionUnavailable, legacySessionUnavailable, SessionMissing, SessionStorage, SessionInvalid, RenewalNotReady, RenewalFailed, EligibilityFailed},
+	Policy: {PolicyUnavailable, AllowanceExhausted}, Subscription: {
+		SessionUnavailable, legacySessionUnavailable, SessionMissing, SessionStorage, SessionInvalid,
+		RenewalNotReady, RenewalFailed, EligibilityFailed,
+		ModelCatalogHTTPFailed, ModelCatalogMalformed, ModelCatalogNetworkFailed,
+	},
+	SubscriptionRenewal: {
+		SessionUnavailable, SessionMissing, SessionStorage, SessionInvalid,
+		RenewalNotReady, RenewalFailed, EligibilityFailed,
+		ModelCatalogHTTPFailed, ModelCatalogMalformed, ModelCatalogNetworkFailed,
+	},
 	PublishingPreflight: {PublisherUnavailable}, Admission: {LedgerUnavailable, AllowanceExhausted, PolicyUnavailable, AdmissionBlocked},
 	Provision: {ProvisionFailed}, Executor: {ExecutorFailed}, Turn: {TurnFailed},
-	Provider: {RequestDenied, ProviderUnavailable, ProviderRejected, ProviderCredential, StreamInvalid, UsageIncomplete},
-	Export:   {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
+	Provider: {
+		RequestDenied, InferenceLimitReached, ProviderUnavailable, ProviderRejected,
+		ProviderUsageExhausted, ProviderCredential, StreamInvalid, UsageIncomplete,
+	},
+	Export: {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
 	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, legacyProtection: {legacyProtectionFailed}, Base: {BaseFailed, legacyBaseFailed},
 	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed}, TokenCleanup: {CleanupFailed},
@@ -125,7 +162,7 @@ func (e Event) Valid() bool {
 		(e.OSStatus != 0 && (e.OSStatus < -99999 || e.OSStatus > -1)) {
 		return false
 	}
-	if e.Reason == Canceled || e.Reason == TimedOut {
+	if e.Reason == Canceled || e.Reason == TimedOut || e.Reason == PolicyExpired || e.Reason == TaskDurationLimit {
 		return true
 	}
 	for _, reason := range reasons {
@@ -160,6 +197,10 @@ func (s OSStatus) Error() string { return fmt.Sprintf("macOS Security status %d"
 func Failure(stage Stage, reason Reason, err error) Event {
 	if errors.Is(err, context.Canceled) {
 		reason = Canceled
+	} else if errors.Is(err, ErrPolicyExpired) {
+		reason = PolicyExpired
+	} else if errors.Is(err, ErrTaskDurationLimit) {
+		reason = TaskDurationLimit
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		reason = TimedOut
 	}

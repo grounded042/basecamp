@@ -23,7 +23,8 @@ func (f fixtureRunner) Profile(_, pin string) (Profile, error) {
 	if pin != "" && pin != "fixture" {
 		return Profile{}, errors.New("fixture changed")
 	}
-	return Profile{Pin: "fixture", Mode: "mock", Allowed: true, Budget: Budget{WorkerSeconds: 10}}, nil
+	secs := 10
+	return Profile{Pin: "fixture", Mode: "mock", Allowed: true, Budget: Budget{MaxTaskSeconds: &secs}}, nil
 }
 
 func (f fixtureRunner) Run(ctx context.Context, _ Project, j Job, log func(string) error) (*Review, error) {
@@ -61,7 +62,7 @@ func TestProjectLifecycle(t *testing.T) {
 	}
 	jobPath := "/projects/demo/jobs"
 	a := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "first"})
-	if j := waitStarted(t, fixture); j.ID != a.ID || j.Budget.WorkerSeconds != 10 {
+	if j := waitStarted(t, fixture); j.ID != a.ID || j.Budget.MaxTaskSeconds == nil || *j.Budget.MaxTaskSeconds != 10 {
 		t.Fatal("incorrect job or budget dispatched")
 	}
 	b := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "second"})
@@ -396,5 +397,92 @@ func TestStatusEndpointDiagnostics(t *testing.T) {
 	}
 	if st.Projects != 0 || st.Jobs != 0 || st.ActiveJobs != 0 || st.PendingReviews != 0 {
 		t.Fatalf("expected zero counts on fresh daemon: %+v", st)
+	}
+}
+
+func TestControlLegacyV1BudgetSnapshotLoads(t *testing.T) {
+	dir := shortTestDir(t)
+	legacy := `{
+  "version": 1,
+  "projects": {"demo": {"id": "demo", "created_at": "2026-12-01T00:00:00Z", "profile_sha256": "abc", "paused": false}},
+  "jobs": {
+    "historical": {
+      "id": "historical",
+      "project": "demo",
+      "status": "failed",
+      "standing": true,
+      "created_at": "2026-12-01T00:00:00Z",
+      "budget": {"inference_requests_per_job": 3, "worker_seconds": 120}
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := load(dir)
+	if err != nil {
+		t.Fatalf("failed to load legacy v1 snapshot: %v", err)
+	}
+	j := s.Jobs["historical"]
+	if j.Budget.LegacyInferenceRequests == nil || *j.Budget.LegacyInferenceRequests != 3 ||
+		j.Budget.LegacyWorkerSeconds == nil || *j.Budget.LegacyWorkerSeconds != 120 {
+		t.Fatalf("unexpected legacy budget fields: %+v", j.Budget)
+	}
+}
+
+func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
+	dir := shortTestDir(t)
+	init := snapshot{
+		Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
+		Jobs: map[string]Job{"longjob": {ID: "longjob", Project: "demo", Status: Queued, Standing: true, Repository: "owner/repo"}},
+	}
+	const totalRequests = 300 // 600 provider events > maxExecutionEvents (512)
+	r := standingFixture{run: func(ctx context.Context) error {
+		if err := execution.Admit(ctx, func() error { return nil }); err != nil {
+			return err
+		}
+		if err := execution.Record(ctx, execution.Event{Stage: execution.Admission, Outcome: execution.Passed}); err != nil {
+			return err
+		}
+		for i := range totalRequests {
+			if i == 150 {
+				if err := execution.Record(ctx, execution.Event{Stage: execution.SubscriptionRenewal, Outcome: execution.Passed}); err != nil {
+					return err
+				}
+			}
+			if err := execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
+				return err
+			}
+			if err := execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}); err != nil {
+				return err
+			}
+		}
+		return execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: 42})
+	}}
+	s := &server{dir: dir, runner: r, state: init, fault: make(chan error, 1)}
+	if !s.runNext(t.Context()) {
+		t.Fatal("long-running standing fixture failed to persist")
+	}
+	reloaded, err := load(dir)
+	if err != nil {
+		t.Fatalf("reload compacted state.json: %v", err)
+	}
+	j := reloaded.Jobs["longjob"]
+	if j.Status != Succeeded || j.InferenceDispatched != totalRequests || j.InferenceForwarded != totalRequests ||
+		j.Review == nil || j.Review.URL != "https://github.com/owner/repo/pull/42" || len(j.Events) > maxExecutionEvents+4 {
+		t.Fatalf("unexpected long-running job state: status=%s dispatched=%d forwarded=%d events=%d review=%+v",
+			j.Status, j.InferenceDispatched, j.InferenceForwarded, len(j.Events), j.Review)
+	}
+	sawRenewal, sawAdmission := false, false
+	for _, ev := range j.Events {
+		if ev.Execution != nil && ev.Execution.Stage == execution.SubscriptionRenewal && ev.Execution.Outcome == execution.Passed {
+			sawRenewal = true
+		}
+		if ev.Execution != nil && ev.Execution.Stage == execution.Admission && ev.Execution.Outcome == execution.Passed {
+			sawAdmission = true
+		}
+	}
+	if !sawRenewal || !sawAdmission {
+		t.Fatalf("compaction dropped lifecycle milestones: sawAdmission=%t sawRenewal=%t", sawAdmission, sawRenewal)
 	}
 }

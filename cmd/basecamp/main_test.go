@@ -47,3 +47,44 @@ func TestLocalTokenInput(t *testing.T) {
 		t.Fatalf("read the buffered synthetic token: %v", err)
 	}
 }
+
+func TestRunRejectsInvalidSubscriptionModelFlag(t *testing.T) {
+	if err := run(t.Context(), []string{
+		"run", "-agent", "mock", "-model", "gpt-6.2-sol",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected -model to be rejected for non-subscription agent")
+	}
+	if err := run(t.Context(), []string{
+		"run", "-agent", "codex-subscription", "-codex-bin", "/usr/bin/false",
+		"-confirm-included-usage", "-timeout", "1m", "-model", "bad model",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected invalid -model to be rejected for codex-subscription")
+	}
+	if err := run(t.Context(), []string{
+		"run", "-agent", "mock", "-max-inference-requests", "5",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected -max-inference-requests to be rejected for non-subscription agent")
+	}
+	if err := run(t.Context(), []string{
+		"run", "-agent", "codex-subscription", "-codex-bin", "/usr/bin/false",
+		"-confirm-included-usage", "-timeout", "-1s",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", "/tmp/out.patch",
+	}); err == nil {
+		t.Fatal("expected negative -timeout to be rejected")
+	}
+	if err := run(t.Context(), []string{
+		"run", "-agent", "codex-subscription", "-codex-bin", "/usr/bin/false",
+		"-confirm-included-usage", "-timeout", "2h",
+		"-task", "check flag", "-image", "/tmp/img", "-image-sha256", "abc",
+		"-repo", "/tmp/repo", "-out", filepath.Join(t.TempDir(), "out.patch"),
+	}); err == nil || err.Error() == "codex-subscription requires -codex-bin, -confirm-included-usage, a private stdin token pipe, and -timeout of at most 3m" {
+		t.Fatalf("unexpected error for -timeout 2h (should no longer enforce 3m cap): %v", err)
+	}
+}

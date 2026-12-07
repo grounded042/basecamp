@@ -78,6 +78,7 @@ type syntheticProvider struct {
 	customRefreshExpiresS int64
 	customIDExpOffsetS    int64
 	onJWKS                func()
+	modelsHandler         func(http.ResponseWriter, *http.Request)
 }
 
 func newSyntheticProvider(t *testing.T, clientID, subject string) *syntheticProvider {
@@ -461,6 +462,13 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(authHdr, "Bearer ") {
 			sp.seenAccessTokens = append(sp.seenAccessTokens, strings.TrimPrefix(authHdr, "Bearer "))
 		}
+		if sp.modelsHandler != nil {
+			h := sp.modelsHandler
+			sp.mu.Unlock()
+			h(w, r)
+			sp.mu.Lock()
+			return
+		}
 		switch sp.modelsMode {
 		case "401":
 			w.WriteHeader(http.StatusUnauthorized)
@@ -484,7 +492,7 @@ func (sp *syntheticProvider) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"models": []map[string]any{
 				{"slug": "hidden-model", "display_name": "Hidden", "visibility": "hide"},
-				{"slug": DefaultModel, "display_name": "GPT-6.1 Sol", "visibility": "list"},
+				{"slug": DefaultModel, "display_name": "GPT-6.2 Sol", "visibility": "list"},
 			},
 		})
 	default:
@@ -1856,4 +1864,655 @@ func TestAdditionalProtocolAndReviewRegressions(t *testing.T) {
 		t.Fatalf("rejected access token was reused: %v", sp.seenAccessTokens)
 	}
 	sp.mu.Unlock()
+}
+
+func TestListModelsAndCatalogDiagnostics(t *testing.T) {
+	service := evalTempServiceDir(t)
+	now := time.Now().UTC()
+	sp := newSyntheticProvider(t, "oaiapp_models_diag", "acct-models-diag")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, sp.hostID, sp.clientID, sp.subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(service, "siwc")
+
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        "gpt-6.2-sol",
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(func() time.Time { return now }),
+	}
+
+	// Unenrolled store fails closed with ErrSessionMissing.
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrSessionMissing) {
+		t.Fatalf("expected ErrSessionMissing before enrollment, got %v", err)
+	}
+
+	// Enroll session.
+	if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	readStatus := func() SessionRecord {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rec SessionRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			t.Fatal(err)
+		}
+		return rec
+	}
+
+	// 1. ListModels returns listed models (slug + display_name) in server order,
+	//    filters hidden entries, preserves connected state, and does not refresh.
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"models": []map[string]any{
+				{"slug": "hidden-internal", "display_name": "Hidden", "visibility": "hide"},
+				{"slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol", "visibility": "list"},
+				{"slug": "custom-model-2026", "display_name": "Custom 2026", "visibility": "list"},
+			},
+		})
+	}
+	sp.mu.Unlock()
+
+	models, err := cfg.ListModels(t.Context())
+	if err != nil {
+		t.Fatalf("ListModels failed: %v", err)
+	}
+	wantModels := []Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "custom-model-2026", DisplayName: "Custom 2026"},
+	}
+	if len(models) != len(wantModels) || models[0] != wantModels[0] || models[1] != wantModels[1] {
+		t.Fatalf("unexpected models: got %+v want %+v", models, wantModels)
+	}
+	if rec := readStatus(); rec.Status != StatusConnected || rec.Credentials == nil || rec.Credentials.AccessToken == "" {
+		t.Fatalf("expected connected record restored after ListModels, got %+v", rec)
+	}
+
+	// 2. Explicit configured model is honored consistently (custom model passes;
+	//    unavailable model fails closed without silently substituting listed models).
+	customCfg := cfg
+	customCfg.Model = "custom-model-2026"
+	if tok, err := customCfg.Action(t.Context(), "access"); err != nil || tok == "" {
+		t.Fatalf("expected custom configured model to pass eligibility, got tok=%q err=%v", tok, err)
+	}
+
+	missingCfg := cfg
+	missingCfg.Model = "gpt-6.1-sol"
+	if tok, err := missingCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) || !errors.Is(err, ErrModelNotAvailable) {
+		t.Fatalf("expected missing model to fail closed with ErrEligibility+ErrModelNotAvailable, got tok=%q err=%v", tok, err)
+	} else {
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMissingModel || mce.Model != "gpt-6.1-sol" || mce.ListedCount != 2 {
+			t.Fatalf("unexpected ModelCatalogError for missing model: %+v (%v)", mce, err)
+		}
+		if rec := readStatus(); rec.Status != StatusConnected {
+			t.Fatalf("expected connected session preserved on missing model, got %q", rec.Status)
+		}
+	}
+
+	// Hidden model with matching slug must NOT satisfy eligibility.
+	hiddenCfg := cfg
+	hiddenCfg.Model = "hidden-internal"
+	if tok, err := hiddenCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrModelNotAvailable) {
+		t.Fatalf("expected hidden model to fail closed with ErrModelNotAvailable, got tok=%q err=%v", tok, err)
+	}
+
+	// 3. Provider HTTP failure (503 with X-Request-Id and secret canary in message):
+	//    distinct ErrModelCatalogHTTP, restores connected session, leaks no body/token.
+	const secretCanary = "synthetic-raw-body-secret-canary"
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Request-Id", "req_synth_503")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"code":    "service_unavailable",
+				"message": secretCanary,
+			},
+		})
+	}
+	sp.mu.Unlock()
+
+	recBefore := readStatus()
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"ListModels", func() error { _, err := cfg.ListModels(t.Context()); return err }},
+		{"Action(access)", func() error { _, err := cfg.Action(t.Context(), "access"); return err }},
+	} {
+		err := call.fn()
+		if !errors.Is(err, ErrModelCatalogHTTP) {
+			t.Fatalf("%s: expected ErrModelCatalogHTTP, got %v", call.name, err)
+		}
+		if call.name == "Action(access)" && !errors.Is(err, ErrEligibility) {
+			t.Fatalf("%s: expected ErrEligibility wrapper, got %v", call.name, err)
+		}
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindHTTPFailure || mce.Status != http.StatusServiceUnavailable || mce.RequestID != "req_synth_503" {
+			t.Fatalf("%s: unexpected ModelCatalogError: %+v (%v)", call.name, mce, err)
+		}
+		if strings.Contains(err.Error(), secretCanary) || strings.Contains(err.Error(), recBefore.Credentials.AccessToken) || strings.Contains(err.Error(), recBefore.Credentials.RefreshToken) {
+			t.Fatalf("%s: diagnostic leaked secret or raw response: %v", call.name, err)
+		}
+		if rec := readStatus(); rec.Status != StatusConnected {
+			t.Fatalf("%s: expected connected record restored after definitive HTTP 503, got %q", call.name, rec.Status)
+		}
+	}
+
+	// 4. Malformed catalog cases distinguishing oversized response, invalid JSON,
+	//    missing models array, invalid field type, invalid slug, and invalid display
+	//    name with response byte counts and zero leakage of body/secrets/account IDs.
+	malformedCases := []struct {
+		name           string
+		body           string
+		chunked        bool
+		wantReason     string
+		wantBytes      int64
+		wantTruncated  bool
+		wantBytesLabel string
+	}{
+		{
+			name:           "invalid JSON",
+			body:           "<html>not json " + secretCanary + "</html>",
+			wantReason:     ModelCatalogReasonInvalidJSON,
+			wantBytes:      int64(len("<html>not json " + secretCanary + "</html>")),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len("<html>not json "+secretCanary+"</html>")),
+		},
+		{
+			name:           "empty body invalid JSON",
+			body:           "",
+			wantReason:     ModelCatalogReasonInvalidJSON,
+			wantBytes:      0,
+			wantBytesLabel: "0 bytes",
+		},
+		{
+			name:           "missing models key",
+			body:           `{"data":[{"id":"gpt-6.2-sol"}],"secret":"` + secretCanary + `"}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"data":[{"id":"gpt-6.2-sol"}],"secret":"` + secretCanary + `"}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"data":[{"id":"gpt-6.2-sol"}],"secret":"`+secretCanary+`"}`)),
+		},
+		{
+			name:           "null models",
+			body:           `{"models":null}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"models":null}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":null}`)),
+		},
+		{
+			name:           "non-array models",
+			body:           `{"models":{"slug":"gpt-6.2-sol"}}`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`{"models":{"slug":"gpt-6.2-sol"}}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":{"slug":"gpt-6.2-sol"}}`)),
+		},
+		{
+			name:           "top-level array",
+			body:           `[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`,
+			wantReason:     ModelCatalogReasonMissingModelsArray,
+			wantBytes:      int64(len(`[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`[{"slug":"gpt-6.2-sol","display_name":"Sol","visibility":"list"}]`)),
+		},
+		{
+			name:           "visible non-string slug",
+			body:           `{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidFieldType,
+			wantBytes:      int64(len(`{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":123,"display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible null display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidFieldType,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","display_name":null,"visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible blank slug",
+			body:           `{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidSlug,
+			wantBytes:      int64(len(`{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"   ","display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible overlong slug",
+			body:           `{"models":[{"slug":"` + strings.Repeat("s", 201) + `","display_name":"Bad","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidSlug,
+			wantBytes:      int64(len(`{"models":[{"slug":"` + strings.Repeat("s", 201) + `","display_name":"Bad","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"`+strings.Repeat("s", 201)+`","display_name":"Bad","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible blank display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidDisplayName,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","display_name":" \t ","visibility":"list"}]}`)),
+		},
+		{
+			name:           "visible missing display_name",
+			body:           `{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`,
+			wantReason:     ModelCatalogReasonInvalidDisplayName,
+			wantBytes:      int64(len(`{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}`)),
+		},
+		{
+			name:           "oversized 200 body with content-length",
+			body:           `{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`,
+			wantReason:     ModelCatalogReasonOversizedResponse,
+			wantBytes:      int64(len(`{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`)),
+			wantBytesLabel: fmt.Sprintf("%d bytes", len(`{"models":[],"pad":"`+strings.Repeat("a", maxModelCatalogBody+64)+`"}`)),
+		},
+		{
+			name:           "oversized 200 chunked body",
+			body:           `{"models":[],"pad":"` + strings.Repeat("a", maxModelCatalogBody+64) + `"}`,
+			chunked:        true,
+			wantReason:     ModelCatalogReasonOversizedResponse,
+			wantBytes:      maxModelCatalogBody,
+			wantTruncated:  true,
+			wantBytesLabel: fmt.Sprintf(">%d bytes", maxModelCatalogBody),
+		},
+	}
+	for _, mc := range malformedCases {
+		t.Run("malformed_"+mc.name, func(t *testing.T) {
+			sp.mu.Lock()
+			sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Request-Id", "req_synth_malformed")
+				if mc.chunked {
+					w.WriteHeader(http.StatusOK)
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
+					_, _ = w.Write([]byte(mc.body))
+					return
+				}
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(mc.body)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(mc.body))
+			}
+			sp.mu.Unlock()
+
+			recBeforeCase := readStatus()
+			for _, err := range []error{
+				func() error { _, e := cfg.ListModels(t.Context()); return e }(),
+				func() error { _, e := cfg.Action(t.Context(), "access"); return e }(),
+			} {
+				if !errors.Is(err, ErrModelCatalogMalformed) {
+					t.Fatalf("expected ErrModelCatalogMalformed, got %v", err)
+				}
+				var mce *ModelCatalogError
+				if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindMalformed || mce.Status != http.StatusOK ||
+					mce.Reason != mc.wantReason || !mce.HasResponseBytes ||
+					mce.ResponseBytes != mc.wantBytes || mce.ResponseTruncated != mc.wantTruncated {
+					t.Fatalf("unexpected ModelCatalogError: got %+v (%v); want reason=%q bytes=%d truncated=%v",
+						mce, err, mc.wantReason, mc.wantBytes, mc.wantTruncated)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, mc.wantReason) || !strings.Contains(msg, mc.wantBytesLabel) || !strings.Contains(msg, "req_synth_malformed") {
+					t.Fatalf("diagnostic missing reason/bytes/request_id: %q", msg)
+				}
+				for _, forbidden := range []string{
+					secretCanary,
+					recBeforeCase.Credentials.AccessToken,
+					recBeforeCase.Credentials.RefreshToken,
+					"Bearer ",
+					"Authorization",
+					sp.subject,
+					"owner@example.invalid",
+				} {
+					if strings.Contains(msg, forbidden) {
+						t.Fatalf("malformed diagnostic leaked %q: %v", forbidden, err)
+					}
+				}
+				if rec := readStatus(); rec.Status != StatusConnected {
+					t.Fatalf("expected connected record restored on malformed 200 catalog, got %q", rec.Status)
+				}
+			}
+		})
+	}
+
+	// 5. Network failure (dropped connection): returns ErrModelCatalogNetwork and
+	//    leaves access_check_in_progress on disk so the next ListModels refreshes cleanly.
+	sp.mu.Lock()
+	sp.modelsHandler = nil
+	sp.modelsMode = "lost-response"
+	refreshesBefore := sp.refreshCount
+	sp.mu.Unlock()
+
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrModelCatalogNetwork) {
+		t.Fatalf("expected ErrModelCatalogNetwork on dropped response, got %v", err)
+	} else {
+		var mce *ModelCatalogError
+		if !errors.As(err, &mce) || mce.Kind != ModelCatalogKindNetwork {
+			t.Fatalf("unexpected ModelCatalogError for network failure: %+v (%v)", mce, err)
+		}
+	}
+	if rec := readStatus(); rec.Status != StatusAccessCheckInProgress {
+		t.Fatalf("expected access_check_in_progress after ambiguous network failure, got %q", rec.Status)
+	}
+
+	// Recovery via ListModels automatically runs durable refresh rotation.
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.mu.Unlock()
+	models, err = cfg.ListModels(t.Context())
+	if err != nil || len(models) != 1 || models[0].Slug != DefaultModel {
+		t.Fatalf("expected ListModels recovery after network failure, got models=%+v err=%v", models, err)
+	}
+	sp.mu.Lock()
+	if sp.refreshCount != refreshesBefore+1 {
+		sp.mu.Unlock()
+		t.Fatalf("expected 1 recovery refresh, got %d (before=%d)", sp.refreshCount, refreshesBefore)
+	}
+	sp.mu.Unlock()
+
+	// 6. ListModels handles HTTP 401 rejection safely: strips access token, never reuses it,
+	//    and subsequent ListModels refreshes cleanly.
+	rejectedTok := readStatus().Credentials.AccessToken
+	sp.mu.Lock()
+	sp.modelsMode = "401"
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if _, err := cfg.ListModels(t.Context()); !errors.Is(err, ErrSessionInvalid) {
+		t.Fatalf("expected ErrSessionInvalid on 401, got %v", err)
+	}
+	sp.mu.Lock()
+	sp.modelsMode = ""
+	sp.seenAccessTokens = nil
+	sp.mu.Unlock()
+	if models, err := cfg.ListModels(t.Context()); err != nil || len(models) != 1 {
+		t.Fatalf("expected ListModels to recover after 401 via refresh, got models=%+v err=%v", models, err)
+	}
+	sp.mu.Lock()
+	for _, seen := range sp.seenAccessTokens {
+		if seen == rejectedTok {
+			sp.mu.Unlock()
+			t.Fatal("ListModels reused previously rejected 401 access token")
+		}
+	}
+	sp.mu.Unlock()
+}
+
+func TestModelCatalogCompatibilityRegressions(t *testing.T) {
+	service := evalTempServiceDir(t)
+	now := time.Now().UTC()
+	sp := newSyntheticProvider(t, "oaiapp_models_compat", "acct-models-compat")
+	regPath := filepath.Join(service, "registration.json")
+	if err := os.WriteFile(regPath, []byte(fmt.Sprintf(`{"hostId":%q,"clientId":%q,"subject":%q}`, sp.hostID, sp.clientID, sp.subject)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storeDir := filepath.Join(service, "siwc")
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        "gpt-6.2-sol",
+		Authorize:    sp.browserCallback(t, false),
+		client:       sp.newClient(func() time.Time { return now }),
+	}
+	if _, err := cfg.Action(t.Context(), "enroll"); err != nil {
+		t.Fatalf("enroll failed: %v", err)
+	}
+
+	// 1. Large realistic catalog (>256 KiB, <4 MiB) containing irrelevant top-level
+	//    and per-model metadata, non-object elements, hidden entries with unexpected
+	//    field types, and reference-compatible slugs/display names parses cleanly.
+	longInstructions := strings.Repeat("You are a helpful coding assistant. ", 600) // ~21.6 KiB per entry
+	unicodeDisplayName := strings.Repeat("—", 100)                                  // 300 UTF-8 bytes, 100 UTF-16 code units
+	entries := []any{
+		// Non-object elements in models array must be ignored (matching !isObject(model)).
+		nil,
+		42,
+		"non-object-entry",
+		[]string{"unexpected"},
+		true,
+		// Hidden entries with unexpected field types must be ignored before field validation.
+		map[string]any{
+			"visibility":   "hide",
+			"slug":         12345,
+			"display_name": map[string]any{"en": "Hidden Object Name"},
+			"capabilities": []any{"tools", map[string]any{"vision": true}},
+		},
+		map[string]any{
+			"visibility":   nil,
+			"slug":         nil,
+			"display_name": []string{"array-name"},
+		},
+		map[string]any{
+			"visibility":   999,
+			"slug":         "",
+			"display_name": false,
+		},
+		map[string]any{
+			"slug":         "missing-visibility-entry",
+			"display_name": 123,
+		},
+		// Listed entry with rich irrelevant metadata.
+		map[string]any{
+			"slug":                       "gpt-6.2-sol",
+			"display_name":               "GPT-6.2 Sol",
+			"visibility":                 "list",
+			"description":                "Primary coding model",
+			"default_reasoning_level":    "medium",
+			"supported_reasoning_levels": []map[string]any{{"effort": "low", "description": "Fast"}, {"effort": "high", "description": "Thorough"}},
+			"context_window":             272000,
+			"base_instructions":          longInstructions,
+			"experimental_flags":         map[string]any{"nested": []any{1, true, nil, "ok"}},
+		},
+		// Listed entry accepted by models.ts (non-strict slug punctuation/spaces,
+		// tab in display name, Unicode > 200 UTF-8 bytes but <= 200 UTF-16 units).
+		map[string]any{
+			"slug":         "gpt-5.4+preview (2026)",
+			"display_name": "GPT-5.4+\tPreview",
+			"visibility":   "list",
+		},
+		map[string]any{
+			"slug":         "gpt-unicode-name",
+			"display_name": unicodeDisplayName,
+			"visibility":   "list",
+		},
+	}
+	// Pad with realistic hidden models so total payload comfortably exceeds maxProtocolBody (256 KiB).
+	for i := 0; i < 16; i++ {
+		entries = append(entries, map[string]any{
+			"slug":              fmt.Sprintf("internal-hidden-%02d", i),
+			"display_name":      map[string]any{"internal_id": i},
+			"visibility":        "hide",
+			"base_instructions": longInstructions,
+			"metadata":          map[string]any{"priority": i, "tags": []string{"internal", "canary"}},
+		})
+	}
+	largePayload, err := json.Marshal(map[string]any{
+		"etag":           "v2-large-catalog",
+		"client_version": "0.169.0",
+		"categories":     []map[string]any{{"id": "coding", "order": 1}},
+		"models":         entries,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(largePayload) <= maxProtocolBody || len(largePayload) >= maxModelCatalogBody {
+		t.Fatalf("expected realistic large fixture between %d and %d bytes, got %d", maxProtocolBody, maxModelCatalogBody, len(largePayload))
+	}
+
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(largePayload)
+	}
+	sp.mu.Unlock()
+
+	models, err := cfg.ListModels(t.Context())
+	if err != nil {
+		t.Fatalf("ListModels rejected valid large realistic catalog (%d bytes): %v", len(largePayload), err)
+	}
+	want := []Model{
+		{Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2 Sol"},
+		{Slug: "gpt-5.4+preview (2026)", DisplayName: "GPT-5.4+\tPreview"},
+		{Slug: "gpt-unicode-name", DisplayName: unicodeDisplayName},
+	}
+	if len(models) != len(want) {
+		t.Fatalf("got %d models %+v, want %d %+v", len(models), models, len(want), want)
+	}
+	for i := range want {
+		if models[i] != want[i] {
+			t.Fatalf("model[%d] = %+v, want %+v", i, models[i], want[i])
+		}
+	}
+
+	// Eligibility succeeds for safe configured model present in large catalog.
+	if tok, err := cfg.Action(t.Context(), "access"); err != nil || tok == "" {
+		t.Fatalf("Action(access) failed on large realistic catalog: tok=%q err=%v", tok, err)
+	}
+
+	// Outbound model configuration validation remains strict and rejects unsafe slugs
+	// even if listed in the catalog.
+	unsafeCfg := cfg
+	unsafeCfg.Model = "gpt-5.4+preview (2026)"
+	if err := ValidateModelSlug(unsafeCfg.Model); err == nil {
+		t.Fatalf("ValidateModelSlug unexpectedly accepted unsafe outbound slug %q", unsafeCfg.Model)
+	}
+	if tok, err := unsafeCfg.Action(t.Context(), "access"); tok != "" || !errors.Is(err, ErrEligibility) {
+		t.Fatalf("expected outbound unsafe model config to fail closed, got tok=%q err=%v", tok, err)
+	}
+
+	// 2. Malformed visible entry after valid hidden entries fails with the exact reason
+	//    and byte count while preserving hidden-entry tolerance.
+	mixedBad := `{"meta":{"ignored":true},"models":[{"visibility":"hide","slug":123,"display_name":false},{"visibility":"list","slug":"gpt-6.2-sol","display_name":["not-a-string"]}]}`
+	sp.mu.Lock()
+	sp.modelsHandler = func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(mixedBad))
+	}
+	sp.mu.Unlock()
+
+	_, err = cfg.ListModels(t.Context())
+	var mce *ModelCatalogError
+	if !errors.Is(err, ErrModelCatalogMalformed) || !errors.As(err, &mce) ||
+		mce.Reason != ModelCatalogReasonInvalidFieldType ||
+		!mce.HasResponseBytes || mce.ResponseBytes != int64(len(mixedBad)) || mce.ResponseTruncated {
+		t.Fatalf("expected invalid_field_type with %d bytes, got mce=%+v err=%v", len(mixedBad), mce, err)
+	}
+
+	// 3. Existing authentication response limit (maxProtocolBody = 256 KiB) is preserved.
+	oversizedDiscovery := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"issuer":"` + DefaultIssuer + `","pad":"` + strings.Repeat("x", maxProtocolBody+64) + `"}`))
+	}))
+	defer oversizedDiscovery.Close()
+	discURL, _ := url.Parse(oversizedDiscovery.URL)
+	base := newProtocolHTTPClient(5 * time.Second)
+	baseTr := base.Transport
+	base.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		cloned := req.Clone(req.Context())
+		cloned.URL.Scheme = "http"
+		cloned.URL.Host = discURL.Host
+		cloned.Host = discURL.Host
+		return baseTr.RoundTrip(cloned)
+	})
+	authClient := &Client{issuer: DefaultIssuer, resource: DefaultResource, httpClient: base}
+	if _, err := authClient.Discover(t.Context()); err == nil || !errors.Is(err, errBodyTooLarge) {
+		t.Fatalf("expected Discover to preserve 256 KiB maxProtocolBody limit, got %v", err)
+	}
+}
+
+func TestLongRunningRepeatedRefreshRotationsWithEarliestRefresh(t *testing.T) {
+	serviceDir := evalTempServiceDir(t)
+	regPath := filepath.Join(serviceDir, "registration.json")
+	storeDir := filepath.Join(serviceDir, "siwc")
+	if err := os.WriteFile(regPath, []byte(`{"hostId":"urn:uuid:21eeaf0c-46af-408c-9771-d43bd804fe2c","clientId":"oaiapp_longrun","subject":"acct-longrun"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sp := newSyntheticProvider(t, "oaiapp_longrun", "acct-longrun")
+	now := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	sp.mu.Lock()
+	sp.activeRefresh["rt-initial"] = true
+	sp.customRefreshExpiresS = 3600 // each refresh issues a 60m access token
+	sp.mu.Unlock()
+
+	if err := os.Mkdir(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	earliestMs := now.Add(8 * time.Minute).UnixMilli()
+	initial := SessionRecord{
+		Version:  1,
+		ClientID: "oaiapp_longrun",
+		Subject:  "acct-longrun",
+		Status:   StatusConnected,
+		Scopes:   strings.Fields(RequestedScopes),
+		SavedAt:  now.Format(time.RFC3339Nano),
+		Credentials: &StoredCredentials{
+			AccessToken:       "at-initial",
+			RefreshToken:      "rt-initial",
+			ExpiresAt:         now.Add(10 * time.Minute).UnixMilli(),
+			EarliestRefreshAt: json.RawMessage(fmt.Sprintf("%d", earliestMs/1000)),
+		},
+	}
+	raw, err := json.Marshal(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "session.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{
+		Registration: regPath,
+		StoreDir:     storeDir,
+		Model:        DefaultModel,
+		client:       sp.newClient(nowFn),
+	}
+
+	// 1. At T+7m (3m left <= minimumAccessLifetime 4m, before earliest_refresh_at T+8m):
+	// SIWC respects earliest_refresh_at and returns ErrRenewalNotReady without refreshing.
+	now = now.Add(7 * time.Minute)
+	if _, err := cfg.Action(t.Context(), "access"); !errors.Is(err, ErrRenewalNotReady) {
+		t.Fatalf("expected ErrRenewalNotReady before earliest_refresh_at, got %v", err)
+	}
+
+	// 2. At T+8m30s (past earliest_refresh_at): durable refresh rotation #1 succeeds.
+	now = now.Add(90 * time.Second)
+	tok1, err := cfg.Action(t.Context(), "access")
+	if err != nil || tok1 == "" || tok1 == "at-initial" {
+		t.Fatalf("first durable rotation failed: tok=%q err=%v", tok1, err)
+	}
+
+	// 3. At T+66m (over an hour later, 2m30s left on tok1): durable refresh rotation #2 succeeds.
+	now = now.Add(57*time.Minute + 30*time.Second)
+	tok2, err := cfg.Action(t.Context(), "access")
+	if err != nil || tok2 == "" || tok2 == tok1 {
+		t.Fatalf("second durable rotation failed: tok=%q err=%v", tok2, err)
+	}
+
+	// 4. At T+124m, provider rejects refresh with invalid_grant: durably records reauth_required.
+	sp.mu.Lock()
+	sp.refreshMode = "invalid_grant"
+	sp.mu.Unlock()
+	now = now.Add(58 * time.Minute)
+	if _, err := cfg.Action(t.Context(), "access"); !errors.Is(err, ErrRenewalFailed) {
+		t.Fatalf("expected ErrRenewalFailed on invalid_grant, got %v", err)
+	}
+	persisted, err := os.ReadFile(filepath.Join(storeDir, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var finalRec SessionRecord
+	if err := json.Unmarshal(persisted, &finalRec); err != nil {
+		t.Fatal(err)
+	}
+	if finalRec.Status != StatusReauthRequired || finalRec.Reason != reasonCredentialRejected || finalRec.Credentials != nil {
+		t.Fatalf("expected durable tokenless reauth_required after invalid_grant, got %+v", finalRec)
+	}
 }

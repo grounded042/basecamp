@@ -98,16 +98,20 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	}
 	execAddr := link.listener.Addr().String()
 	model, provider := modelName, providerName
-	var key, modelAddr string
+	var key, modelAddr, localSubToken string
 	var checkResult func() error
 	if a.subscription != nil {
-		model, provider = subscriptionModel, subscriptionProvider
+		if err := validateSubscriptionModel(a.subscription.model); err != nil {
+			return nil, err
+		}
+		model, provider = a.subscription.model, subscriptionProvider
 		gate, baseURL, closeGate, err := a.subscription.startInference(safeCtx)
 		if err != nil {
 			return nil, err
 		}
 		defer closeGate()
 		modelAddr = gate.host
+		localSubToken = gate.localToken
 		checkResult = func() error { return gate.result(a.subscription.audit) }
 		if err := a.subscription.writeProfile(home, baseURL, execAddr, token); err != nil {
 			return nil, err
@@ -132,20 +136,13 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 	cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, strictBinary, modelAddr, execAddr),
 		a.Binary, "app-server", "--listen", "stdio://"), home, key)
 	if a.subscription != nil {
-		cmd.Env = append(cmd.Env, subscriptionTokenEnv+"="+a.subscription.accessToken)
+		cmd.Env = append(cmd.Env, subscriptionTokenEnv+"="+localSubToken)
 	}
 	app, err := startRPC(cmd)
 	if err != nil {
 		return nil, err
 	}
-	turnTimeout := a.turnTimeout
-	if turnTimeout == 0 {
-		turnTimeout = 75 * time.Second
-	}
-	if a.subscription != nil {
-		turnTimeout = subscriptionTurnTimeout
-	}
-	err = runTurn(safeCtx, app, req.Task, model, provider, turnTimeout, func() error {
+	err = runTurn(safeCtx, app, req.Task, model, provider, a.turnTimeout, func() error {
 		if err := execution.Mark(ctx, execution.Executor, execution.Passed); err != nil {
 			return err
 		}
@@ -268,8 +265,12 @@ func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeou
 	if err := ready(); err != nil {
 		return err
 	}
-	running, stop := context.WithTimeout(ctx, timeout)
-	defer stop()
+	running := ctx
+	if timeout > 0 {
+		var stop context.CancelFunc
+		running, stop = context.WithTimeout(ctx, timeout)
+		defer stop()
+	}
 	params := map[string]any{
 		"threadId": selected.ID.ID,
 		"input":    []any{map[string]any{"type": "text", "text": task, "textElements": []any{}}},
@@ -277,7 +278,10 @@ func runTurn(ctx context.Context, app *rpc, task, model, provider string, timeou
 	var started struct {
 		Turn turn `json:"turn"`
 	}
-	if err := app.call(running, "turn/start", params, &started); err != nil {
+	startCtx, cancelStart := context.WithTimeout(running, 20*time.Second)
+	err := app.call(startCtx, "turn/start", params, &started)
+	cancelStart()
+	if err != nil {
 		return err
 	}
 	if started.Turn.ID == "" {

@@ -34,8 +34,10 @@ func main() {
 }
 
 func run(git, executor, shell string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 210*time.Second)
-	defer cancel()
+	// The trusted host owns task duration, cancellation, and VM teardown.
+	// Keep startup restore, executor readiness, and patch export bounded without
+	// imposing an arbitrary total execution deadline inside the guest.
+	ctx := context.Background()
 	ifaces, err := os.ReadDir("/sys/class/net")
 	if err != nil || len(ifaces) != 1 || ifaces[0].Name() != "lo" {
 		return errors.New("worker has an unexpected network interface")
@@ -55,7 +57,9 @@ func run(git, executor, shell string) error {
 		return err
 	}
 	defer result.Close()
-	repo, err := guestrepo.Restore(ctx, git, remotewire.Workspace, req.Source)
+	restoreCtx, stopRestore := context.WithTimeout(ctx, 60*time.Second)
+	repo, err := guestrepo.Restore(restoreCtx, git, remotewire.Workspace, req.Source)
+	stopRestore()
 	if err != nil {
 		return err
 	}

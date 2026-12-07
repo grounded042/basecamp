@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -27,33 +28,36 @@ import (
 	"github.com/grounded042/basecamp/internal/tart"
 )
 
-const standingWorkerTimeout = 2 * time.Minute
-
 type standingExecution struct {
-	id      string
-	recheck func() error
+	id          string
+	recheck     func() error
+	now         func() time.Time
+	provisioner job.Provisioner
+	jobOpts     job.Options
 }
 
 type standingPolicy struct {
-	policyDigest      string
-	ExpiresAt         time.Time   `json:"expires_at"`
-	MaxAttempts       int         `json:"max_attempts"`
-	IncludedUsageOnly bool        `json:"included_usage_only"`
-	Tart              string      `json:"tart"`
-	Image             string      `json:"image"`
-	ImageSHA256       string      `json:"image_sha256"`
-	Codex             string      `json:"codex"`
-	Source            string      `json:"source"`
-	Repository        string      `json:"repository"`
-	RepositoryID      int64       `json:"repository_id"`
-	TargetBranch      string      `json:"target_branch,omitempty"`
-	AppID             int64       `json:"app_id"`
-	InstallationID    int64       `json:"installation_id"`
-	AppKeyDir         string      `json:"app_key_dir"`
-	Publisher         string      `json:"publisher"`
-	PublisherSHA256   string      `json:"publisher_sha256"`
-	AllowedPaths      []string    `json:"allowed_paths"`
-	Subscription      siwc.Config `json:"subscription"`
+	policyDigest         string
+	ExpiresAt            time.Time   `json:"expires_at"`
+	MaxAttempts          int         `json:"max_attempts"`
+	MaxTaskSeconds       *int        `json:"max_task_seconds,omitempty"`
+	MaxInferenceRequests *int        `json:"max_inference_requests,omitempty"`
+	IncludedUsageOnly    bool        `json:"included_usage_only"`
+	Tart                 string      `json:"tart"`
+	Image                string      `json:"image"`
+	ImageSHA256          string      `json:"image_sha256"`
+	Codex                string      `json:"codex"`
+	Source               string      `json:"source"`
+	Repository           string      `json:"repository"`
+	RepositoryID         int64       `json:"repository_id"`
+	TargetBranch         string      `json:"target_branch,omitempty"`
+	AppID                int64       `json:"app_id"`
+	InstallationID       int64       `json:"installation_id"`
+	AppKeyDir            string      `json:"app_key_dir"`
+	Publisher            string      `json:"publisher"`
+	PublisherSHA256      string      `json:"publisher_sha256"`
+	AllowedPaths         []string    `json:"allowed_paths"`
+	Subscription         siwc.Config `json:"subscription"`
 }
 
 func runUnattended(ctx context.Context, args []string) error {
@@ -125,7 +129,11 @@ func checkAllowance(dir string, limit int) error {
 func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	session func(context.Context, string) (string, error), agent job.Agent, options standingExecution,
 ) error {
-	ctx, cancel := context.WithDeadline(ctx, p.ExpiresAt)
+	nowFn := options.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ctx, cancel := context.WithDeadlineCause(ctx, p.ExpiresAt, execution.ErrPolicyExpired)
 	defer cancel()
 	if err := execution.Mark(ctx, execution.Policy, execution.Started); err != nil {
 		return err
@@ -133,11 +141,11 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	failPolicy := func(err error) error {
 		return execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
-	if err := p.checkUsage(time.Now()); err != nil {
+	if err := p.checkUsage(nowFn()); err != nil {
 		return failPolicy(err)
 	}
 	if err := ctx.Err(); err != nil {
-		return failPolicy(err)
+		return failPolicy(context.Cause(ctx))
 	}
 	if err := checkAllowance(dir, p.MaxAttempts); err != nil {
 		reason := execution.PolicyUnavailable
@@ -157,6 +165,9 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if p.Subscription.StoreDir != "" && (!filepath.IsAbs(p.Subscription.StoreDir) ||
 		sameOrNestedPath(p.AppKeyDir, p.Subscription.StoreDir)) {
 		return failPolicy(errors.New("standing policy requires an absolute subscription store separate from app_key_dir"))
+	}
+	if err := siwc.ValidateModelSlug(p.Subscription.Model); err != nil {
+		return failPolicy(errors.New("standing policy requires a valid subscription.model (run basecamp subscription -policy <file> models to list available models)"))
 	}
 	if p.TargetBranch != "" {
 		if err := publish.ValidateBranchName(p.TargetBranch); err != nil {
@@ -254,34 +265,29 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			return err
 		}
 		access, err := session(ctx, "access")
-		reason := execution.SessionUnavailable
-		switch {
-		case errors.Is(err, siwc.ErrSessionMissing):
-			reason = execution.SessionMissing
-		case errors.Is(err, siwc.ErrRotationStorage):
-			reason = execution.SessionStorage
-		case errors.Is(err, siwc.ErrSessionInvalid):
+		var reason execution.Reason
+		var httpStatus int
+		if err != nil {
+			reason, httpStatus = codex.ClassifySubscriptionError(err)
+		} else {
 			reason = execution.SessionInvalid
-		case errors.Is(err, siwc.ErrRenewalNotReady):
-			reason = execution.RenewalNotReady
-		case errors.Is(err, siwc.ErrRenewalFailed):
-			reason = execution.RenewalFailed
-		case errors.Is(err, siwc.ErrEligibility):
-			reason = execution.EligibilityFailed
-		case err == nil:
-			reason = execution.SessionInvalid
-			agent, err = codex.NewSubscription(p.Codex, strings.NewReader(access), nil)
-		}
-		result := execution.Finish(ctx, execution.Subscription, reason, err)
-		if reason == execution.SessionStorage && (errors.Is(err, siwc.ErrRevokedAfterStorageFailure) || errors.Is(err, siwc.ErrRevocationFailed)) {
-			outcome := execution.Failed
-			var revokeReason execution.Reason = execution.CleanupFailed
-			if errors.Is(err, siwc.ErrRevokedAfterStorageFailure) {
-				outcome, revokeReason = execution.Passed, ""
+			var maxReq int
+			if p.MaxInferenceRequests != nil {
+				maxReq = *p.MaxInferenceRequests
 			}
-			result = errors.Join(result, execution.Record(ctx, execution.Event{
-				Stage: execution.SIWCRevocation, Outcome: outcome, Reason: revokeReason,
-			}))
+			agent, err = codex.NewSubscriptionWithOptions(p.Codex, p.Subscription.Model, strings.NewReader(access), codex.SubscriptionOptions{
+				Refresher: func(refreshCtx context.Context) (string, error) {
+					return session(refreshCtx, "access")
+				},
+				MaxRequests: maxReq,
+				Now:         nowFn,
+			})
+		}
+		var result error
+		if err != nil {
+			result = codex.RecordSubscriptionFailure(ctx, execution.Subscription, reason, httpStatus, err)
+		} else {
+			result = execution.Mark(ctx, execution.Subscription, execution.Passed)
 		}
 		if result != nil {
 			return result
@@ -295,14 +301,14 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
 		}
 	}
-	if err := p.checkUsage(time.Now()); err != nil {
+	if err := p.checkUsage(nowFn()); err != nil {
 		return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, err)
+		return execution.Finish(ctx, execution.Admission, execution.PolicyUnavailable, context.Cause(ctx))
 	}
 	err = execution.Admit(ctx, func() error {
-		if err := p.checkUsage(time.Now()); err != nil {
+		if err := p.checkUsage(nowFn()); err != nil {
 			return err
 		}
 		return reserveAttempt(dir, d.request.JobID, p.MaxAttempts)
@@ -326,15 +332,22 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	d.taskRecordPath = taskRecordPath
 
 	if err := ctx.Err(); err != nil {
-		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)
+		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, context.Cause(ctx))
 	}
-	jobCtx, stopJob := context.WithTimeout(ctx, standingWorkerTimeout)
-	patch, err := job.Run(jobCtx, tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}, agent,
-		job.Request{Source: source, Task: task})
-	err = errors.Join(err, jobCtx.Err())
-	stopJob()
+	runOpts := options.jobOpts
+	if p.MaxTaskSeconds != nil {
+		runOpts.TaskTimeout = time.Duration(*p.MaxTaskSeconds) * time.Second
+	}
+	provisioner := options.provisioner
+	if provisioner == nil {
+		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}
+	}
+	patch, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return context.Cause(ctx)
 	}
 	return d.publishPatch(ctx, patch, func(r publish.Request) error {
 		return publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths)
@@ -348,14 +361,21 @@ func runSubscription(ctx context.Context, args []string) error {
 		return err
 	}
 	action := flags.Arg(0)
-	if flags.NArg() != 1 || (action != "enroll" && action != "revoke") {
-		return errors.New("usage: basecamp subscription -policy /absolute/policy.json enroll|revoke")
+	if flags.NArg() != 1 || (action != "enroll" && action != "models" && action != "revoke") {
+		return errors.New("usage: basecamp subscription -policy /absolute/policy.json enroll|models|revoke")
 	}
 	p, _, lock, err := loadStandingPolicy(*file)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if action == "models" {
+		models, err := p.Subscription.ListModels(ctx)
+		if err != nil {
+			return err
+		}
+		return writeSubscriptionModels(os.Stdout, p.Subscription.Model, models)
+	}
 	if action == "enroll" {
 		if err := p.checkUsage(time.Now()); err != nil {
 			return err
@@ -382,6 +402,27 @@ func runSubscription(ctx context.Context, args []string) error {
 	return nil
 }
 
+type subscriptionModelsOutput struct {
+	ConfiguredModel          string       `json:"configured_model,omitempty"`
+	ConfiguredModelAvailable *bool        `json:"configured_model_available,omitempty"`
+	Models                   []siwc.Model `json:"models"`
+}
+
+func writeSubscriptionModels(w io.Writer, configuredModel string, models []siwc.Model) error {
+	if models == nil {
+		models = []siwc.Model{}
+	}
+	out := subscriptionModelsOutput{Models: models}
+	if configuredModel != "" {
+		available := slices.ContainsFunc(models, func(m siwc.Model) bool { return m.Slug == configuredModel })
+		out.ConfiguredModel = configuredModel
+		out.ConfiguredModelAvailable = &available
+	}
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
+}
+
 func sameOrNestedPath(a, b string) bool {
 	ca, cb := filepath.Clean(a), filepath.Clean(b)
 	if ca == cb || ca == "/" || cb == "/" {
@@ -393,6 +434,10 @@ func sameOrNestedPath(a, b string) bool {
 func (p standingPolicy) checkUsage(now time.Time) error {
 	if !p.IncludedUsageOnly || !now.Before(p.ExpiresAt) || p.MaxAttempts < 1 || p.MaxAttempts > 100 {
 		return errors.New("standing policy requires an unexpired included-usage authorization for 1–100 attempts")
+	}
+	if (p.MaxTaskSeconds != nil && *p.MaxTaskSeconds <= 0) ||
+		(p.MaxInferenceRequests != nil && *p.MaxInferenceRequests <= 0) {
+		return errors.New("standing policy optional max_task_seconds and max_inference_requests must be positive when set")
 	}
 	return nil
 }

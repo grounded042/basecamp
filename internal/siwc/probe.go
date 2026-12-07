@@ -75,6 +75,10 @@ func RunSupervised(ctx context.Context, opts SupervisedOptions) (succeeded bool)
 	if modelSlug == "" {
 		modelSlug = DefaultModel
 	}
+	if err := ValidateModelSlug(modelSlug); err != nil {
+		report("Expected a valid subscription model identifier.")
+		return false
+	}
 	owner, err := currentOwner()
 	if err != nil {
 		report("Could not check the reviewed operator inputs.")
@@ -303,6 +307,9 @@ func ProbeResponse(ctx context.Context, opts ProbeOptions) (bool, error) {
 	modelSlug := opts.Model
 	if modelSlug == "" {
 		modelSlug = DefaultModel
+	}
+	if err := ValidateModelSlug(modelSlug); err != nil {
+		return false, err
 	}
 	report := opts.Report
 	if report == nil {

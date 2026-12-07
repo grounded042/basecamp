@@ -40,6 +40,7 @@ type Profile struct {
 	Repository   string    `json:"repository,omitempty"`
 	RepositoryID int64     `json:"repository_id,omitempty"`
 	TargetBranch string    `json:"target_branch,omitempty"`
+	Model        string    `json:"model,omitempty"`
 	Allowed      bool      `json:"allowed"`
 	ExpiresAt    time.Time `json:"expires_at,omitzero"`
 	AttemptsUsed int       `json:"attempts_used"`
@@ -47,9 +48,15 @@ type Profile struct {
 	Budget
 }
 
+// Budget represents optional owner-configured per-job limits. Nil fields are
+// unset (no arbitrary cap). Legacy v1 snapshot fields are retained strictly for
+// loading historical state.json records.
 type Budget struct {
-	InferenceRequests int `json:"inference_requests_per_job"`
-	WorkerSeconds     int `json:"worker_seconds"`
+	MaxInferenceRequests *int `json:"max_inference_requests,omitempty"`
+	MaxTaskSeconds       *int `json:"max_task_seconds,omitempty"`
+
+	LegacyInferenceRequests *int `json:"inference_requests_per_job,omitempty"`
+	LegacyWorkerSeconds     *int `json:"worker_seconds,omitempty"`
 }
 
 type Project struct {
@@ -78,22 +85,24 @@ type Review struct {
 }
 
 type Job struct {
-	ID            string           `json:"id"`
-	Project       string           `json:"project"`
-	Task          string           `json:"task,omitempty"`
-	Status        string           `json:"status"`
-	Standing      bool             `json:"standing,omitempty"`
-	Repository    string           `json:"repository,omitempty"`
-	RepositoryID  int64            `json:"repository_id,omitempty"`
-	TargetBranch  string           `json:"target_branch,omitempty"`
-	PublishBranch string           `json:"publish_branch,omitempty"`
-	Created       time.Time        `json:"created_at"`
-	Started       time.Time        `json:"started_at,omitzero"`
-	Ended         time.Time        `json:"ended_at,omitzero"`
-	Events        []Event          `json:"events,omitempty"`
-	Failure       *execution.Event `json:"failure,omitempty"`
-	Review        *Review          `json:"review,omitempty"`
-	Budget        Budget           `json:"budget"`
+	ID                  string           `json:"id"`
+	Project             string           `json:"project"`
+	Task                string           `json:"task,omitempty"`
+	Status              string           `json:"status"`
+	Standing            bool             `json:"standing,omitempty"`
+	Repository          string           `json:"repository,omitempty"`
+	RepositoryID        int64            `json:"repository_id,omitempty"`
+	TargetBranch        string           `json:"target_branch,omitempty"`
+	PublishBranch       string           `json:"publish_branch,omitempty"`
+	Created             time.Time        `json:"created_at"`
+	Started             time.Time        `json:"started_at,omitzero"`
+	Ended               time.Time        `json:"ended_at,omitzero"`
+	Events              []Event          `json:"events,omitempty"`
+	Failure             *execution.Event `json:"failure,omitempty"`
+	Review              *Review          `json:"review,omitempty"`
+	Budget              Budget           `json:"budget"`
+	InferenceDispatched int              `json:"inference_dispatched,omitempty"`
+	InferenceForwarded  int              `json:"inference_forwarded,omitempty"`
 }
 
 type Runner interface {
