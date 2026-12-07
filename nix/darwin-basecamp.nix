@@ -14,6 +14,13 @@
   rexBundle = "${cfg.rex.package}/libexec/RexServer.rex";
   rex = "${rexBundle}/Contents/MacOS/rex";
   id = toString cfg.accountId;
+  storage = cfg.tartStorage;
+  tartEnvironment = lib.optionalAttrs (storage != null) {
+    TART_HOME = "${storage.mountPoint}/tart";
+    BASECAMP_TART_VOLUME_UUID = storage.volumeUUID;
+    BASECAMP_TART_WARN_FREE_GB = toString storage.warnFreeGB;
+    BASECAMP_TART_MIN_FREE_GB = toString storage.minFreeGB;
+  };
 
   requiredDirs =
     [
@@ -82,6 +89,34 @@ in {
 
     allowStanding = lib.mkEnableOption "standing job execution using explicitly registered, SHA-256-pinned standing policies";
 
+    tartStorage = lib.mkOption {
+      default = null;
+      description = "Dedicated mounted APFS volume for private Tart job inventories. Omit to use the existing per-job temporary storage.";
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          mountPoint = lib.mkOption {
+            type = lib.types.strMatching "/Volumes/[^/:]+";
+            default = "/Volumes/Basecamp";
+            description = "Exact APFS mount point. The operator provisions the private tart directory directly beneath it.";
+          };
+          volumeUUID = lib.mkOption {
+            type = lib.types.strMatching "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}";
+            description = "APFS Volume UUID to verify at the configured mount point before Tart execution.";
+          };
+          warnFreeGB = lib.mkOption {
+            type = lib.types.ints.between 1 18446744073;
+            default = 150;
+            description = "Warn below this much available execution space in decimal GB.";
+          };
+          minFreeGB = lib.mkOption {
+            type = lib.types.ints.between 1 18446744073;
+            default = 100;
+            description = "Refuse new Tart execution below this much available space in decimal GB.";
+          };
+        };
+      });
+    };
+
     rex = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -106,6 +141,10 @@ in {
       {
         assertion = config.system.primaryUser != user;
         message = "The dedicated Basecamp service account must not be configured as system.primaryUser.";
+      }
+      {
+        assertion = storage == null || storage.minFreeGB <= storage.warnFreeGB;
+        message = "Basecamp tartStorage.minFreeGB must not exceed tartStorage.warnFreeGB.";
       }
     ];
 
@@ -188,9 +227,9 @@ in {
           done
         fi
         ${lib.optionalString cfg.rex.enable ''
-          [[ -f ${lib.escapeShellArg rex} && -x ${lib.escapeShellArg rex} ]]
-          /usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' ${lib.escapeShellArg rexBundle}
-        ''}
+        [[ -f ${lib.escapeShellArg rex} && -x ${lib.escapeShellArg rex} ]]
+        /usr/bin/codesign --verify --strict -R '=identifier "com.superlogical.rex.server" and anchor apple generic and certificate leaf[subject.OU] = "AG92C3PT77"' ${lib.escapeShellArg rexBundle}
+      ''}
       )
     '';
 
@@ -231,7 +270,8 @@ in {
           service.EnvironmentVariables
           // {
             PATH = "${lib.makeBinPath [tartOffline]}:/usr/bin:/bin:/usr/sbin:/sbin";
-          };
+          }
+          // tartEnvironment;
       };
 
     launchd.daemons.basecamp-rex = lib.mkIf cfg.rex.enable {

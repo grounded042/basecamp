@@ -36,7 +36,7 @@ func (r Research) Run(ctx context.Context, vm job.Worker, _ job.Request) ([]byte
 	}
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	control := remoteSession{socket: filepath.Join(w.dir, "tart", "vms", vmName, "control.sock")}
+	control := remoteSession{socket: w.vmPath("control.sock")}
 	var relays sync.WaitGroup
 	for range r.Connections {
 		relays.Go(func() {

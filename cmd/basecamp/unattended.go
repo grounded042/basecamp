@@ -146,6 +146,9 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		}
 		return execution.Finish(ctx, execution.Policy, reason, err)
 	}
+	if err := tart.CheckStorage(ctx); err != nil {
+		return failPolicy(err)
+	}
 	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir} {
 		if !filepath.IsAbs(name) {
 			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
