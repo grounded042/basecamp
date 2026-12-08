@@ -229,8 +229,19 @@ func TestStandingInspectAndRenewWithDaemon(t *testing.T) {
 		t.Fatalf("unexpected approval prompt: expected=%q\n%s", sawExpected, sawSummary)
 	}
 	if res.DryRun || res.AttemptsUsed != 2 || res.NewAttemptLimit != 4 || res.NewRemaining != 2 ||
-		!res.DaemonRegistered || res.ProjectPaused {
-		t.Fatalf("unexpected renew result: %+v", res)
+		!res.DaemonRegistered || !res.ProjectPaused {
+		t.Fatalf("expected renewed registered project to remain paused pending explicit owner resume: %+v", res)
+	}
+
+	// Verify explicit owner resume command is printed in human-readable output.
+	var renewText bytes.Buffer
+	ctlOp := operatorCommands{routineCmd: "basecamp-ctl", adminCmd: "basecamp"}
+	if err := formatStandingRenewText(&renewText, res, ctlOp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(renewText.String(), "project left paused") ||
+		!strings.Contains(renewText.String(), "basecamp-ctl project resume demo") {
+		t.Fatalf("expected explicit owner resume command in output:\n%s", renewText.String())
 	}
 
 	// Verify cumulative attempt ledger files are intact.
@@ -259,7 +270,7 @@ func TestStandingInspectAndRenewWithDaemon(t *testing.T) {
 		t.Fatalf("standing renewal altered policy scope: got=%+v orig=%+v", reloaded, orig)
 	}
 
-	// Daemon now recognizes the renewed project as ready and allows inspection!
+	// Daemon observes renewed authorization while keeping project paused until explicit resume.
 	raw, err := control.Request(t.Context(), env.stateDir, "GET", "/projects/demo", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -268,9 +279,22 @@ func TestStandingInspectAndRenewWithDaemon(t *testing.T) {
 	if err := json.Unmarshal(raw, &pv); err != nil {
 		t.Fatal(err)
 	}
-	if pv.Paused || pv.Profile == nil || !pv.Profile.Allowed ||
+	if !pv.Paused || pv.Profile == nil || !pv.Profile.Allowed ||
 		pv.Profile.AttemptsUsed != 2 || pv.Profile.AttemptLimit != 4 || pv.Profile.AttemptsRemaining != 2 {
-		t.Fatalf("daemon did not observe renewed project cleanly: %+v", pv)
+		t.Fatalf("expected renewed project to stay paused with valid renewed profile: %+v", pv)
+	}
+
+	// Explicit owner resume makes the renewed project ready.
+	resumedRaw, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumedPV control.ProjectView
+	if err := json.Unmarshal(resumedRaw, &resumedPV); err != nil {
+		t.Fatal(err)
+	}
+	if resumedPV.Paused || resumedPV.Profile == nil || !resumedPV.Profile.Allowed || len(resumedPV.BlockedReasons) != 0 {
+		t.Fatalf("expected explicitly resumed project to be ready, got %+v", resumedPV)
 	}
 }
 
@@ -787,7 +811,95 @@ func TestStandingRenewConcurrentMutationsDuringConfirmation(t *testing.T) {
 		assertUnchanged(t, env, origPol, origProf)
 	})
 
-	t.Run("concurrent resume after pause fails daemon re-registration safely", func(t *testing.T) {
+	t.Run("independent pause after renewal pause leaves project paused", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			afterPause: func() error {
+				// Another operator issues pause after renewal's own pause.
+				_, pErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/pause", nil)
+				return pErr
+			},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.ProjectPaused {
+			t.Fatal("renewal must leave project paused and never override an independent pause")
+		}
+		raw, err := control.Request(t.Context(), env.stateDir, "GET", "/projects/demo", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pv control.ProjectView
+		_ = json.Unmarshal(raw, &pv)
+		if !pv.Paused {
+			t.Fatal("project was auto-resumed despite independent pause")
+		}
+	})
+
+	t.Run("independent resume immediately before file replacement aborts without modifying files (active project)", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			afterPause: func() error {
+				_, rErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
+				return rErr
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "resumed concurrently before authorization files were written") {
+			t.Fatalf("expected pre-write concurrent resume abort, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("independent resume immediately before file replacement aborts without modifying files (already-paused project)", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/pause", nil); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			afterPause: func() error {
+				_, rErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
+				return rErr
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "resumed concurrently before authorization files were written") {
+			t.Fatalf("expected pre-write concurrent resume abort on already-paused project, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("concurrent resume after file replacement fails daemon re-registration safely", func(t *testing.T) {
 		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
 		stop := startStandingTestDaemon(t, env)
 		defer stop()
@@ -799,7 +911,7 @@ func TestStandingRenewConcurrentMutationsDuringConfirmation(t *testing.T) {
 		}, standingRenewDeps{
 			now:     func() time.Time { return now },
 			confirm: func(_, _ string) (bool, error) { return true, nil },
-			afterPause: func() error {
+			beforeRegister: func() error {
 				_, rErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
 				return rErr
 			},

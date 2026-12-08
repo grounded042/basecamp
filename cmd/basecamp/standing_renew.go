@@ -103,11 +103,12 @@ type atomicWriteHooks struct {
 }
 
 type standingRenewDeps struct {
-	now         func() time.Time
-	confirm     func(summary, expected string) (bool, error)
-	afterPause  func() error
-	writeHooks  *atomicWriteHooks
-	writeCounts map[string]int
+	now            func() time.Time
+	confirm        func(summary, expected string) (bool, error)
+	afterPause     func() error
+	beforeRegister func() error
+	writeHooks     *atomicWriteHooks
+	writeCounts    map[string]int
 }
 
 func runStanding(ctx context.Context, args []string) error {
@@ -566,21 +567,38 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 		return standingRenewResult{}, fmt.Errorf("project %q was resumed independently during confirmation; aborting without modifying files", opts.project)
 	}
 
-	// Ensure the project is paused and has zero active/queued jobs AFTER pause
-	// takes effect (closing the submit-vs-pause window) before touching disk.
+	// Ensure the project is paused before touching authorization files, and
+	// never automatically resume it afterward: resuming is always an explicit
+	// owner action so renewal cannot override an independent pause.
 	pausedByRenew := false
 	if daemonRegistered && !wasPaused {
 		if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects/"+opts.project+"/pause", nil); err != nil {
 			return standingRenewResult{}, fmt.Errorf("could not pause project %q before renewal: %w", opts.project, err)
 		}
 		pausedByRenew = true
-		if err := checkNoActiveDaemonJobs(ctx, opts.stateDir, opts.project); err != nil {
-			return standingRenewResult{}, fmt.Errorf("%w; no files were modified (project %q remains paused to prevent admissions)", err, opts.project)
-		}
 	}
 	if deps.afterPause != nil {
 		if err := deps.afterPause(); err != nil {
 			return standingRenewResult{}, err
+		}
+	}
+	// Immediately before writing authorization files, revalidate daemon state
+	// (including projects that were already paused before renewal): the project
+	// must still be registered with the approved profile pin, remain paused, and
+	// have zero active or queued jobs.
+	if daemonRegistered {
+		finalRegistered, finalPaused, err := inspectDaemonBeforeRenew(ctx, opts.stateDir, opts.project, origProfileDigest)
+		if err != nil {
+			if pausedByRenew {
+				return standingRenewResult{}, fmt.Errorf("%w; no files were modified (project %q remains paused to prevent admissions)", err, opts.project)
+			}
+			return standingRenewResult{}, fmt.Errorf("%w; no files were modified", err)
+		}
+		if !finalRegistered {
+			return standingRenewResult{}, fmt.Errorf("project %q is no longer registered on the daemon before authorization files were written; aborting without modifying files", opts.project)
+		}
+		if !finalPaused {
+			return standingRenewResult{}, fmt.Errorf("project %q was resumed concurrently before authorization files were written; aborting without modifying files", opts.project)
 		}
 	}
 	if err := revalidateDisk(); err != nil {
@@ -644,19 +662,20 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 	}
 
 	if daemonRegistered {
+		if deps.beforeRegister != nil {
+			if err := deps.beforeRegister(); err != nil {
+				return standingRenewResult{}, err
+			}
+		}
 		if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects", map[string]string{"id": opts.project}); err != nil {
 			return standingRenewResult{}, fmt.Errorf(
 				"updated standing policy and project profile, but daemon re-registration failed (%w); daemon remains fail-closed on profile_modified until you verify state and run 'basecamp project register %s'",
 				err, opts.project,
 			)
 		}
-		if pausedByRenew {
-			if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects/"+opts.project+"/resume", nil); err != nil {
-				res.ProjectPaused = true
-				return standingRenewResult{}, fmt.Errorf("renewed and re-registered project %q, but failed to resume (%w); run 'basecamp project resume %s'", opts.project, err, opts.project)
-			}
-			res.ProjectPaused = false
-		}
+		// Always leave registered projects paused after renewal; explicit owner
+		// resume is required so renewal never overrides an independent pause.
+		res.ProjectPaused = true
 	}
 	return res, nil
 }
@@ -1017,12 +1036,8 @@ func formatStandingRenewText(w io.Writer, res standingRenewResult, op operatorCo
 		res.AttemptsUsed, res.NewAttemptLimit, res.NewRemaining)
 	fmt.Fprintf(w, "  policy pin:   %s\n", res.NewPolicySHA256)
 	if res.DaemonRegistered {
-		if res.ProjectPaused {
-			fmt.Fprintf(w, "  daemon:       re-registered (project remains paused; run '%s' when ready)\n",
-				op.routine("project", "resume", res.Project))
-		} else {
-			fmt.Fprintf(w, "  daemon:       re-registered and ready\n")
-		}
+		fmt.Fprintf(w, "  daemon:       re-registered (project left paused; run '%s' when ready)\n",
+			op.routine("project", "resume", res.Project))
 	} else {
 		fmt.Fprintf(w, "  daemon:       not running or project not yet registered; run '%s' once the daemon is running\n",
 			op.routine("project", "register", res.Project))
