@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,29 +98,105 @@ type projectGrant struct {
 
 func (r projectRunner) grant(id, pin string) (projectGrant, string, error) {
 	var grant projectGrant
-	if !control.ValidID(id) || control.PrivateDir(r.dir) != nil {
-		return grant, "", errors.New("project grants require an owner-only profiles directory")
+	if !control.ValidID(id) {
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileInvalid,
+			Message: "invalid project ID",
+		}
 	}
-	f, err := openPrivate(filepath.Join(r.dir, id+".json"), os.O_RDONLY)
+	if control.PrivateDir(r.dir) != nil {
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileDirUnsafe,
+			Message: "project grants require an owner-only mode-0700 profiles directory",
+			Hint:    "Verify the daemon state profiles directory is owned by the service account with mode 0700.",
+		}
+	}
+	profilePath := filepath.Join(r.dir, id+".json")
+	if _, err := os.Lstat(profilePath); errors.Is(err, os.ErrNotExist) {
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileMissing,
+			Message: fmt.Sprintf("project profile %q is missing", id+".json"),
+			Hint:    fmt.Sprintf("Create an owner-only (0600) project profile for %q before registering it.", id),
+		}
+	}
+	f, err := openPrivate(profilePath, os.O_RDONLY)
 	if err != nil {
-		return grant, "", errors.New("create an owner-only project profile before registering it")
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileUnsafe,
+			Message: fmt.Sprintf("project profile %q must be an owner-only regular file (mode 0600, no symlinks)", id+".json"),
+			Hint:    "Verify project profile ownership, mode 0600, and that it is not a symlink.",
+		}
 	}
 	defer f.Close()
 	data, err := io.ReadAll(io.LimitReader(f, 4097))
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err != nil || len(data) > 4096 || dec.Decode(&grant) != nil || dec.Decode(new(any)) != io.EOF {
-		return grant, "", errors.New("invalid project profile")
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileInvalid,
+			Message: "project profile JSON is invalid",
+			Hint:    "Fix the project profile JSON so it selects 'mock' or an absolute SHA-256-pinned standing policy.",
+		}
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	if pin != "" && pin != digest {
-		return grant, "", errors.New("project profile changed. Pause the project, clear pending jobs, and register it again")
+		return grant, "", &control.ProfileError{
+			Reason:  control.ReasonProfileModified,
+			Message: "project profile changed since registration",
+			Hint:    fmt.Sprintf("Verify the profile change, then pause, clear active jobs, run 'basecamp project register %s', and resume.", id),
+		}
 	}
 	if (grant.Mode == "mock" && grant.Policy == "" && grant.SHA256 == "") ||
 		(grant.Mode == "standing" && filepath.IsAbs(grant.Policy) && hexDigest(grant.SHA256, 64)) {
 		return grant, digest, nil
 	}
-	return grant, "", errors.New("profile must select mock or provide an absolute, SHA-256-pinned standing policy")
+	return grant, "", &control.ProfileError{
+		Reason:  control.ReasonProfileInvalid,
+		Message: "profile must select mock or provide an absolute, SHA-256-pinned standing policy",
+		Hint:    "Set mode to 'mock' or provide absolute standing_policy and 64-hex standing_sha256.",
+	}
+}
+
+func readStandingPolicyDetailed(name, dir, pin string) (standingPolicy, error) {
+	var p standingPolicy
+	if _, err := os.Lstat(name); errors.Is(err, os.ErrNotExist) {
+		return p, &control.ProfileError{
+			Reason:  control.ReasonStandingPolicyMissing,
+			Message: "standing policy file is missing",
+			Hint:    "Restore or configure the owner-only (0600) standing policy referenced by the project profile, re-pin its SHA-256, and re-register.",
+		}
+	}
+	f, err := openPrivate(name, os.O_RDONLY)
+	if err != nil {
+		return p, &control.ProfileError{
+			Reason:  control.ReasonStandingPolicyUnsafe,
+			Message: "standing policy must be an owner-only regular file (mode 0600, no symlinks)",
+			Hint:    "Verify standing policy ownership, mode 0600, and that it is not a symlink.",
+		}
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 16<<10+1))
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err != nil || len(data) > 16<<10 || dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF {
+		return p, &control.ProfileError{
+			Reason:  control.ReasonStandingPolicyInvalid,
+			Message: "standing policy JSON is invalid",
+			Hint:    "Fix the standing policy JSON (unknown or legacy fields are rejected), re-pin its SHA-256, and re-register.",
+		}
+	}
+	p.policyDigest = fmt.Sprintf("%x", sha256.Sum256(data))
+	if pin != "" && p.policyDigest != pin {
+		return p, &control.ProfileError{
+			Reason:  control.ReasonStandingPolicyModified,
+			Message: "standing policy no longer matches the registered SHA-256",
+			Hint:    "Verify the standing policy change, update standing_sha256 in the project profile, pause, re-register, and resume.",
+		}
+	}
+	if p.Subscription.StoreDir == "" {
+		p.Subscription.StoreDir = filepath.Join(dir, "siwc")
+	}
+	return p, nil
 }
 
 func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
@@ -136,19 +213,30 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	}
 	dir, err := standingDir(grant.Policy)
 	if err != nil {
-		return profile, err
+		return profile, &control.ProfileError{
+			Reason:  control.ReasonStandingDirUnsafe,
+			Message: err.Error(),
+			Hint:    "Ensure the standing policy lives in an owner-only mode-0700 directory.",
+		}
 	}
-	p, err := readStandingPolicy(grant.Policy, dir, grant.SHA256)
+	p, err := readStandingPolicyDetailed(grant.Policy, dir, grant.SHA256)
 	if err != nil {
 		return profile, err
 	}
 	used, err := countAttempts(dir)
 	if err != nil {
-		return profile, errors.New("standing attempt ledger is unavailable")
+		return profile, &control.ProfileError{
+			Reason:  control.ReasonStandingLedgerUnavailable,
+			Message: "standing attempt ledger is unavailable",
+			Hint:    "Verify permissions and readability of the standing policy directory.",
+		}
 	}
 	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
 	profile.Model = p.Subscription.Model
+	profile.StandingPolicy = grant.Policy
+	profile.AllowedPaths = slices.Clone(p.AllowedPaths)
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
+	profile.AttemptsRemaining = max(0, p.MaxAttempts-used)
 	if p.MaxInferenceRequests != nil && *p.MaxInferenceRequests > 0 {
 		v := *p.MaxInferenceRequests
 		profile.MaxInferenceRequests = &v
@@ -157,7 +245,31 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 		v := *p.MaxTaskSeconds
 		profile.MaxTaskSeconds = &v
 	}
-	profile.Allowed = r.allowStanding && p.checkUsage(time.Now()) == nil && siwc.ValidateModelSlug(p.Subscription.Model) == nil && used < p.MaxAttempts
+	now := time.Now()
+	if !r.allowStanding {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingExecutionDisabled)
+	}
+	if !p.IncludedUsageOnly {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingIncludedUsageRequired)
+	}
+	if p.MaxAttempts < 1 || p.MaxAttempts > 100 {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAttemptLimitInvalid)
+	}
+	if (p.MaxTaskSeconds != nil && *p.MaxTaskSeconds <= 0) || (p.MaxInferenceRequests != nil && *p.MaxInferenceRequests <= 0) {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingLimitsInvalid)
+	}
+	if !now.Before(p.ExpiresAt) {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAuthorizationExpired)
+	}
+	if used >= p.MaxAttempts {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAllowanceExhausted)
+	}
+	if p.Subscription.Model == "" {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingModelMissing)
+	} else if siwc.ValidateModelSlug(p.Subscription.Model) != nil {
+		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingModelInvalid)
+	}
+	profile.Allowed = len(profile.BlockedReasons) == 0
 	return profile, nil
 }
 

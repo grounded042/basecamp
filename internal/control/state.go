@@ -34,17 +34,73 @@ const (
 	Interrupted = "interrupted"
 )
 
+const (
+	ErrCodeInvalidRequest      = "invalid_request"
+	ErrCodeProjectNotFound     = "project_not_found"
+	ErrCodeJobNotFound         = "job_not_found"
+	ErrCodeReviewNotFound      = "review_not_found"
+	ErrCodeProjectPaused       = "project_paused"
+	ErrCodeProjectMustBePaused = "project_must_be_paused"
+	ErrCodeProjectHasActiveJob = "project_has_active_jobs"
+	ErrCodeProjectLimitReached = "project_limit_reached"
+	ErrCodeQueueFull           = "queue_full"
+	ErrCodeJobHistoryFull      = "job_history_full"
+	ErrCodeJobNotCancelable    = "job_not_cancelable"
+	ErrCodeAuthorizationDenied = "authorization_denied"
+	ErrCodeProfileUnavailable  = "profile_unavailable"
+	ErrCodeStorageError        = "storage_error"
+)
+
+const (
+	ReasonProjectPaused                 = "project_paused"
+	ReasonStandingExecutionDisabled     = "standing_execution_disabled"
+	ReasonProfileDirUnsafe              = "profile_dir_unsafe"
+	ReasonProfileMissing                = "profile_missing"
+	ReasonProfileUnsafe                 = "profile_unsafe"
+	ReasonProfileInvalid                = "profile_invalid"
+	ReasonProfileModified               = "profile_modified"
+	ReasonStandingDirUnsafe             = "standing_dir_unsafe"
+	ReasonStandingPolicyMissing         = "standing_policy_missing"
+	ReasonStandingPolicyUnsafe          = "standing_policy_unsafe"
+	ReasonStandingPolicyInvalid         = "standing_policy_invalid"
+	ReasonStandingPolicyModified        = "standing_policy_modified"
+	ReasonStandingLedgerUnavailable     = "standing_ledger_unavailable"
+	ReasonStandingAuthorizationExpired  = "standing_authorization_expired"
+	ReasonStandingAllowanceExhausted    = "standing_allowance_exhausted"
+	ReasonStandingIncludedUsageRequired = "standing_included_usage_required"
+	ReasonStandingAttemptLimitInvalid   = "standing_attempt_limit_invalid"
+	ReasonStandingLimitsInvalid         = "standing_limits_invalid"
+	ReasonStandingModelMissing          = "standing_model_missing"
+	ReasonStandingModelInvalid          = "standing_model_invalid"
+)
+
+// ProfileError is a safe, structured error returned by Runner.Profile when a
+// project profile or standing policy is missing, unsafe, modified, or invalid.
+type ProfileError struct {
+	Reason  string
+	Message string
+	Hint    string
+}
+
+func (e *ProfileError) Error() string {
+	return e.Message
+}
+
 type Profile struct {
-	Pin          string    `json:"-"`
-	Mode         string    `json:"mode"`
-	Repository   string    `json:"repository,omitempty"`
-	RepositoryID int64     `json:"repository_id,omitempty"`
-	TargetBranch string    `json:"target_branch,omitempty"`
-	Model        string    `json:"model,omitempty"`
-	Allowed      bool      `json:"allowed"`
-	ExpiresAt    time.Time `json:"expires_at,omitzero"`
-	AttemptsUsed int       `json:"attempts_used"`
-	AttemptLimit int       `json:"attempt_limit"`
+	Pin               string    `json:"-"`
+	Mode              string    `json:"mode"`
+	Repository        string    `json:"repository,omitempty"`
+	RepositoryID      int64     `json:"repository_id,omitempty"`
+	TargetBranch      string    `json:"target_branch,omitempty"`
+	Model             string    `json:"model,omitempty"`
+	StandingPolicy    string    `json:"standing_policy,omitempty"`
+	AllowedPaths      []string  `json:"allowed_paths,omitempty"`
+	Allowed           bool      `json:"allowed"`
+	BlockedReasons    []string  `json:"blocked_reasons,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitzero"`
+	AttemptsUsed      int       `json:"attempts_used"`
+	AttemptLimit      int       `json:"attempt_limit"`
+	AttemptsRemaining int       `json:"attempts_remaining"`
 	Budget
 }
 
@@ -68,8 +124,10 @@ type Project struct {
 
 type ProjectView struct {
 	Project
-	Profile *Profile `json:"profile,omitempty"`
-	Blocked string   `json:"blocked,omitempty"`
+	Profile        *Profile `json:"profile,omitempty"`
+	Blocked        string   `json:"blocked,omitempty"`
+	BlockedReasons []string `json:"blocked_reasons,omitempty"`
+	Hint           string   `json:"hint,omitempty"`
 }
 
 type Event struct {

@@ -71,6 +71,52 @@
       --socket-mode 0600 --state-dir ${home}/rex-state --config ${rexConfig} \
       --no-fs --max-sessions 1 --max-blocks 1 --max-windows 1 --max-panes 1
   '';
+
+  # Minimal unprivileged local operator wrapper for routine control commands.
+  # Preserves the existing interactive sudo boundary (zero sudoers rules, zero
+  # setuid, zero socket permission widening) and keeps grant renewal and
+  # credential enrollment outside this wrapper as distinct authorities.
+  operatorWrapper = pkgs.writeShellScriptBin "basecamp-ctl" ''
+    set -eu
+    usage() {
+      /bin/cat >&2 <<'EOF'
+usage: basecamp-ctl {status|project|job|reviews} [args...]
+
+Routine local operator wrapper for the dedicated Basecamp service.
+Uses standard interactive sudo authentication with a scrubbed environment.
+Grant renewal (basecamp standing renew) and credential enrollment remain
+separate explicit administrative commands.
+EOF
+    }
+    if [ "$#" -eq 0 ]; then
+      usage
+      exit 2
+    fi
+    case "$1" in
+      -h|-help|--help)
+        usage
+        exit 0
+        ;;
+      status|project|job|reviews)
+        ;;
+      *)
+        printf 'basecamp-ctl: unsupported subcommand "%s" (only routine control commands status, project, job, and reviews are permitted)\n' "$1" >&2
+        exit 2
+        ;;
+    esac
+    if [ "$(/usr/bin/id -u)" -eq ${id} ]; then
+      exec /usr/bin/env -i \
+        HOME=${home} USER=${user} LOGNAME=${user} \
+        SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        BASECAMP_STATE=${home}/control \
+        ${lib.getExe cfg.package} "$@"
+    fi
+    exec /usr/bin/sudo -u ${user} -- /usr/bin/env -i \
+      HOME=${home} USER=${user} LOGNAME=${user} \
+      SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+      BASECAMP_STATE=${home}/control \
+      ${lib.getExe cfg.package} "$@"
+  '';
 in {
   options.services.basecamp = {
     enable = lib.mkEnableOption "the dedicated Basecamp macOS system service";
@@ -148,7 +194,7 @@ in {
       }
     ];
 
-    environment.systemPackages = [cfg.package];
+    environment.systemPackages = [cfg.package operatorWrapper];
 
     users.knownUsers = [user];
     users.knownGroups = [user];

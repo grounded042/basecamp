@@ -31,7 +31,7 @@ Enabling `services.basecamp.enable = true` reuses the verified dedicated-account
 
 | Option | Type / Default | Purpose |
 | --- | --- | --- |
-| `services.basecamp.enable` | `bool` (`false`) | Enable the dedicated `basecamp` system service and install the pinned `basecamp` CLI. |
+| `services.basecamp.enable` | `bool` (`false`) | Enable the dedicated `basecamp` system service and install the pinned `basecamp` CLI plus the unprivileged routine operator wrapper `basecamp-ctl` (`status|project|job|reviews` over standard interactive `sudo`, with grant renewal and credential enrollment kept separate). |
 | `services.basecamp.package` | `package` (`basecamp`) | Pinned production `basecamp` package (`CGO_ENABLED=0`, zero synthetic endpoint overrides, zero Keychain/JS/Node deps). |
 | `services.basecamp.accountId` | `int` (`5500`) | Reserved non-admin UID and GID for `basecamp`. |
 | `services.basecamp.allowStanding` | `bool` (`false`) | Pass `-allow-standing` to `basecamp serve` (fail-closed default; still requires registered SHA-256-pinned policies, unexpired allowance, and enrolled credentials). |
