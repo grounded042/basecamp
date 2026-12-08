@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -484,8 +486,9 @@ func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
 		},
 		Hint: "Renew standing authorization with owner approval.",
 	}
+	op := operatorCommands{routineCmd: "basecamp", adminCmd: "basecamp"}
 	var buf bytes.Buffer
-	if err := formatStatusText(&buf, st, []control.ProjectView{pv}, now); err != nil {
+	if err := formatStatusText(&buf, st, []control.ProjectView{pv}, now, op); err != nil {
 		t.Fatal(err)
 	}
 	out := buf.String()
@@ -504,7 +507,7 @@ func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
 	}
 
 	buf.Reset()
-	if err := formatProjectInspectText(&buf, pv, now); err != nil {
+	if err := formatProjectInspectText(&buf, pv, now, op); err != nil {
 		t.Fatal(err)
 	}
 	inspectOut := buf.String()
@@ -582,10 +585,276 @@ func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
 		t.Fatalf("register demo: %v", err)
 	}
 	_, err = control.Request(t.Context(), stateDir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
-	formatted := describeControlError(stateDir, "-state", err)
+	formatted := describeControlError(stateDir, "-state", err, op)
 	if formatted == nil || !strings.Contains(formatted.Error(), control.ReasonStandingAuthorizationExpired) ||
 		!strings.Contains(formatted.Error(), control.ReasonStandingAllowanceExhausted) ||
 		!strings.Contains(formatted.Error(), "basecamp standing renew demo") {
 		t.Fatalf("unexpected formatted rejection error: %v", formatted)
+	}
+}
+
+func TestStandingValidationEquivalence(t *testing.T) {
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	intPtr := func(v int) *int { return &v }
+
+	expiries := []time.Time{now.Add(-time.Second), now, now.Add(time.Hour)}
+	limits := []*int{nil, intPtr(-1), intPtr(0), intPtr(60)}
+	models := []string{"", "bad model", siwc.DefaultModel}
+
+	for _, included := range []bool{false, true} {
+		for _, exp := range expiries {
+			for _, maxAtt := range []int{0, 1, 2, 100, 101} {
+				for _, maxSec := range limits {
+					for _, maxReq := range limits {
+						p := standingPolicy{
+							IncludedUsageOnly:    included,
+							ExpiresAt:            exp,
+							MaxAttempts:          maxAtt,
+							MaxTaskSeconds:       maxSec,
+							MaxInferenceRequests: maxReq,
+						}
+						usageReasons := p.usageBlockReasons(now)
+						usageErr := p.checkUsage(now)
+						if (len(usageReasons) == 0) != (usageErr == nil) {
+							t.Fatalf("usageBlockReasons/checkUsage mismatch for %+v: reasons=%v err=%v", p, usageReasons, usageErr)
+						}
+						// Verify exact legacy condition equivalence.
+						legacyUsageOK := p.IncludedUsageOnly && now.Before(p.ExpiresAt) && p.MaxAttempts >= 1 && p.MaxAttempts <= 100 &&
+							(p.MaxTaskSeconds == nil || *p.MaxTaskSeconds > 0) &&
+							(p.MaxInferenceRequests == nil || *p.MaxInferenceRequests > 0)
+						if (usageErr == nil) != legacyUsageOK {
+							t.Fatalf("checkUsage diverged from legacy rule for %+v: err=%v legacyOK=%t", p, usageErr, legacyUsageOK)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, allowStanding := range []bool{false, true} {
+		for _, used := range []int{0, 1, 2} {
+			for _, model := range models {
+				p := standingPolicy{
+					IncludedUsageOnly: true,
+					ExpiresAt:         now.Add(time.Hour),
+					MaxAttempts:       2,
+					Subscription:      siwc.Config{Model: model},
+				}
+				reasons := p.authorizationBlockReasons(now, used, allowStanding)
+				wantAllowed := allowStanding && p.checkUsage(now) == nil && used < p.MaxAttempts && siwc.ValidateModelSlug(model) == nil
+				if (len(reasons) == 0) != wantAllowed {
+					t.Fatalf("authorizationBlockReasons mismatch (allowStanding=%t used=%d model=%q): reasons=%v wantAllowed=%t",
+						allowStanding, used, model, reasons, wantAllowed)
+				}
+			}
+		}
+	}
+}
+
+func TestOperatorCommandGuidanceAdaptation(t *testing.T) {
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "basecamp-ctl")
+	t.Setenv("BASECAMP_SERVICE_USER", "svcuser")
+	t.Setenv("BASECAMP_SERVICE_HOME", "/tmp/svc-home")
+	t.Setenv("BASECAMP_ADMIN_BIN", "/run/current-system/sw/bin/basecamp")
+
+	op := detectOperatorCommands("", "/tmp/svc-home/control", "BASECAMP_STATE")
+	wantAdminPrefix := "sudo -u svcuser -- /usr/bin/env -i HOME=/tmp/svc-home USER=svcuser LOGNAME=svcuser SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin BASECAMP_STATE=/tmp/svc-home/control /run/current-system/sw/bin/basecamp"
+
+	var buf bytes.Buffer
+	j := control.Job{ID: "0123456789abcdef01234567", Project: "demo", Status: control.Queued, Repository: "owner/repo", PublishBranch: "basecamp/0123456789abcdef01234567", Created: time.Now().UTC()}
+	if err := formatJobSubmittedText(&buf, j, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job watch demo 0123456789abcdef01234567") {
+		t.Fatalf("expected basecamp-ctl watch command:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := formatJobInspectText(&buf, j, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job logs demo 0123456789abcdef01234567") {
+		t.Fatalf("expected basecamp-ctl logs command:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	j.Review = &control.Review{Kind: "draft", URL: "https://github.com/owner/repo/pull/1"}
+	if err := formatReviewsText(&buf, "demo", []control.Job{j}, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job ack <project> <job-id>") {
+		t.Fatalf("expected basecamp-ctl ack command:\n%s", buf.String())
+	}
+
+	apiErr := &control.APIError{
+		Status:  409,
+		Code:    control.ErrCodeAuthorizationDenied,
+		Message: "task submission denied",
+		Reasons: []string{control.ReasonStandingAuthorizationExpired, control.ReasonStandingAllowanceExhausted},
+		Hint:    "Renew standing authorization with owner approval (for example 'basecamp standing renew demo -extend 24h -add-attempts 2', preserving cumulative attempt accounting). Resume the project with 'basecamp project resume demo' once ready.",
+	}
+	errOut := describeControlError("/tmp/svc-home/control", "BASECAMP_STATE", apiErr, op).Error()
+	if !strings.Contains(errOut, wantAdminPrefix+" standing renew demo -extend 24h -add-attempts 2") {
+		t.Fatalf("expected full dedicated-account standing renew command:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "'basecamp-ctl project resume demo'") {
+		t.Fatalf("expected basecamp-ctl routine resume command:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "$state") || strings.Contains(errOut, "as_service") {
+		t.Fatalf("remediation hint must not assume shell variables or aliases:\n%s", errOut)
+	}
+
+	// Explicit -state without wrapper propagates -state to routine/standing commands, never subscription.
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "")
+	t.Setenv("BASECAMP_SERVICE_USER", "")
+	t.Setenv("BASECAMP_SERVICE_HOME", "")
+	t.Setenv("BASECAMP_ADMIN_BIN", "")
+	localOp := detectOperatorCommands("/tmp/local-state", "/tmp/local-state", "-state")
+	if got := localOp.routine("job", "watch", "demo", "abc"); got != "basecamp job -state /tmp/local-state watch demo abc" {
+		t.Fatalf("unexpected local routine command: %q", got)
+	}
+	if got := localOp.admin("standing", "renew", "demo"); got != "basecamp standing -state /tmp/local-state renew demo" {
+		t.Fatalf("unexpected local standing command: %q", got)
+	}
+	if got := localOp.admin("subscription", "-policy", "/tmp/p.json", "models"); got != "basecamp subscription -policy /tmp/p.json models" {
+		t.Fatalf("subscription command must not inject -state: %q", got)
+	}
+
+	// Unsafe shell metacharacters in env vars are ignored safely.
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "bad;cmd")
+	t.Setenv("BASECAMP_SERVICE_USER", "bad user")
+	if safeOp := detectOperatorCommands("", "/tmp/s", "BASECAMP_STATE"); safeOp.routineCmd != "basecamp" || safeOp.adminCmd != "basecamp" {
+		t.Fatalf("unsafe env vars were accepted: %+v", safeOp)
+	}
+}
+
+func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
+	scriptBin, err := exec.LookPath("script")
+	if err != nil {
+		t.Skip("script binary unavailable for PTY test")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary unavailable for wrapper build test")
+	}
+
+	tmpDir, err := os.MkdirTemp("/tmp", "bc-wrap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(tmpDir, "control")
+	profilesDir := filepath.Join(stateDir, "profiles")
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath := filepath.Join(tmpDir, "basecamp")
+	buildCmd := exec.CommandContext(t.Context(), goBin, "build", "-o", binPath, ".")
+	buildCmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build basecamp binary: %v\n%s", err, out)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- control.Serve(ctx, stateDir, projectRunner{dir: profilesDir, allowStanding: false})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := control.Request(t.Context(), stateDir, "GET", "/status", nil); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Exercise the exact wrapper script structure from nix/darwin-basecamp.nix using
+	// the current UID (exercising the direct exec /usr/bin/env -i branch without sudo).
+	wrapperPath := filepath.Join(tmpDir, "basecamp-ctl")
+	wrapper := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$#" -eq 0 ]; then exit 2; fi
+case "$1" in
+  status|project|job|reviews) ;;
+  *) printf 'basecamp-ctl: unsupported subcommand "%%s"\n' "$1" >&2; exit 2 ;;
+esac
+if [ "$(/usr/bin/id -u)" -eq %d ]; then
+  exec /usr/bin/env -i \
+    HOME=%s USER=testuser LOGNAME=testuser \
+    SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    BASECAMP_STATE=%s \
+    BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
+    BASECAMP_SERVICE_USER=testuser \
+    BASECAMP_SERVICE_HOME=%s \
+    BASECAMP_ADMIN_BIN=%s \
+    %s "$@"
+fi
+exit 99
+`, os.Geteuid(), tmpDir, stateDir, tmpDir, binPath, binPath)
+	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Piped stdout emits valid machine-readable JSON.
+	pipeOut, err := exec.CommandContext(t.Context(), wrapperPath, "status").Output()
+	if err != nil {
+		t.Fatalf("piped wrapper status failed: %v", err)
+	}
+	var st control.Status
+	if err := json.Unmarshal(pipeOut, &st); err != nil || st.Service != "basecamp" || st.StateDir != stateDir {
+		t.Fatalf("expected valid JSON on piped stdout, got %q (err=%v)", pipeOut, err)
+	}
+
+	// 2. Unsupported subcommand (e.g. standing) is rejected with exit code 2.
+	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "renew", "demo").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
+		t.Fatalf("expected wrapper to reject standing subcommand, got err=%v out=%q", err, out)
+	}
+
+	// 3. Real PTY stdout defaults to concise human-readable text.
+	runPTY := func(args ...string) string {
+		t.Helper()
+		var cmd *exec.Cmd
+		if runtime.GOOS == "darwin" {
+			cmdArgs := append([]string{"-q", "/dev/null", wrapperPath}, args...)
+			cmd = exec.CommandContext(t.Context(), scriptBin, cmdArgs...)
+		} else {
+			quoted := wrapperPath + " " + strings.Join(args, " ")
+			cmd = exec.CommandContext(t.Context(), scriptBin, "-qec", quoted, "/dev/null")
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY wrapper %v failed: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	ptyText := runPTY("status")
+	if !strings.Contains(ptyText, "Basecamp status") || !strings.Contains(ptyText, "standing mode:  disabled") {
+		t.Fatalf("expected human-readable status on real PTY, got:\n%s", ptyText)
+	}
+
+	// 4. Explicit -json on a real PTY emits valid JSON.
+	ptyJSON := strings.TrimSpace(runPTY("status", "-json"))
+	// Strip any carriage returns inserted by PTY line discipline.
+	ptyJSON = strings.ReplaceAll(ptyJSON, "\r\n", "\n")
+	if start := strings.IndexByte(ptyJSON, '{'); start >= 0 {
+		ptyJSON = ptyJSON[start:]
+	}
+	var ptyStatus control.Status
+	if err := json.Unmarshal([]byte(ptyJSON), &ptyStatus); err != nil || ptyStatus.Service != "basecamp" {
+		t.Fatalf("expected valid JSON with -json on real PTY, got %q (err=%v)", ptyJSON, err)
 	}
 }

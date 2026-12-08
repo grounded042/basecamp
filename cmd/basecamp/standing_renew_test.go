@@ -403,18 +403,25 @@ func TestStandingRenewAdversarialAndCrashSafety(t *testing.T) {
 		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
 			stateDir: env.stateDir, project: "demo", extend: time.Hour, addAttempts: 1,
 		}, standingRenewDeps{
-			now:               func() time.Time { return now },
-			confirm:           func(_, _ string) (bool, error) { return true, nil },
-			beforeProfileSave: func() error { return errors.New("simulated interruption") },
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				beforeRename: func(dest string, _ int) error {
+					if dest == env.profilePath {
+						return errors.New("simulated pre-rename failure")
+					}
+					return nil
+				},
+			},
 		})
 		if err == nil || !strings.Contains(err.Error(), "rolled back") {
-			t.Fatalf("expected rollback error on interruption, got %v", err)
+			t.Fatalf("expected rollback error on pre-rename profile failure, got %v", err)
 		}
 		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
 			t.Fatal("policy.json was not rolled back to original bytes")
 		}
 		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
-			t.Fatal("profile unexpectedly changed on interruption")
+			t.Fatal("profile unexpectedly changed on pre-rename failure")
 		}
 	})
 
@@ -526,11 +533,479 @@ func TestStandingRenewAdversarialAndCrashSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 		buf.Reset()
-		if err := formatStandingRenewText(&buf, dryRes); err != nil {
+		if err := formatStandingRenewText(&buf, dryRes, operatorCommands{routineCmd: "basecamp", adminCmd: "basecamp"}); err != nil {
 			t.Fatal(err)
 		}
 		if strings.Contains(buf.String(), canary) {
 			t.Fatalf("standing renew leaked credential canary:\n%s", buf.String())
+		}
+	})
+}
+
+func TestStandingRenewConcurrentMutationsDuringConfirmation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	assertUnchanged := func(t *testing.T, env standingFixtureEnv, origPol, origProf []byte) {
+		t.Helper()
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("policy.json was modified despite concurrent state change")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile was modified despite concurrent state change")
+		}
+	}
+
+	t.Run("independent pause during confirmation fails closed and does not resume", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				// Another operator pauses the project while confirmation is open.
+				if _, pErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/pause", nil); pErr != nil {
+					return false, pErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "paused independently") {
+			t.Fatalf("expected independent pause refusal, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+		raw, err := control.Request(t.Context(), env.stateDir, "GET", "/projects/demo", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pv control.ProjectView
+		_ = json.Unmarshal(raw, &pv)
+		if !pv.Paused {
+			t.Fatal("project paused independently during confirmation was resumed")
+		}
+	})
+
+	t.Run("independent resume of paused project during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/pause", nil); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if _, rErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil); rErr != nil {
+					return false, rErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "resumed independently") {
+			t.Fatalf("expected independent resume refusal, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("project registration appearing during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if _, regErr := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); regErr != nil {
+					return false, regErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "registration state") {
+			t.Fatalf("expected registration state change refusal, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("concurrent job submission during confirmation fails closed", func(t *testing.T) {
+		// Start with an active, valid grant so a concurrent submission succeeds during confirmation.
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		// Pause after submission by submitting to a separate mock? Instead register a standing project
+		// whose policy has an absent image (starts Checking/Running briefly, or pause right after).
+		// Use a custom control daemon with fixture-like runner that keeps the job Queued while paused,
+		// OR submit directly on the live standing daemon and immediately verify active job detection.
+		ctx, cancel := context.WithCancel(t.Context())
+		blockRun := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- control.Serve(ctx, env.stateDir, blockingControlRunner{
+				inner: projectRunner{dir: env.profilesDir, allowStanding: true},
+				block: blockRun,
+			})
+		}()
+		t.Cleanup(func() {
+			close(blockRun)
+			cancel()
+			<-done
+		})
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := control.Request(t.Context(), env.stateDir, "GET", "/status", nil); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if _, sErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/jobs", map[string]string{"task": "concurrent task"}); sErr != nil {
+					return false, sErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "active or queued job") {
+			t.Fatalf("expected active job refusal after concurrent submit, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("policy edit during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		mutated := append(slices.Clone(origPol), '\n')
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if wErr := os.WriteFile(env.policyPath, mutated, 0o600); wErr != nil {
+					return false, wErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "standing policy changed during confirmation") {
+			t.Fatalf("expected policy drift refusal, got %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, mutated) {
+			t.Fatal("renew overwrote concurrently modified policy")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("renew modified profile after policy drift")
+		}
+	})
+
+	t.Run("profile edit during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		mutated := append(slices.Clone(origProf), '\n')
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if wErr := os.WriteFile(env.profilePath, mutated, 0o600); wErr != nil {
+					return false, wErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "project profile changed during confirmation") {
+			t.Fatalf("expected profile drift refusal, got %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("renew modified policy after profile drift")
+		}
+	})
+
+	t.Run("attempt ledger change during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 2), 1)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if rErr := reserveAttempt(env.standingDir, "concurrent-attempt", 5); rErr != nil {
+					return false, rErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "attempt ledger changed during confirmation") {
+			t.Fatalf("expected ledger change refusal, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("clock passing approved expiry during confirmation fails closed", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		current := now
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 5 * time.Minute, addAttempts: 1,
+		}, standingRenewDeps{
+			now: func() time.Time { return current },
+			confirm: func(_, _ string) (bool, error) {
+				current = now.Add(10 * time.Minute)
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "no longer in the future") {
+			t.Fatalf("expected post-confirmation expiry refusal, got %v", err)
+		}
+		assertUnchanged(t, env, origPol, origProf)
+	})
+
+	t.Run("concurrent resume after pause fails daemon re-registration safely", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			afterPause: func() error {
+				_, rErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
+				return rErr
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "daemon re-registration failed") {
+			t.Fatalf("expected daemon re-registration failure after concurrent resume, got %v", err)
+		}
+		// Daemon must fail closed on profile_modified until re-registered.
+		_, submitErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/jobs", map[string]string{"task": "should fail"})
+		var apiErr *control.APIError
+		if !errors.As(submitErr, &apiErr) || !slices.Contains(apiErr.Reasons, control.ReasonProfileModified) {
+			t.Fatalf("expected daemon to fail closed with profile_modified, got %v", submitErr)
+		}
+	})
+}
+
+type blockingControlRunner struct {
+	inner projectRunner
+	block chan struct{}
+}
+
+func (r blockingControlRunner) Profile(id, pin string) (control.Profile, error) {
+	return r.inner.Profile(id, pin)
+}
+
+func (r blockingControlRunner) Run(ctx context.Context, _ control.Project, _ control.Job, _ func(string) error) (*control.Review, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-r.block:
+		return &control.Review{Kind: "mock"}, nil
+	}
+}
+
+func TestStandingRenewAtomicWriteFailureInjection(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	setupRegistered := func(t *testing.T) (standingFixtureEnv, []byte, []byte, string, func()) {
+		t.Helper()
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(-time.Hour), 1), 1)
+		origPol, err := os.ReadFile(env.policyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origProf, err := os.ReadFile(env.profilePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origProfPin := fmt.Sprintf("%x", sha256.Sum256(origProf))
+		stop := startStandingTestDaemon(t, env)
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			stop()
+			t.Fatal(err)
+		}
+		return env, origPol, origProf, origProfPin, stop
+	}
+
+	getProjectView := func(t *testing.T, stateDir string) control.ProjectView {
+		t.Helper()
+		raw, err := control.Request(t.Context(), stateDir, "GET", "/projects/demo", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var pv control.ProjectView
+		if err := json.Unmarshal(raw, &pv); err != nil {
+			t.Fatal(err)
+		}
+		return pv
+	}
+
+	t.Run("policy pre-rename failure leaves policy, profile, and pin unchanged", func(t *testing.T) {
+		env, origPol, origProf, origPin, stop := setupRegistered(t)
+		defer stop()
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				beforeRename: func(dest string, _ int) error {
+					if dest == env.policyPath {
+						return errors.New("injected policy pre-rename error")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "destination was not replaced") {
+			t.Fatalf("unexpected policy pre-rename error: %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("policy.json changed despite pre-rename failure")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile changed despite policy pre-rename failure")
+		}
+		pv := getProjectView(t, env.stateDir)
+		if pv.Pin != origPin || !pv.Paused {
+			t.Fatalf("expected original pin and paused state, got %+v", pv)
+		}
+	})
+
+	t.Run("policy post-rename dir-sync failure reports replacement accurately and keeps daemon fail-closed", func(t *testing.T) {
+		env, origPol, origProf, origPin, stop := setupRegistered(t)
+		defer stop()
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				afterRename: func(dest string, _ int) error {
+					if dest == env.policyPath {
+						return errors.New("injected policy dir sync error")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "was replaced on disk, but parent directory sync failed") ||
+			strings.Contains(err.Error(), "original policy unchanged") {
+			t.Fatalf("expected accurate post-rename durability error, got: %v", err)
+		}
+		// Policy WAS replaced on disk; profile was NOT updated; daemon fails closed on standing_policy_modified.
+		if got, _ := os.ReadFile(env.policyPath); bytes.Equal(got, origPol) {
+			t.Fatal("expected policy.json to contain replaced bytes after post-rename failure")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile must not be updated after policy post-rename sync failure")
+		}
+		pv := getProjectView(t, env.stateDir)
+		if pv.Pin != origPin || !pv.Paused || !slices.Contains(pv.BlockedReasons, control.ReasonStandingPolicyModified) {
+			t.Fatalf("expected daemon fail-closed on standing_policy_modified with original pin, got %+v", pv)
+		}
+	})
+
+	t.Run("profile pre-rename failure with failed policy rollback reports mismatch accurately", func(t *testing.T) {
+		env, origPol, origProf, origPin, stop := setupRegistered(t)
+		defer stop()
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				beforeRename: func(dest string, attempt int) error {
+					if dest == env.profilePath {
+						return errors.New("injected profile pre-rename error")
+					}
+					if dest == env.policyPath && attempt == 2 {
+						return errors.New("injected rollback pre-rename error")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "standing policy rollback failed before replacement") ||
+			!strings.Contains(err.Error(), "standing_policy_modified") {
+			t.Fatalf("expected accurate failed-rollback error, got: %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); bytes.Equal(got, origPol) {
+			t.Fatal("expected updated policy bytes to remain after failed rollback")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile should still hold original bytes after pre-rename failure")
+		}
+		pv := getProjectView(t, env.stateDir)
+		if pv.Pin != origPin || !slices.Contains(pv.BlockedReasons, control.ReasonStandingPolicyModified) {
+			t.Fatalf("expected daemon fail-closed on standing_policy_modified, got %+v", pv)
+		}
+	})
+
+	t.Run("profile post-rename dir-sync failure does not roll back policy and keeps daemon fail-closed on profile_modified", func(t *testing.T) {
+		env, origPol, origProf, origPin, stop := setupRegistered(t)
+		defer stop()
+		_, err := executeStandingRenew(t.Context(), standingRenewOptions{
+			stateDir: env.stateDir, project: "demo", extend: 24 * time.Hour, addAttempts: 1,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				afterRename: func(dest string, _ int) error {
+					if dest == env.profilePath {
+						return errors.New("injected profile dir sync error")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "was replaced on disk after policy update, but parent directory sync failed") ||
+			strings.Contains(err.Error(), "rolled back") {
+			t.Fatalf("expected accurate profile post-rename durability error without rollback claim, got: %v", err)
+		}
+		// Both policy.json and profile were replaced and their SHA-256 matches, while daemon still pins origPin.
+		gotPol, _ := os.ReadFile(env.policyPath)
+		gotProf, _ := os.ReadFile(env.profilePath)
+		if bytes.Equal(gotPol, origPol) || bytes.Equal(gotProf, origProf) {
+			t.Fatal("expected both policy and profile to reflect replaced bytes after post-rename profile dir-sync error")
+		}
+		inspected, iErr := inspectStandingProject(env.stateDir, "demo", now)
+		if iErr != nil || !inspected.DigestMatch {
+			t.Fatalf("expected policy and profile digests to remain matched after post-rename profile sync error: %+v err=%v", inspected, iErr)
+		}
+		pv := getProjectView(t, env.stateDir)
+		if pv.Pin != origPin || !pv.Paused || !slices.Contains(pv.BlockedReasons, control.ReasonProfileModified) {
+			t.Fatalf("expected daemon fail-closed on profile_modified with original pin, got %+v", pv)
 		}
 	})
 }

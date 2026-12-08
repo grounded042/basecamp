@@ -432,14 +432,7 @@ func sameOrNestedPath(a, b string) bool {
 }
 
 func (p standingPolicy) checkUsage(now time.Time) error {
-	if !p.IncludedUsageOnly || !now.Before(p.ExpiresAt) || p.MaxAttempts < 1 || p.MaxAttempts > 100 {
-		return errors.New("standing policy requires an unexpired included-usage authorization for 1–100 attempts")
-	}
-	if (p.MaxTaskSeconds != nil && *p.MaxTaskSeconds <= 0) ||
-		(p.MaxInferenceRequests != nil && *p.MaxInferenceRequests <= 0) {
-		return errors.New("standing policy optional max_task_seconds and max_inference_requests must be positive when set")
-	}
-	return nil
+	return standingUsageError(p.usageBlockReasons(now))
 }
 
 func loadStandingPolicy(name string) (standingPolicy, string, *os.File, error) {

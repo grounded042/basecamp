@@ -73,9 +73,10 @@
   '';
 
   # Minimal unprivileged local operator wrapper for routine control commands.
-  # Preserves the existing interactive sudo boundary (zero sudoers rules, zero
-  # setuid, zero socket permission widening) and keeps grant renewal and
-  # credential enrollment outside this wrapper as distinct authorities.
+  # Preserves the existing macOS sudo boundary (zero sudoers rules, zero setuid,
+  # zero socket permission widening). Its subcommand allowlist is an ergonomic
+  # guardrail rather than an independent security boundary (any caller able to
+  # authenticate to `sudo -u basecamp` can invoke basecamp directly).
   operatorWrapper = pkgs.writeShellScriptBin "basecamp-ctl" ''
     set -eu
     usage() {
@@ -109,12 +110,20 @@ EOF
         HOME=${home} USER=${user} LOGNAME=${user} \
         SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
         BASECAMP_STATE=${home}/control \
+        BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
+        BASECAMP_SERVICE_USER=${user} \
+        BASECAMP_SERVICE_HOME=${home} \
+        BASECAMP_ADMIN_BIN=/run/current-system/sw/bin/basecamp \
         ${lib.getExe cfg.package} "$@"
     fi
     exec /usr/bin/sudo -u ${user} -- /usr/bin/env -i \
       HOME=${home} USER=${user} LOGNAME=${user} \
       SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
       BASECAMP_STATE=${home}/control \
+      BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
+      BASECAMP_SERVICE_USER=${user} \
+      BASECAMP_SERVICE_HOME=${home} \
+      BASECAMP_ADMIN_BIN=/run/current-system/sw/bin/basecamp \
       ${lib.getExe cfg.package} "$@"
   '';
 in {

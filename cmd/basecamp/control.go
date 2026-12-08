@@ -152,6 +152,104 @@ func useTextOutput(format string, out *os.File) bool {
 	}
 }
 
+type operatorCommands struct {
+	routineCmd string
+	adminCmd   string
+	stateFlag  string
+}
+
+func isSafeIdent(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeCleanAbsPath(s string) bool {
+	if s == "" || !filepath.IsAbs(s) || filepath.Clean(s) != s {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t\r\n'\"\\$`")
+}
+
+func detectOperatorCommands(explicitState, resolvedDir, source string) operatorCommands {
+	op := operatorCommands{
+		routineCmd: "basecamp",
+		adminCmd:   "basecamp",
+	}
+	if cmd := os.Getenv("BASECAMP_OPERATOR_COMMAND"); isSafeIdent(cmd) {
+		op.routineCmd = cmd
+	}
+	svcUser := os.Getenv("BASECAMP_SERVICE_USER")
+	svcHome := os.Getenv("BASECAMP_SERVICE_HOME")
+	adminBin := os.Getenv("BASECAMP_ADMIN_BIN")
+	if isSafeIdent(svcUser) && isSafeCleanAbsPath(svcHome) && isSafeCleanAbsPath(adminBin) && isSafeCleanAbsPath(resolvedDir) {
+		op.adminCmd = fmt.Sprintf(
+			"sudo -u %s -- /usr/bin/env -i HOME=%s USER=%s LOGNAME=%s SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin BASECAMP_STATE=%s %s",
+			svcUser, svcHome, svcUser, svcUser, resolvedDir, adminBin,
+		)
+	}
+	if explicitState != "" && source == "-state" && isSafeCleanAbsPath(resolvedDir) {
+		op.stateFlag = resolvedDir
+	}
+	return op
+}
+
+func (op operatorCommands) routine(args ...string) string {
+	cmd := op.routineCmd
+	if cmd == "" {
+		cmd = "basecamp"
+	}
+	if len(args) == 0 {
+		return cmd
+	}
+	parts := []string{cmd, args[0]}
+	if op.stateFlag != "" {
+		parts = append(parts, "-state", op.stateFlag)
+	}
+	parts = append(parts, args[1:]...)
+	return strings.Join(parts, " ")
+}
+
+func (op operatorCommands) admin(args ...string) string {
+	cmd := op.adminCmd
+	if cmd == "" {
+		cmd = "basecamp"
+	}
+	if len(args) == 0 {
+		return cmd
+	}
+	parts := []string{cmd, args[0]}
+	if op.stateFlag != "" && cmd == "basecamp" && args[0] == "standing" {
+		parts = append(parts, "-state", op.stateFlag)
+	}
+	parts = append(parts, args[1:]...)
+	return strings.Join(parts, " ")
+}
+
+func (op operatorCommands) adaptHint(hint string) string {
+	if hint == "" {
+		return ""
+	}
+	out := hint
+	for _, sub := range []string{"project", "job", "status", "reviews"} {
+		old := "'basecamp " + sub
+		replacement := "'" + op.routine(sub)
+		out = strings.ReplaceAll(out, old, replacement)
+	}
+	for _, sub := range []string{"standing", "subscription"} {
+		old := "'basecamp " + sub
+		replacement := "'" + op.admin(sub)
+		out = strings.ReplaceAll(out, old, replacement)
+	}
+	return out
+}
+
 func runControlClient(ctx context.Context, kind string, args []string) error {
 	opts, pos, err := parseControlClientArgs(kind, args)
 	if err != nil {
@@ -165,18 +263,19 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 	if err != nil {
 		return err
 	}
+	op := detectOperatorCommands(opts.state, dir, source)
 	textMode := useTextOutput(opts.format, os.Stdout)
 	if watch {
-		return watchJob(ctx, dir, source, path, !textMode && opts.format == "json")
+		return watchJob(ctx, dir, source, path, !textMode && opts.format == "json", op)
 	}
 	raw, err := control.Request(ctx, dir, method, path, input)
 	if err != nil {
-		return describeControlError(dir, source, err)
+		return describeControlError(dir, source, err, op)
 	}
 	if !textMode {
 		return writeIndentedJSON(os.Stdout, raw)
 	}
-	return renderControlText(ctx, os.Stdout, dir, kind, pos, raw)
+	return renderControlText(ctx, os.Stdout, dir, kind, pos, raw, op)
 }
 
 func writeIndentedJSON(w io.Writer, raw []byte) error {
@@ -191,7 +290,7 @@ func writeIndentedJSON(w io.Writer, raw []byte) error {
 	return err
 }
 
-func describeControlError(dir, source string, err error) error {
+func describeControlError(dir, source string, err error, op operatorCommands) error {
 	var apiErr *control.APIError
 	if errors.As(err, &apiErr) {
 		var b strings.Builder
@@ -202,8 +301,8 @@ func describeControlError(dir, source string, err error) error {
 		if len(apiErr.Reasons) > 0 {
 			fmt.Fprintf(&b, "\n  reasons: %s", strings.Join(apiErr.Reasons, ", "))
 		}
-		if apiErr.Hint != "" {
-			fmt.Fprintf(&b, "\n  next:    %s", apiErr.Hint)
+		if hint := op.adaptHint(apiErr.Hint); hint != "" {
+			fmt.Fprintf(&b, "\n  next:    %s", hint)
 		}
 		return errors.New(b.String())
 	}
@@ -265,14 +364,14 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 	return "", "", nil, false, usage
 }
 
-func watchJob(ctx context.Context, dir, source, path string, jsonLines bool) error {
+func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op operatorCommands) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	seen := 0
 	for {
 		raw, err := control.Request(ctx, dir, "GET", path, nil)
 		if err != nil {
-			return describeControlError(dir, source, err)
+			return describeControlError(dir, source, err, op)
 		}
 		var j control.Job
 		if err := json.Unmarshal(raw, &j); err != nil {
@@ -312,7 +411,7 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool) err
 	}
 }
 
-func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args []string, raw []byte) error {
+func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args []string, raw []byte, op operatorCommands) error {
 	now := time.Now().UTC()
 	switch kind {
 	case "status":
@@ -324,13 +423,13 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 		if pRaw, err := control.Request(ctx, dir, "GET", "/projects", nil); err == nil {
 			_ = json.Unmarshal(pRaw, &projects)
 		}
-		return formatStatusText(w, st, projects, now)
+		return formatStatusText(w, st, projects, now, op)
 	case "reviews":
 		var reviews []control.Job
 		if err := json.Unmarshal(raw, &reviews); err != nil {
 			return err
 		}
-		return formatReviewsText(w, "", reviews)
+		return formatReviewsText(w, "", reviews, op)
 	case "project":
 		switch args[0] {
 		case "list":
@@ -338,19 +437,19 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 			if err := json.Unmarshal(raw, &projects); err != nil {
 				return err
 			}
-			return formatProjectListText(w, projects, now)
+			return formatProjectListText(w, projects, now, op)
 		case "inspect":
 			var pv control.ProjectView
 			if err := json.Unmarshal(raw, &pv); err != nil {
 				return err
 			}
-			return formatProjectInspectText(w, pv, now)
+			return formatProjectInspectText(w, pv, now, op)
 		case "register", "pause", "resume":
 			var pv control.ProjectView
 			if err := json.Unmarshal(raw, &pv); err != nil {
 				return err
 			}
-			return formatProjectActionText(w, args[0], pv, now)
+			return formatProjectActionText(w, args[0], pv, now, op)
 		case "jobs":
 			var jobs []control.Job
 			if err := json.Unmarshal(raw, &jobs); err != nil {
@@ -362,7 +461,7 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 			if err := json.Unmarshal(raw, &reviews); err != nil {
 				return err
 			}
-			return formatReviewsText(w, args[1], reviews)
+			return formatReviewsText(w, args[1], reviews, op)
 		}
 	case "job":
 		switch args[0] {
@@ -371,13 +470,13 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 			if err := json.Unmarshal(raw, &j); err != nil {
 				return err
 			}
-			return formatJobSubmittedText(w, j)
+			return formatJobSubmittedText(w, j, op)
 		case "inspect":
 			var j control.Job
 			if err := json.Unmarshal(raw, &j); err != nil {
 				return err
 			}
-			return formatJobInspectText(w, j)
+			return formatJobInspectText(w, j, op)
 		case "logs":
 			var events []control.Event
 			if err := json.Unmarshal(raw, &events); err != nil {
@@ -395,7 +494,7 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 	return writeIndentedJSON(w, raw)
 }
 
-func formatStatusText(w io.Writer, st control.Status, projects []control.ProjectView, now time.Time) error {
+func formatStatusText(w io.Writer, st control.Status, projects []control.ProjectView, now time.Time, op operatorCommands) error {
 	fmt.Fprintf(w, "Basecamp status\n")
 	fmt.Fprintf(w, "  state:          %s\n", st.StateDir)
 	standingMode := "disabled"
@@ -419,7 +518,7 @@ func formatStatusText(w io.Writer, st control.Status, projects []control.Project
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "Projects")
 		for _, pv := range projects {
-			writeProjectSummaryLine(w, pv, now)
+			writeProjectSummaryLine(w, pv, now, op)
 		}
 	}
 	return nil
@@ -438,15 +537,15 @@ func projectReadinessState(pv control.ProjectView) string {
 	}
 }
 
-func writeProjectSummaryLine(w io.Writer, pv control.ProjectView, now time.Time) {
+func writeProjectSummaryLine(w io.Writer, pv control.ProjectView, now time.Time, op operatorCommands) {
 	state := projectReadinessState(pv)
 	if pv.Profile == nil {
 		fmt.Fprintf(w, "  %-16s %-14s unavailable\n", pv.ID, state)
 		if len(pv.BlockedReasons) > 0 {
 			fmt.Fprintf(w, "    reasons: %s\n", strings.Join(pv.BlockedReasons, ", "))
 		}
-		if pv.Hint != "" {
-			fmt.Fprintf(w, "    next:    %s\n", pv.Hint)
+		if hint := op.adaptHint(pv.Hint); hint != "" {
+			fmt.Fprintf(w, "    next:    %s\n", hint)
 		}
 		return
 	}
@@ -464,23 +563,23 @@ func writeProjectSummaryLine(w io.Writer, pv control.ProjectView, now time.Time)
 	if len(pv.BlockedReasons) > 0 {
 		fmt.Fprintf(w, "    reasons: %s\n", strings.Join(pv.BlockedReasons, ", "))
 	}
-	if pv.Hint != "" {
-		fmt.Fprintf(w, "    next:    %s\n", pv.Hint)
+	if hint := op.adaptHint(pv.Hint); hint != "" {
+		fmt.Fprintf(w, "    next:    %s\n", hint)
 	}
 }
 
-func formatProjectListText(w io.Writer, projects []control.ProjectView, now time.Time) error {
+func formatProjectListText(w io.Writer, projects []control.ProjectView, now time.Time, op operatorCommands) error {
 	if len(projects) == 0 {
 		fmt.Fprintln(w, "No projects registered.")
 		return nil
 	}
 	for _, pv := range projects {
-		writeProjectSummaryLine(w, pv, now)
+		writeProjectSummaryLine(w, pv, now, op)
 	}
 	return nil
 }
 
-func formatProjectInspectText(w io.Writer, pv control.ProjectView, now time.Time) error {
+func formatProjectInspectText(w io.Writer, pv control.ProjectView, now time.Time, op operatorCommands) error {
 	fmt.Fprintf(w, "Project: %s\n", pv.ID)
 	pauseState := "active"
 	if pv.Paused {
@@ -522,13 +621,13 @@ func formatProjectInspectText(w io.Writer, pv control.ProjectView, now time.Time
 	if len(pv.BlockedReasons) > 0 {
 		fmt.Fprintf(w, "  blocked:        %s\n", strings.Join(pv.BlockedReasons, ", "))
 	}
-	if pv.Hint != "" {
-		fmt.Fprintf(w, "  next:           %s\n", pv.Hint)
+	if hint := op.adaptHint(pv.Hint); hint != "" {
+		fmt.Fprintf(w, "  next:           %s\n", hint)
 	}
 	return nil
 }
 
-func formatProjectActionText(w io.Writer, action string, pv control.ProjectView, now time.Time) error {
+func formatProjectActionText(w io.Writer, action string, pv control.ProjectView, now time.Time, op operatorCommands) error {
 	verb := map[string]string{"register": "Registered", "pause": "Paused", "resume": "Resumed"}[action]
 	if verb == "" {
 		verb = action
@@ -546,8 +645,8 @@ func formatProjectActionText(w io.Writer, action string, pv control.ProjectView,
 	if len(pv.BlockedReasons) > 0 {
 		fmt.Fprintf(w, "  blocked:  %s\n", strings.Join(pv.BlockedReasons, ", "))
 	}
-	if pv.Hint != "" {
-		fmt.Fprintf(w, "  next:     %s\n", pv.Hint)
+	if hint := op.adaptHint(pv.Hint); hint != "" {
+		fmt.Fprintf(w, "  next:     %s\n", hint)
 	}
 	return nil
 }
@@ -581,7 +680,7 @@ func formatJobListText(w io.Writer, project string, jobs []control.Job) error {
 	return nil
 }
 
-func formatReviewsText(w io.Writer, project string, reviews []control.Job) error {
+func formatReviewsText(w io.Writer, project string, reviews []control.Job, op operatorCommands) error {
 	if len(reviews) == 0 {
 		if project != "" {
 			fmt.Fprintf(w, "No pending reviews for project %q.\n", project)
@@ -601,11 +700,12 @@ func formatReviewsText(w io.Writer, project string, reviews []control.Job) error
 		}
 		fmt.Fprintf(w, "%-16s  %s  %-6s  %s\n", j.Project, j.ID, kind, target)
 	}
-	fmt.Fprintln(w, "Acknowledge locally with 'basecamp job ack <project> <job-id>' (leaves GitHub review state unchanged).")
+	fmt.Fprintf(w, "Acknowledge locally with '%s' (leaves GitHub review state unchanged).\n",
+		op.routine("job", "ack", "<project>", "<job-id>"))
 	return nil
 }
 
-func formatJobSubmittedText(w io.Writer, j control.Job) error {
+func formatJobSubmittedText(w io.Writer, j control.Job, op operatorCommands) error {
 	fmt.Fprintf(w, "Submitted job %s for project %q\n", j.ID, j.Project)
 	fmt.Fprintf(w, "  status:  %s\n", j.Status)
 	if j.Repository != "" {
@@ -615,11 +715,11 @@ func formatJobSubmittedText(w io.Writer, j control.Job) error {
 		}
 		fmt.Fprintf(w, "  target:  %s (branch %s)\n", j.Repository, branch)
 	}
-	fmt.Fprintf(w, "  watch:   basecamp job watch %s %s\n", j.Project, j.ID)
+	fmt.Fprintf(w, "  watch:   %s\n", op.routine("job", "watch", j.Project, j.ID))
 	return nil
 }
 
-func formatJobInspectText(w io.Writer, j control.Job) error {
+func formatJobInspectText(w io.Writer, j control.Job, op operatorCommands) error {
 	fmt.Fprintf(w, "Job: %s (project %s)\n", j.ID, j.Project)
 	fmt.Fprintf(w, "  status:     %s\n", j.Status)
 	if j.Repository != "" {
@@ -656,7 +756,7 @@ func formatJobInspectText(w io.Writer, j control.Job) error {
 		}
 		fmt.Fprintf(w, "  review:     %s %s (%s)\n", j.Review.Kind, url, ack)
 	}
-	fmt.Fprintf(w, "  events:     %d (view with 'basecamp job logs %s %s')\n", len(j.Events), j.Project, j.ID)
+	fmt.Fprintf(w, "  events:     %d (view with '%s')\n", len(j.Events), op.routine("job", "logs", j.Project, j.ID))
 	return nil
 }
 

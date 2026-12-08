@@ -86,10 +86,28 @@ type standingRenewOptions struct {
 	jsonOutput  bool
 }
 
+// atomicWriteError distinguishes pre-replacement failures (destination was not
+// replaced) from post-rename parent-directory sync failures (destination WAS
+// replaced on disk, but directory entry durability could not be confirmed).
+type atomicWriteError struct {
+	Replaced bool
+	Err      error
+}
+
+func (e *atomicWriteError) Error() string { return e.Err.Error() }
+func (e *atomicWriteError) Unwrap() error { return e.Err }
+
+type atomicWriteHooks struct {
+	beforeRename func(dest string, attempt int) error
+	afterRename  func(dest string, attempt int) error
+}
+
 type standingRenewDeps struct {
-	now               func() time.Time
-	confirm           func(summary, expected string) (bool, error)
-	beforeProfileSave func() error
+	now         func() time.Time
+	confirm     func(summary, expected string) (bool, error)
+	afterPause  func() error
+	writeHooks  *atomicWriteHooks
+	writeCounts map[string]int
 }
 
 func runStanding(ctx context.Context, args []string) error {
@@ -101,7 +119,6 @@ func runStanding(ctx context.Context, args []string) error {
 		fmt.Fprintln(os.Stderr, "       basecamp standing renew   [-state DIR] [-extend DURATION | -expires RFC3339] [-add-attempts N] [-dry-run] [-json|-format auto|text|json] <project>")
 		return flag.ErrHelp
 	}
-	// Allow -state before inspect|renew as well as after.
 	sub := args[0]
 	rest := args[1:]
 	var preState string
@@ -147,7 +164,6 @@ func runStandingInspect(preState string, args []string) error {
 	if err != nil {
 		return err
 	}
-	var project string
 	for i := 0; i < len(pos); i++ {
 		if strings.HasPrefix(pos[i], "-") {
 			tail, err := parse(pos[i:])
@@ -161,7 +177,7 @@ func runStandingInspect(preState string, args []string) error {
 	if len(pos) != 1 || !control.ValidID(pos[0]) {
 		return errors.New("usage: basecamp standing inspect [-state DIR] [-json|-format auto|text|json] <project>")
 	}
-	project = pos[0]
+	project := pos[0]
 	if jsonOut {
 		if format != "auto" && format != "json" {
 			return errors.New("cannot combine -json with -format text")
@@ -235,14 +251,16 @@ func runStandingRenewCLI(ctx context.Context, preState string, args []string) er
 	if opts.format != "auto" && opts.format != "text" && opts.format != "json" {
 		return fmt.Errorf("invalid -format %q (expected auto, text, or json)", opts.format)
 	}
-	dir, _ := resolveControlStateDir(opts.stateDir)
+	explicitState := opts.stateDir
+	dir, source := resolveControlStateDir(opts.stateDir)
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("expected a clean absolute control state path (pass -state or set BASECAMP_STATE)")
 	}
 	opts.stateDir = dir
+	op := detectOperatorCommands(explicitState, dir, source)
 	res, err := executeStandingRenew(ctx, opts, standingRenewDeps{})
 	if err != nil {
-		return err
+		return errors.New(op.adaptHint(err.Error()))
 	}
 	if !useTextOutput(opts.format, os.Stdout) {
 		raw, err := json.Marshal(res)
@@ -251,7 +269,7 @@ func runStandingRenewCLI(ctx context.Context, preState string, args []string) er
 		}
 		return writeIndentedJSON(os.Stdout, raw)
 	}
-	return formatStandingRenewText(os.Stdout, res)
+	return formatStandingRenewText(os.Stdout, res, op)
 }
 
 func inspectStandingProject(stateDir, project string, now time.Time) (standingInspectResult, error) {
@@ -314,27 +332,7 @@ func inspectStandingProject(stateDir, project string, now time.Time) (standingIn
 	if !res.DigestMatch {
 		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingPolicyModified)
 	}
-	if !policy.IncludedUsageOnly {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingIncludedUsageRequired)
-	}
-	if policy.MaxAttempts < 1 || policy.MaxAttempts > 100 {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingAttemptLimitInvalid)
-	}
-	if (policy.MaxTaskSeconds != nil && *policy.MaxTaskSeconds <= 0) ||
-		(policy.MaxInferenceRequests != nil && *policy.MaxInferenceRequests <= 0) {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingLimitsInvalid)
-	}
-	if res.Expired {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingAuthorizationExpired)
-	}
-	if res.Exhausted {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingAllowanceExhausted)
-	}
-	if policy.Subscription.Model == "" {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingModelMissing)
-	} else if siwc.ValidateModelSlug(policy.Subscription.Model) != nil {
-		res.BlockedReasons = append(res.BlockedReasons, control.ReasonStandingModelInvalid)
-	}
+	res.BlockedReasons = append(res.BlockedReasons, policy.authorizationBlockReasons(now, used, true)...)
 	return res, nil
 }
 
@@ -359,6 +357,9 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 		nowFn = time.Now
 	}
 	now := nowFn().UTC()
+	if deps.writeCounts == nil {
+		deps.writeCounts = make(map[string]int)
+	}
 
 	profilesDir := filepath.Join(opts.stateDir, "profiles")
 	if err := checkStrictPrivateDir(profilesDir); err != nil {
@@ -439,8 +440,7 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 		return standingRenewResult{}, fmt.Errorf("resulting allowance still has 0 attempts remaining (%d/%d used); pass -add-attempts to authorize additional attempts", used, newMaxAttempts)
 	}
 
-	// Inspect daemon state if a control socket is running so we refuse active
-	// jobs or unexpected profile drift before modifying anything on disk.
+	// Pre-confirmation check: refuse active jobs or profile pin drift before prompting.
 	daemonRegistered, wasPaused, err := inspectDaemonBeforeRenew(ctx, opts.stateDir, opts.project, origProfileDigest)
 	if err != nil {
 		return standingRenewResult{}, err
@@ -451,6 +451,9 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 	updatedPolicy.MaxAttempts = newMaxAttempts
 	if updatedPolicy.Subscription.StoreDir == filepath.Join(policyDir, "siwc") && !policyHasExplicitStoreDir(origPolicyBytes) {
 		updatedPolicy.Subscription.StoreDir = ""
+	}
+	if reasons := updatedPolicy.authorizationBlockReasons(now, used, true); len(reasons) > 0 {
+		return standingRenewResult{}, fmt.Errorf("renewed standing policy would still be invalid (%s)", strings.Join(reasons, ", "))
 	}
 	newPolicyBytes, err := marshalPrettyJSON(updatedPolicy)
 	if err != nil {
@@ -510,42 +513,142 @@ func executeStandingRenew(ctx context.Context, opts standingRenewOptions, deps s
 		return standingRenewResult{}, errors.New("standing authorization renewal canceled; no files were modified")
 	}
 
-	// Pause the project before updating disk files so the daemon cannot admit a
-	// job mid-update and can cleanly re-register once both files are pinned.
+	// Post-confirmation revalidation: re-verify expiry, disk digests, cumulative
+	// attempt ledger, daemon registration, paused state, and active jobs before
+	// pausing or modifying any file.
+	revalidateDisk := func() error {
+		postNow := nowFn().UTC()
+		if !postNow.Before(newExpires) {
+			return fmt.Errorf("approved expiry %s is no longer in the future; aborting without modifying files", newExpires.Format(time.RFC3339))
+		}
+		postGrant, postProfileDigest, _, err := readStrictProjectGrant(profilePath)
+		if err != nil {
+			return fmt.Errorf("project profile became unreadable during confirmation: %w", err)
+		}
+		if postProfileDigest != origProfileDigest || postGrant != grant {
+			return errors.New("project profile changed during confirmation; aborting without modifying files")
+		}
+		postPolicy, _, err := readStrictStandingPolicy(grant.Policy, policyDir)
+		if err != nil {
+			return fmt.Errorf("standing policy became unreadable during confirmation: %w", err)
+		}
+		if postPolicy.policyDigest != policy.policyDigest {
+			return errors.New("standing policy changed during confirmation; aborting without modifying files")
+		}
+		postUsed, err := countAttempts(policyDir)
+		if err != nil {
+			return errors.New("standing attempt ledger became unavailable during confirmation")
+		}
+		if postUsed != used {
+			return fmt.Errorf("standing attempt ledger changed during confirmation (%d -> %d); aborting without modifying files", used, postUsed)
+		}
+		if reasons := updatedPolicy.authorizationBlockReasons(postNow, postUsed, true); len(reasons) > 0 {
+			return fmt.Errorf("renewed authorization is no longer valid after confirmation (%s); aborting without modifying files", strings.Join(reasons, ", "))
+		}
+		return nil
+	}
+
+	if err := revalidateDisk(); err != nil {
+		return standingRenewResult{}, err
+	}
+
+	postRegistered, postPaused, err := inspectDaemonBeforeRenew(ctx, opts.stateDir, opts.project, origProfileDigest)
+	if err != nil {
+		return standingRenewResult{}, err
+	}
+	if postRegistered != daemonRegistered {
+		return standingRenewResult{}, fmt.Errorf("daemon registration state for project %q changed during confirmation; aborting without modifying files", opts.project)
+	}
+	if daemonRegistered && postPaused != wasPaused {
+		if postPaused {
+			return standingRenewResult{}, fmt.Errorf("project %q was paused independently during confirmation; aborting without modifying files and leaving project paused", opts.project)
+		}
+		return standingRenewResult{}, fmt.Errorf("project %q was resumed independently during confirmation; aborting without modifying files", opts.project)
+	}
+
+	// Ensure the project is paused and has zero active/queued jobs AFTER pause
+	// takes effect (closing the submit-vs-pause window) before touching disk.
 	pausedByRenew := false
 	if daemonRegistered && !wasPaused {
 		if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects/"+opts.project+"/pause", nil); err != nil {
 			return standingRenewResult{}, fmt.Errorf("could not pause project %q before renewal: %w", opts.project, err)
 		}
 		pausedByRenew = true
+		if err := checkNoActiveDaemonJobs(ctx, opts.stateDir, opts.project); err != nil {
+			return standingRenewResult{}, fmt.Errorf("%w; no files were modified (project %q remains paused to prevent admissions)", err, opts.project)
+		}
+	}
+	if deps.afterPause != nil {
+		if err := deps.afterPause(); err != nil {
+			return standingRenewResult{}, err
+		}
+	}
+	if err := revalidateDisk(); err != nil {
+		if pausedByRenew {
+			return standingRenewResult{}, fmt.Errorf("%w (project %q remains paused)", err, opts.project)
+		}
+		return standingRenewResult{}, err
 	}
 
-	if err := writePrivateFileAtomic(grant.Policy, newPolicyBytes); err != nil {
+	writeFile := func(dest string, data []byte) error {
+		deps.writeCounts[dest]++
+		return writePrivateFileAtomicWithHooks(dest, data, deps.writeHooks, deps.writeCounts[dest])
+	}
+
+	if err := writeFile(grant.Policy, newPolicyBytes); err != nil {
+		var awErr *atomicWriteError
+		if errors.As(err, &awErr) && awErr.Replaced {
+			return standingRenewResult{}, fmt.Errorf(
+				"standing policy %q was replaced on disk, but parent directory sync failed (durability unconfirmed: %w); project profile was not updated, so the daemon fails closed on policy SHA-256 mismatch (project %q remains paused if paused) until you inspect with 'basecamp standing inspect %s' and reconcile",
+				grant.Policy, awErr.Err, opts.project, opts.project,
+			)
+		}
 		if pausedByRenew {
-			return standingRenewResult{}, fmt.Errorf("failed to write updated standing policy (original policy unchanged; project %q remains paused): %w", opts.project, err)
+			return standingRenewResult{}, fmt.Errorf("failed before replacing standing policy (destination was not replaced; project %q remains paused): %w", opts.project, err)
 		}
-		return standingRenewResult{}, fmt.Errorf("failed to write updated standing policy (original policy unchanged): %w", err)
+		return standingRenewResult{}, fmt.Errorf("failed before replacing standing policy (destination was not replaced): %w", err)
 	}
-	if deps.beforeProfileSave != nil {
-		if err := deps.beforeProfileSave(); err != nil {
-			rbErr := writePrivateFileAtomic(grant.Policy, origPolicyBytes)
-			if rbErr != nil {
-				return standingRenewResult{}, fmt.Errorf("interrupted before updating project profile and rollback failed (%v; rollback: %v); daemon will fail closed on policy SHA-256 mismatch until reconciled", err, rbErr)
+
+	if err := writeFile(profilePath, newProfileBytes); err != nil {
+		var awErr *atomicWriteError
+		if errors.As(err, &awErr) && awErr.Replaced {
+			// Both policy.json and profiles/<project>.json were replaced on disk.
+			// Do NOT roll back policy.json (which would introduce a mismatch) and do
+			// NOT re-register or resume: state.json still pins the prior profile digest,
+			// so the daemon fails closed on profile_modified until verified.
+			return standingRenewResult{}, fmt.Errorf(
+				"project profile %q was replaced on disk after policy update, but parent directory sync failed (durability unconfirmed: %w); daemon was not re-registered and remains fail-closed (profile_modified / paused) until you inspect with 'basecamp standing inspect %s' and run 'basecamp project register %s'",
+				profilePath, awErr.Err, opts.project, opts.project,
+			)
+		}
+		// Profile was NOT replaced on disk; attempt best-effort rollback of policy.json
+		// back to origPolicyBytes without making false claims if rollback itself fails.
+		rbErr := writeFile(grant.Policy, origPolicyBytes)
+		if rbErr == nil {
+			if pausedByRenew {
+				return standingRenewResult{}, fmt.Errorf("failed before replacing project profile (%w); rolled back standing policy to original digest (project %q remains paused)", err, opts.project)
 			}
-			return standingRenewResult{}, fmt.Errorf("interrupted before updating project profile (%w); rolled back standing policy to original digest", err)
+			return standingRenewResult{}, fmt.Errorf("failed before replacing project profile (%w); rolled back standing policy to original digest", err)
 		}
-	}
-	if err := writePrivateFileAtomic(profilePath, newProfileBytes); err != nil {
-		rbErr := writePrivateFileAtomic(grant.Policy, origPolicyBytes)
-		if rbErr != nil {
-			return standingRenewResult{}, fmt.Errorf("failed to update project profile (%v) and failed to roll back standing policy (%v); daemon will fail closed on SHA-256 mismatch until reconciled", err, rbErr)
+		var rbAW *atomicWriteError
+		if errors.As(rbErr, &rbAW) && rbAW.Replaced {
+			return standingRenewResult{}, fmt.Errorf(
+				"failed before replacing project profile (%v); rollback replaced standing policy on disk, but parent directory sync failed (durability unconfirmed: %v); inspect with 'basecamp standing inspect %s' before resuming",
+				err, rbAW.Err, opts.project,
+			)
 		}
-		return standingRenewResult{}, fmt.Errorf("failed to update project profile (%w); rolled back standing policy to original digest", err)
+		return standingRenewResult{}, fmt.Errorf(
+			"failed before replacing project profile (%v) and standing policy rollback failed before replacement (%v); standing policy on disk contains updated bytes while project profile still pins the previous SHA-256, so the daemon fails closed on standing_policy_modified until you inspect with 'basecamp standing inspect %s' and reconcile",
+			err, rbErr, opts.project,
+		)
 	}
 
 	if daemonRegistered {
 		if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects", map[string]string{"id": opts.project}); err != nil {
-			return standingRenewResult{}, fmt.Errorf("updated standing policy and project profile, but daemon re-registration failed (%w); project remains paused and fails closed until you run 'basecamp project register %s'", err, opts.project)
+			return standingRenewResult{}, fmt.Errorf(
+				"updated standing policy and project profile, but daemon re-registration failed (%w); daemon remains fail-closed on profile_modified until you verify state and run 'basecamp project register %s'",
+				err, opts.project,
+			)
 		}
 		if pausedByRenew {
 			if _, err := control.Request(ctx, opts.stateDir, "POST", "/projects/"+opts.project+"/resume", nil); err != nil {
@@ -583,21 +686,28 @@ func inspectDaemonBeforeRenew(ctx context.Context, stateDir, project, profileDig
 	if pv.Pin != "" && pv.Pin != profileDigest {
 		return false, false, fmt.Errorf("project profile on disk does not match the daemon's registered pin; inspect %q before renewing", project)
 	}
+	if err := checkNoActiveDaemonJobs(ctx, stateDir, project); err != nil {
+		return false, false, err
+	}
+	return true, pv.Paused, nil
+}
+
+func checkNoActiveDaemonJobs(ctx context.Context, stateDir, project string) error {
 	jobsRaw, err := control.Request(ctx, stateDir, "GET", "/projects/"+project+"/jobs", nil)
 	if err != nil {
-		return false, false, fmt.Errorf("could not inspect jobs for project %q before renewal: %w", project, err)
+		return fmt.Errorf("could not inspect jobs for project %q before renewal: %w", project, err)
 	}
 	var jobs []control.Job
 	if err := json.Unmarshal(jobsRaw, &jobs); err != nil {
-		return false, false, err
+		return err
 	}
 	for _, j := range jobs {
 		switch j.Status {
 		case control.Queued, control.Checking, control.Running, control.Canceling:
-			return false, false, fmt.Errorf("project %q has active or queued job %s (%s); wait for completion or cancel it before renewing", project, j.ID, j.Status)
+			return fmt.Errorf("project %q has active or queued job %s (%s); wait for completion or cancel it before renewing", project, j.ID, j.Status)
 		}
 	}
-	return true, pv.Paused, nil
+	return nil
 }
 
 func promptOwnerRenewConfirmation(summary, expected string) (bool, error) {
@@ -742,45 +852,48 @@ func checkPrivateOwnedFile(info os.FileInfo, uid uint32, wantDir bool, wantPerm 
 	return nil
 }
 
-func writePrivateFileAtomic(dest string, data []byte) error {
+func writePrivateFileAtomicWithHooks(dest string, data []byte, hooks *atomicWriteHooks, attempt int) error {
+	preErr := func(err error) error { return &atomicWriteError{Replaced: false, Err: err} }
+	postErr := func(err error) error { return &atomicWriteError{Replaced: true, Err: err} }
+
 	owner, err := secretstore.CurrentOwner()
 	if err != nil {
-		return err
+		return preErr(err)
 	}
 	dir := filepath.Dir(dest)
 	dirFile, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return err
+		return preErr(err)
 	}
 	defer dirFile.Close()
 	dirInfo, err := dirFile.Stat()
 	if err != nil {
-		return err
+		return preErr(err)
 	}
 	if err := checkPrivateOwnedFile(dirInfo, owner.UID, true, secretstore.DirPerm); err != nil {
-		return err
+		return preErr(err)
 	}
 	if err := secretstore.CheckNoACLFD(dirFile.Fd()); err != nil {
-		return err
+		return preErr(err)
 	}
 	if info, err := os.Lstat(dest); err == nil {
 		if err := checkPrivateOwnedFile(info, owner.UID, false, secretstore.FilePerm); err != nil {
-			return err
+			return preErr(err)
 		}
 		if err := secretstore.CheckNoACLPath(dest); err != nil {
-			return err
+			return preErr(err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
+		return preErr(err)
 	}
 	var nonce [12]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return err
+		return preErr(err)
 	}
 	tmpPath := filepath.Join(dir, renewTempPrefix+hex.EncodeToString(nonce[:])+renewTempSuffix)
 	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, secretstore.FilePerm)
 	if err != nil {
-		return err
+		return preErr(err)
 	}
 	removeTmp := true
 	defer func() {
@@ -790,31 +903,41 @@ func writePrivateFileAtomic(dest string, data []byte) error {
 	}()
 	if info, err := f.Stat(); err != nil {
 		_ = f.Close()
-		return err
+		return preErr(err)
 	} else if err := checkPrivateOwnedFile(info, owner.UID, false, secretstore.FilePerm); err != nil {
 		_ = f.Close()
-		return err
+		return preErr(err)
 	} else if err := secretstore.CheckNoACLFD(f.Fd()); err != nil {
 		_ = f.Close()
-		return err
+		return preErr(err)
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return err
+		return preErr(err)
 	}
 	if err := secretstore.SyncFile(f); err != nil {
 		_ = f.Close()
-		return err
+		return preErr(err)
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return preErr(err)
+	}
+	if hooks != nil && hooks.beforeRename != nil {
+		if err := hooks.beforeRename(dest, attempt); err != nil {
+			return preErr(err)
+		}
 	}
 	if err := os.Rename(tmpPath, dest); err != nil {
-		return err
+		return preErr(err)
 	}
 	removeTmp = false
+	if hooks != nil && hooks.afterRename != nil {
+		if err := hooks.afterRename(dest, attempt); err != nil {
+			return postErr(err)
+		}
+	}
 	if err := secretstore.SyncFile(dirFile); err != nil {
-		return err
+		return postErr(err)
 	}
 	return nil
 }
@@ -882,7 +1005,7 @@ func formatStandingRenewApprovalSummary(res standingRenewResult) string {
 	return b.String()
 }
 
-func formatStandingRenewText(w io.Writer, res standingRenewResult) error {
+func formatStandingRenewText(w io.Writer, res standingRenewResult, op operatorCommands) error {
 	if res.DryRun {
 		fmt.Fprintf(w, "Dry run — no files were modified.")
 		fmt.Fprint(w, formatStandingRenewApprovalSummary(res))
@@ -895,12 +1018,14 @@ func formatStandingRenewText(w io.Writer, res standingRenewResult) error {
 	fmt.Fprintf(w, "  policy pin:   %s\n", res.NewPolicySHA256)
 	if res.DaemonRegistered {
 		if res.ProjectPaused {
-			fmt.Fprintf(w, "  daemon:       re-registered (project remains paused; run 'basecamp project resume %s' when ready)\n", res.Project)
+			fmt.Fprintf(w, "  daemon:       re-registered (project remains paused; run '%s' when ready)\n",
+				op.routine("project", "resume", res.Project))
 		} else {
 			fmt.Fprintf(w, "  daemon:       re-registered and ready\n")
 		}
 	} else {
-		fmt.Fprintf(w, "  daemon:       not running or project not yet registered; run 'basecamp project register %s' once the daemon is running\n", res.Project)
+		fmt.Fprintf(w, "  daemon:       not running or project not yet registered; run '%s' once the daemon is running\n",
+			op.routine("project", "register", res.Project))
 	}
 	return nil
 }

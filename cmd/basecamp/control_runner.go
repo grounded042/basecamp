@@ -199,6 +199,59 @@ func readStandingPolicyDetailed(name, dir, pin string) (standingPolicy, error) {
 	return p, nil
 }
 
+// usageBlockReasons is the single authoritative standing policy usage
+// validation shared by standalone admission (checkUsage) and control/CLI
+// diagnostics.
+func (p standingPolicy) usageBlockReasons(now time.Time) []string {
+	var reasons []string
+	if !p.IncludedUsageOnly {
+		reasons = append(reasons, control.ReasonStandingIncludedUsageRequired)
+	}
+	if p.MaxAttempts < 1 || p.MaxAttempts > 100 {
+		reasons = append(reasons, control.ReasonStandingAttemptLimitInvalid)
+	}
+	if (p.MaxTaskSeconds != nil && *p.MaxTaskSeconds <= 0) ||
+		(p.MaxInferenceRequests != nil && *p.MaxInferenceRequests <= 0) {
+		reasons = append(reasons, control.ReasonStandingLimitsInvalid)
+	}
+	if !now.Before(p.ExpiresAt) {
+		reasons = append(reasons, control.ReasonStandingAuthorizationExpired)
+	}
+	return reasons
+}
+
+func standingUsageError(reasons []string) error {
+	if len(reasons) == 0 {
+		return nil
+	}
+	for _, r := range reasons {
+		if r != control.ReasonStandingLimitsInvalid {
+			return errors.New("standing policy requires an unexpired included-usage authorization for 1–100 attempts")
+		}
+	}
+	return errors.New("standing policy optional max_task_seconds and max_inference_requests must be positive when set")
+}
+
+// authorizationBlockReasons is the single authoritative standing authorization
+// check combining daemon standing mode, policy usage rules, cumulative attempt
+// accounting, and configured model validation.
+func (p standingPolicy) authorizationBlockReasons(now time.Time, usedAttempts int, allowStanding bool) []string {
+	var reasons []string
+	if !allowStanding {
+		reasons = append(reasons, control.ReasonStandingExecutionDisabled)
+	}
+	reasons = append(reasons, p.usageBlockReasons(now)...)
+	if usedAttempts >= p.MaxAttempts {
+		reasons = append(reasons, control.ReasonStandingAllowanceExhausted)
+	}
+	if p.Subscription.Model == "" {
+		reasons = append(reasons, control.ReasonStandingModelMissing)
+	} else if siwc.ValidateModelSlug(p.Subscription.Model) != nil {
+		reasons = append(reasons, control.ReasonStandingModelInvalid)
+	}
+	return reasons
+}
+
 func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	grant, digest, err := r.grant(id, pin)
 	if err != nil {
@@ -245,30 +298,7 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 		v := *p.MaxTaskSeconds
 		profile.MaxTaskSeconds = &v
 	}
-	now := time.Now()
-	if !r.allowStanding {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingExecutionDisabled)
-	}
-	if !p.IncludedUsageOnly {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingIncludedUsageRequired)
-	}
-	if p.MaxAttempts < 1 || p.MaxAttempts > 100 {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAttemptLimitInvalid)
-	}
-	if (p.MaxTaskSeconds != nil && *p.MaxTaskSeconds <= 0) || (p.MaxInferenceRequests != nil && *p.MaxInferenceRequests <= 0) {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingLimitsInvalid)
-	}
-	if !now.Before(p.ExpiresAt) {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAuthorizationExpired)
-	}
-	if used >= p.MaxAttempts {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingAllowanceExhausted)
-	}
-	if p.Subscription.Model == "" {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingModelMissing)
-	} else if siwc.ValidateModelSlug(p.Subscription.Model) != nil {
-		profile.BlockedReasons = append(profile.BlockedReasons, control.ReasonStandingModelInvalid)
-	}
+	profile.BlockedReasons = p.authorizationBlockReasons(time.Now(), used, r.allowStanding)
 	profile.Allowed = len(profile.BlockedReasons) == 0
 	return profile, nil
 }
