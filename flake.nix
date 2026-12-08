@@ -41,6 +41,12 @@
       doCheck = false;
       meta.mainProgram = "basecamp";
     };
+    basecampDaemon = basecamp.overrideAttrs (_: {
+      pname = "basecamp-daemon";
+      tags = ["basecampdaemon"];
+      postInstall = ''mv "$out/bin/basecamp" "$out/bin/basecamp-daemon"'';
+      meta.mainProgram = "basecamp-daemon";
+    });
     tartOffline = pkgs.tart.overrideAttrs (final: _: {
       version = "2.40.1";
       src = pkgs.fetchurl {
@@ -79,6 +85,7 @@
 
     packages.${system} = {
       inherit basecamp;
+      basecamp-daemon = basecampDaemon;
       tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
       rex-server = rexServer;

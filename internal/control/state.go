@@ -54,6 +54,7 @@ const (
 const (
 	ReasonProjectPaused                 = "project_paused"
 	ReasonStandingExecutionDisabled     = "standing_execution_disabled"
+	ReasonTartStorageUnavailable        = "tart_storage_unavailable"
 	ReasonProfileDirUnsafe              = "profile_dir_unsafe"
 	ReasonProfileMissing                = "profile_missing"
 	ReasonProfileUnsafe                 = "profile_unsafe"
@@ -65,6 +66,7 @@ const (
 	ReasonStandingPolicyInvalid         = "standing_policy_invalid"
 	ReasonStandingPolicyModified        = "standing_policy_modified"
 	ReasonStandingLedgerUnavailable     = "standing_ledger_unavailable"
+	ReasonStandingToolsUnapproved       = "standing_tools_unapproved"
 	ReasonStandingAuthorizationExpired  = "standing_authorization_expired"
 	ReasonStandingAllowanceExhausted    = "standing_allowance_exhausted"
 	ReasonStandingIncludedUsageRequired = "standing_included_usage_required"
@@ -175,10 +177,18 @@ type CredentialStatus struct {
 	GitHubAppKey string `json:"github_app_key"`
 }
 
+type StorageStatus struct {
+	State  string `json:"state"`
+	Path   string `json:"path,omitempty"`
+	Detail string `json:"detail,omitempty"`
+	Hint   string `json:"hint,omitempty"`
+}
+
 type Diagnostics struct {
 	AllowStanding bool              `json:"allow_standing"`
 	SecretsDir    string            `json:"secrets_dir,omitempty"`
 	Credentials   *CredentialStatus `json:"credentials,omitempty"`
+	TartStorage   *StorageStatus    `json:"tart_storage,omitempty"`
 }
 
 type Status struct {
@@ -187,6 +197,7 @@ type Status struct {
 	AllowStanding          bool              `json:"allow_standing"`
 	SecretsDir             string            `json:"secrets_dir,omitempty"`
 	Credentials            *CredentialStatus `json:"credentials,omitempty"`
+	TartStorage            *StorageStatus    `json:"tart_storage,omitempty"`
 	Projects               int               `json:"projects"`
 	Jobs                   int               `json:"jobs"`
 	ActiveJobs             int               `json:"active_jobs"`

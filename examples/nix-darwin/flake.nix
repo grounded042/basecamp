@@ -41,6 +41,16 @@
             # standing policy are enrolled and explicitly authorized.
             allowStanding = false;
 
+            # Optional owner-signed daemon. See docs/signed-daemon.md for
+            # offline signing, review, activation, and the lab acceptance.
+            # signedDaemon = {
+            #   archive = ./basecamp-daemon.tar.gz;
+            #   sha256 = "REVIEWED-ARCHIVE-SHA256";
+            #   signerFingerprint = "APPROVED-CERTIFICATE-FINGERPRINT";
+            #   tools.codex = "/absolute/path/to/reviewed/codex";
+            #   tools.publisher = "/nix/store/.../bin/basecamp";
+            # };
+
             # Optional dedicated APFS storage, provisioned before activation.
             # tartStorage = {
             #   mountPoint = "/Volumes/Basecamp";

@@ -507,6 +507,19 @@ func formatStatusText(w io.Writer, st control.Status, projects []control.Project
 	} else {
 		fmt.Fprintf(w, "  credentials:    unconfigured (-secrets not set)\n")
 	}
+	if storage := st.TartStorage; storage != nil {
+		fmt.Fprintf(w, "  Tart storage:   %s", storage.State)
+		if storage.Path != "" {
+			fmt.Fprintf(w, " (%s)", storage.Path)
+		}
+		fmt.Fprintln(w)
+		if storage.Detail != "" {
+			fmt.Fprintf(w, "    %s\n", storage.Detail)
+		}
+		if storage.Hint != "" {
+			fmt.Fprintf(w, "    %s\n", storage.Hint)
+		}
+	}
 	if st.StandingReady {
 		fmt.Fprintf(w, "  standing ready: yes\n")
 	} else {

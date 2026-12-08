@@ -21,6 +21,9 @@
     BASECAMP_TART_WARN_FREE_GB = toString storage.warnFreeGB;
     BASECAMP_TART_MIN_FREE_GB = toString storage.minFreeGB;
   };
+  signed = lib.optionalAttrs (cfg.signedDaemon != null) (import ./signed-daemon.nix {
+    inherit cfg lib pkgs tartEnvironment;
+  });
 
   requiredDirs =
     [
@@ -144,6 +147,44 @@ in {
 
     allowStanding = lib.mkEnableOption "standing job execution using explicitly registered, SHA-256-pinned standing policies";
 
+    signedDaemon = lib.mkOption {
+      default = null;
+      description = "Owner-signed daemon bundle installed at a stable path for one-time Full Disk Access.";
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          archive = lib.mkOption {
+            type = lib.types.path;
+            description = "Reviewed signed archive from scripts/sign-daemon.sh.";
+          };
+          sha256 = lib.mkOption {
+            type = lib.types.strMatching "[0-9a-f]{64}";
+            description = "Reviewed lowercase SHA-256 of the signed archive.";
+          };
+          signerFingerprint = lib.mkOption {
+            type = lib.types.strMatching "[0-9A-Fa-f]{40}";
+            description = "Pinned signing certificate fingerprint used in the designated requirement.";
+          };
+          tools = {
+            tart = lib.mkOption {
+              type = lib.types.strMatching "/.+";
+              default = lib.getExe tartOffline;
+              description = "Exact root-owned Tart executable path approved in the standing policy.";
+            };
+            codex = lib.mkOption {
+              type = lib.types.strMatching "(|/.+)";
+              default = "";
+              description = "Exact root-owned Codex executable path approved in the standing policy.";
+            };
+            publisher = lib.mkOption {
+              type = lib.types.strMatching "(|/.+)";
+              default = "";
+              description = "Exact root-owned publisher executable path approved in the standing policy.";
+            };
+          };
+        };
+      });
+    };
+
     tartStorage = lib.mkOption {
       default = null;
       description = "Dedicated mounted APFS volume for private Tart job inventories. Omit to use the existing per-job temporary storage.";
@@ -200,6 +241,10 @@ in {
       {
         assertion = storage == null || storage.minFreeGB <= storage.warnFreeGB;
         message = "Basecamp tartStorage.minFreeGB must not exceed tartStorage.warnFreeGB.";
+      }
+      {
+        assertion = cfg.signedDaemon == null || !cfg.allowStanding || (cfg.signedDaemon.tools.codex != "" && cfg.signedDaemon.tools.publisher != "");
+        message = "Signed Basecamp standing execution requires explicit Codex and publisher paths.";
       }
     ];
 
@@ -310,23 +355,30 @@ in {
           fi
         done
       )
+      ${lib.optionalString (cfg.signedDaemon != null) signed.stage}
     '';
 
     launchd.daemons.basecamp-daemon.serviceConfig =
       service
       // {
         Label = "org.basecamp.daemon";
-        ProgramArguments = [
-          "/bin/sh"
-          "-c"
-          controlExec
-        ];
+        ProgramArguments =
+          if cfg.signedDaemon != null
+          then [signed.program]
+          else [
+            "/bin/sh"
+            "-c"
+            controlExec
+          ];
         EnvironmentVariables =
-          service.EnvironmentVariables
-          // {
-            PATH = "${lib.makeBinPath [tartOffline]}:/usr/bin:/bin:/usr/sbin:/sbin";
-          }
-          // tartEnvironment;
+          if cfg.signedDaemon != null
+          then {BASECAMP_DAEMON_GENERATION = signed.generation;}
+          else
+            service.EnvironmentVariables
+            // {
+              PATH = "${lib.makeBinPath [tartOffline]}:/usr/bin:/bin:/usr/sbin:/sbin";
+            }
+            // tartEnvironment;
       };
 
     launchd.daemons.basecamp-rex = lib.mkIf cfg.rex.enable {

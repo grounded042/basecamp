@@ -1,0 +1,312 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/../../.."
+tools=tests/tart/fda-probe
+lab=/private/var/db/bc-fda
+volume=/Volumes/BasecampFDALab
+account=_bcfdalab
+app=/Library/Basecamp/BasecampFDALab.app
+job=system/org.basecamp.fda-lab
+plist=/Library/LaunchDaemons/org.basecamp.fda-lab.plist
+image=/nix/store/j49mqyiy0h1vqrkfb0k2wxacmc398qmr-basecamp-worker-job/basecamp-worker-job.raw
+digest=b26c496c61f348fa35895a3da4f924a23e0269d62958989c211c6ca889550f34
+tart=/nix/store/k28j6f9vzgpqyyylwnlfvb2pfkpr43dc-tart-2.40.1/bin/tart
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+boot_time() { /usr/sbin/sysctl -n kern.boottime | /usr/bin/sed -nE 's/.*sec = ([0-9]+),.*/\1/p'; }
+job_info() { /bin/launchctl print "$job"; }
+run_count() { /usr/bin/awk -F ' = ' '/^[[:space:]]*runs = / {print $2; exit}'; }
+job_exit() { /usr/bin/awk -F ' = ' '/^[[:space:]]*last exit code = / {print $2; exit}'; }
+log_offset() { sudo /usr/bin/stat -f %z "$lab/$1"; }
+log_since() { sudo /usr/bin/tail -c "+$(($2 + 1))" "$lab/$1"; }
+
+require_denied_traversal() {
+  local user=$1 directory=$2 detail
+  if detail=$(sudo -u "$user" /usr/bin/env LC_ALL=C /usr/bin/stat -f %i "$directory/." 2>&1); then
+    fail "$user can traverse $directory. Lab setup stopped."
+  fi
+  case $detail in
+    'stat: '*'Permission denied'|'stat: '*'Operation not permitted') ;;
+    *) fail "Could not verify that $user is denied access to $directory. $detail" ;;
+  esac
+}
+
+check_isolation() {
+  local groups listing
+  [[ $(/usr/bin/id -u "$account"):$(/usr/bin/id -g "$account") == 5501:5501 ]] ||
+    fail 'Lab account UID/GID differs from 5501:5501.'
+  groups=$(/usr/bin/id -Gn "$account")
+  if /usr/bin/grep -Eq '(^| )(admin|wheel|com\.apple\.access_ssh)( |$)' <<<"$groups"; then
+    fail "Lab account belongs to a privileged group: $groups"
+  fi
+  listing=$(LC_ALL=C sudo -l -U "$account" 2>&1) || :
+  case $listing in
+    *"$account is not allowed to run sudo"*|*"user $account may not run sudo"*|*"$account is not in the sudoers file"*) ;;
+    *'a password is required'*|*'a terminal is required'*|*'authentication failure'*)
+      fail 'Could not authenticate the operator for the sudo policy check. Rerun from your terminal.' ;;
+    *) fail "Could not establish that sudo denies $account. Check sudo -l -U $account before continuing." ;;
+  esac
+  if sudo /bin/launchctl print gui/5501 >/dev/null 2>&1; then
+    fail 'The lab account has an active GUI login domain.'
+  fi
+  require_denied_traversal "$account" /private/var/db/basecamp
+  require_denied_traversal basecamp "$lab/home"
+}
+
+require_lab_dir() {
+  local path=$1 expected=$2 listing
+  [[ -d $path && ! -L $path && $(/usr/bin/stat -f %u:%g:%Lp "$path") == "$expected" ]] ||
+    fail "Unexpected owner, mode or directory type for $path."
+  listing=$(/bin/ls -lde "$path")
+  [[ $listing != *$'\n'* ]] || fail "Unexpected extended ACL on $path."
+}
+
+verify_lab_layout() {
+  local container=$1 disk record path
+  disk=$(/usr/sbin/diskutil info -plist "$volume")
+  [[ $(/usr/bin/plutil -extract MountPoint raw - <<<"$disk") == "$volume" &&
+     $(/usr/bin/plutil -extract APFSContainerReference raw - <<<"$disk") == "$container" ]] ||
+    fail 'The lab volume is not mounted on the expected external APFS container.'
+  record=$(/usr/bin/dscl . -read "/Users/$account" NFSHomeDirectory UserShell)
+  if ! /usr/bin/grep -Fxq "NFSHomeDirectory: $lab/home" <<<"$record" ||
+    ! /usr/bin/grep -Fxq 'UserShell: /usr/bin/false' <<<"$record"; then
+    fail 'Unexpected lab account home or shell.'
+  fi
+  require_lab_dir "$lab" 0:0:755
+  require_lab_dir "$volume" 0:0:755
+  for path in "$lab/home" "$lab/tmp" "$lab/repo" "$volume/tart"; do
+    require_lab_dir "$path" 5501:5501:700
+  done
+  for path in "$lab/stdout" "$lab/stderr"; do
+    [[ -f $path && ! -L $path && $(/usr/bin/stat -f %u:%g:%Lp "$path") == 5501:5501:600 ]] ||
+      fail "Unexpected lab log file: $path"
+  done
+}
+
+create_lab() {
+  local container=$1 groups disk
+  [[ ! -e $volume && ! -L $volume ]] || fail "Lab mount path already exists: $volume"
+  if /usr/bin/id "$account" >/dev/null 2>&1 || /usr/bin/id -u 5501 >/dev/null 2>&1; then
+    fail 'Lab username or UID already exists.'
+  fi
+  groups=$(/usr/bin/dscl /Search -list /Groups PrimaryGroupID)
+  if /usr/bin/awk '$1 == "_bcfdalab" || $2 == 5501 {used=1} END {exit !used}' <<<"$groups"; then
+    fail 'Lab group name or GID already exists.'
+  fi
+
+  if /usr/sbin/diskutil info BasecampFDALab >/dev/null 2>&1; then
+    fail 'A volume named BasecampFDALab already exists.'
+  fi
+
+  printf 'Preparing the lab account and separate APFS volume.\n'
+  sudo /usr/sbin/diskutil apfs addVolume "$container" APFS BasecampFDALab -quota 170g
+  disk=$(/usr/sbin/diskutil info -plist "$volume")
+  [[ $(/usr/bin/plutil -extract MountPoint raw - <<<"$disk") == "$volume" ]]
+  [[ $(/usr/bin/plutil -extract APFSContainerReference raw - <<<"$disk") == "$container" ]]
+  sudo /usr/sbin/diskutil enableOwnership "$volume"
+  sudo /usr/sbin/chown root:wheel "$volume"
+  sudo /bin/chmod -N "$volume"
+  sudo /bin/chmod 0755 "$volume"
+
+  sudo /usr/bin/dscl . -create "/Groups/$account" PrimaryGroupID 5501
+  sudo /usr/bin/dscl . -create "/Users/$account" UniqueID 5501
+  sudo /usr/bin/dscl . -create "/Users/$account" PrimaryGroupID 5501
+  sudo /usr/bin/dscl . -create "/Users/$account" NFSHomeDirectory "$lab/home"
+  sudo /usr/bin/dscl . -create "/Users/$account" UserShell /usr/bin/false
+  sudo /usr/bin/dscl . -create "/Users/$account" IsHidden 1
+  sudo /usr/bin/dscl . -create "/Users/$account" Password '*'
+  sudo /usr/bin/install -d -m 0755 -o root -g wheel "$lab"
+  sudo /usr/bin/install -d -m 0700 -o "$account" -g "$account" "$lab/home" "$lab/tmp" "$lab/repo" "$volume/tart"
+  sudo /usr/bin/install -m 0600 -o "$account" -g "$account" /dev/null "$lab/stdout"
+  sudo /usr/bin/install -m 0600 -o "$account" -g "$account" /dev/null "$lab/stderr"
+}
+
+setup() {
+  local path disk container git_bin
+  for path in "$app" "$plist"; do
+    [[ ! -e $path && ! -L $path ]] || fail "Lab path already exists: $path"
+  done
+  [[ -r $image && -x $tart ]] || fail 'The reviewed local worker image or Tart package is missing.'
+  git_bin=$(/bin/realpath "$(command -v git)")
+  [[ $git_bin == /nix/store/*/bin/git && -x $git_bin ]] || fail 'Use the pinned Nix Git on PATH.'
+  command -v go >/dev/null || fail 'Use the Go environment for this repository.'
+
+  disk=$(/usr/sbin/diskutil info -plist /Volumes/Basecamp)
+  [[ $(/usr/bin/plutil -extract Internal raw - <<<"$disk") == false &&
+     $(/usr/bin/plutil -extract MountPoint raw - <<<"$disk") == /Volumes/Basecamp ]] ||
+    fail 'The production SSD is not mounted where expected.'
+  container=$(/usr/bin/plutil -extract APFSContainerReference raw - <<<"$disk")
+  if [[ -e $lab || -L $lab ]]; then
+    verify_lab_layout "$container"
+    printf 'Resuming with the existing lab account and APFS volume.\n'
+  else
+    create_lab "$container"
+    verify_lab_layout "$container"
+  fi
+  check_isolation
+
+  fixture_git() {
+    sudo -u "$account" /usr/bin/env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+      "$git_bin" -C "$lab/repo" "$@"
+  }
+  fixture_git init --quiet --template=
+  if ! fixture_git rev-parse --verify HEAD >/dev/null 2>&1; then
+    printf 'FDA lab synthetic source\n' | sudo -u "$account" /usr/bin/tee "$lab/repo/README.md" >/dev/null
+    fixture_git add README.md
+    fixture_git -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m fixture
+  fi
+  printf 'Verifying the reviewed image and signing the three lab bundles.\n'
+  stage=$(/bin/bash "$tools/prepare" "$image" "$digest" "$tart" "$git_bin")
+  printf '%s\n' "$stage" | sudo /usr/bin/tee "$lab/stage" >/dev/null
+}
+
+wait_for_job() {
+  local before=$1 attachment_file=$2 status runs code
+  local deadline=$((SECONDS + 600))
+  while (( SECONDS < deadline )); do
+    if [[ -n $attachment_file && ! -s $attachment_file ]]; then
+      /bin/ps -ww -axo uid=,args= | /usr/bin/awk \
+        '$1 == 5501 && $2 ~ /\/tart\.app\/Contents\/MacOS\/tart$/ && $3 == "run"' >>"$attachment_file"
+    fi
+    status=$(job_info)
+    runs=$(run_count <<<"$status")
+    code=$(job_exit <<<"$status")
+    if (( ${runs:-0} > before )) && [[ $code =~ ^[0-9]+$ ]] &&
+      ! /usr/bin/grep -Eq '^[[:space:]]*pid = [0-9]+' <<<"$status"; then
+      exit_code=$code
+      return
+    fi
+    sleep 1
+  done
+  fail 'No lab exit was observed within ten minutes. The script left the job alone for inspection.'
+}
+
+check_clean() {
+  local files
+  files=$(sudo /usr/bin/find "$volume/tart" "$lab/tmp" -mindepth 1 -maxdepth 1 -print)
+  [[ -z $files ]] || fail "Lab worker artifacts remain: $files"
+}
+
+run_phase() {
+  local version=$1 expect=$2 action=$3 out err before=0 captured='' fresh
+  out=$(log_offset stdout)
+  err=$(log_offset stderr)
+  if [[ $expect != denial ]]; then
+    captured="$stage/tart-$version-$action.txt"
+    : >"$captured"
+  fi
+  if [[ $action == install ]]; then
+    /bin/bash "$tools/install" "$stage" "$version"
+  else
+    before=$(job_info | run_count)
+    sudo /bin/launchctl kickstart "$job"
+  fi
+  wait_for_job "$before" "$captured"
+  phase_passed=0
+  if [[ $expect == denial || ( $expect == existing-grant && $exit_code != 0 ) ]]; then
+    fresh=$(log_since stderr "$err")
+    [[ $exit_code != 0 && $fresh == *'operation not permitted'* ]] || fail "Expected storage denial for $version. Exit $exit_code. $fresh"
+    if [[ $expect == existing-grant ]]; then
+      printf '%s: the existing FDA entry did not authorize SSD access.\n' "$version"
+    else
+      printf '%s: expected storage denial.\n' "$version"
+    fi
+  else
+    fresh=$(log_since stdout "$out")
+    [[ $exit_code == 0 ]] || fail "Lab $version exited $exit_code. $(log_since stderr "$err")"
+    verify_success "$version" "$fresh"
+    /usr/bin/awk '
+      {
+        for (i=4; i<=NF; i++) {
+          if ($i ~ /^--disk=/) disks++
+          if ($i ~ /^--disk=.*\/request\.raw:ro$/) request++
+          if ($i ~ /^--disk=.*\/result\.raw$/) result++
+          if ($i ~ /^--dir(=|$)/) shares++
+          if ($i == "--net-softnet") offline++
+        }
+      }
+      END {exit !(disks == 2 && request == 1 && result == 1 && shares == 0 && offline == 1)}
+    ' "$captured" || fail "Did not capture the expected offline Tart attachments in $captured."
+    phase_passed=1
+  fi
+  check_clean
+}
+
+verify_success() {
+  local version=$1 lines=$2
+  [[ $lines == *"FDA lab $version: external inventory read/write passed under UID/GID 5501:5501 parent PID 1"* &&
+     $lines == *"FDA lab $version: offline Tart job and cleanup passed under UID/GID 5501:5501 parent PID 1"* ]] ||
+    fail "Missing headless storage or worker evidence for $version."
+  printf '%s\n' "$lines"
+}
+
+run_lab() {
+  local mode=$1
+  [[ -t 0 ]] || fail 'Run the lab in an interactive terminal.'
+  [[ ! -e $lab/boot-before ]] || fail "Reboot and run /bin/bash $tools/lab report."
+  if [[ -f $lab/stage ]]; then
+    [[ ! -L $lab && ! -L $lab/stage && $(/usr/bin/stat -f %u:%g:%Lp "$lab") == 0:0:755 ]]
+    stage=$(sudo /bin/cat "$lab/stage")
+  else
+    setup
+  fi
+  check_isolation
+  if [[ ! -f $lab/pre-grant ]]; then
+    run_phase v1 denial install
+    sudo /usr/bin/touch "$lab/pre-grant"
+  else
+    printf 'Checking the original V1 build with the existing FDA entry.\n'
+    run_phase v1 existing-grant install
+  fi
+
+  if (( ! phase_passed )) || [[ $mode == rebaseline ]]; then
+    cat <<EOF
+
+In System Settings → Privacy & Security → Full Disk Access, add:
+  $app
+If its existing entry was enabled but V1 was denied, remove and re-add only Basecamp FDA Lab.
+Keep that clean baseline grant through V2 and reboot.
+EOF
+    read -r -p 'Press Return when Basecamp FDA Lab is enabled. ' _
+    sudo -v || fail 'Administrator authentication is required to continue the lab.'
+    run_phase v1 success restart
+  fi
+  local rejection
+  if rejection=$("$app/Contents/MacOS/fda-probe" 2>&1); then fail 'Probe accepted the operator UID.'; fi
+  [[ $rejection == *'requires its dedicated lab UID/GID'* ]] || fail "$rejection"
+  run_phase v1 success restart
+  run_phase v2 success install
+  boot_time | sudo /usr/bin/tee "$lab/boot-before" >/dev/null
+  log_offset stdout | sudo /usr/bin/tee "$lab/reboot-log-offset" >/dev/null
+  printf '\nUpgrade passed. Reboot when the Mac is idle, then sign in to let macOS mount the SSD.\n'
+  printf 'After signing in, run: /bin/bash %s/lab report\n' "$tools"
+}
+
+report() {
+  local previous current log_at lines stamp report_time
+  previous=$(sudo /bin/cat "$lab/boot-before")
+  current=$(boot_time)
+  [[ $current =~ ^[0-9]+$ && $previous =~ ^[0-9]+$ && $current -gt $previous ]] || fail 'A new boot has not been observed.'
+  wait_for_job 0 ''
+  [[ $exit_code == 0 ]] || fail "The post-reboot lab job exited $exit_code. $(sudo /usr/bin/tail -8 "$lab/stderr")"
+  log_at=$(sudo /bin/cat "$lab/reboot-log-offset")
+  lines=$(log_since stdout "$log_at")
+  verify_success v2 "$lines"
+  stamp=$(/usr/bin/awk '/FDA lab v2: offline Tart job and cleanup passed/ {stamp=$1} END {print stamp}' <<<"$lines")
+  report_time=$(/bin/date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$stamp" +%s)
+  (( report_time >= current )) || fail 'The v2 success line predates this boot.'
+  check_isolation
+  check_clean
+  printf 'Checking the 40 GiB source image checksum.\n'
+  printf '%s  %s\n' "$digest" "$image" | /usr/bin/shasum -a 256 -c -
+  printf 'Console login history:\n'
+  /usr/bin/last -5 console
+  printf 'Lab evidence passed after reboot. Share this report, including the console login times.\n'
+}
+
+case ${1:-run} in
+  run|rebaseline) sudo -v; run_lab "${1:-run}" ;;
+  report) sudo -v; report ;;
+  *) fail "usage: /bin/bash $tools/lab [run|rebaseline|report]" ;;
+esac

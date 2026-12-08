@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -397,6 +398,33 @@ func TestStatusEndpointDiagnostics(t *testing.T) {
 	}
 	if st.Projects != 0 || st.Jobs != 0 || st.ActiveJobs != 0 || st.PendingReviews != 0 {
 		t.Fatalf("expected zero counts on fresh daemon: %+v", st)
+	}
+}
+
+func TestStatusEndpointReportsTartStorage(t *testing.T) {
+	for _, state := range []string{"warning", "blocked"} {
+		t.Run(state, func(t *testing.T) {
+			dir := shortTestDir(t)
+			storage := StorageStatus{State: state, Path: "/Volumes/Basecamp/tart", Detail: "fixture storage detail"}
+			runner := diagnosticFixture{diag: Diagnostics{
+				AllowStanding: true,
+				Credentials:   &CredentialStatus{SIWC: "present", GitHubAppKey: "present"},
+				TartStorage:   &storage,
+			}}
+			stop := startControl(t, dir, runner)
+			defer stop()
+
+			st := request[Status](t, dir, "GET", "/status", nil)
+			if st.TartStorage == nil || *st.TartStorage != storage {
+				t.Fatalf("storage status = %+v, want %+v", st.TartStorage, storage)
+			}
+			if st.StandingReady != (state == "warning") {
+				t.Fatalf("standing readiness = %v with storage state %q", st.StandingReady, state)
+			}
+			if state == "blocked" && !slices.Contains(st.StandingBlockedReasons, "tart_storage_unavailable") {
+				t.Fatalf("missing storage blocker: %v", st.StandingBlockedReasons)
+			}
+		})
 	}
 }
 

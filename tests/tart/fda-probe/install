@@ -1,0 +1,73 @@
+#!/bin/bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $2 =~ ^(v1|v2|other)$ ]]; then
+  echo 'usage: install STAGING_DIRECTORY v1|v2|other' >&2
+  exit 2
+fi
+stage=$1 version=$2
+label=org.basecamp.fda-lab
+job="system/$label"
+app=/Library/Basecamp/BasecampFDALab.app
+plist="/Library/LaunchDaemons/$label.plist"
+[[ $(/usr/bin/id -u _bcfdalab) == 5501 && $(/usr/bin/id -g _bcfdalab) == 5501 ]]
+[[ $(/usr/bin/stat -f %u:%g:%Lp /private/var/db/bc-fda) == 0:0:755 ]]
+/bin/bash "$(dirname "$0")/archive-builds" "$stage"
+unpacked=$(/usr/bin/mktemp -d /private/tmp/basecamp-fda-install.XXXXXX)
+trap '/bin/rm -rf "$unpacked"' EXIT
+/usr/bin/ditto -x -k "$stage/$version.zip" "$unpacked"
+candidate="$unpacked/BasecampFDALab.app"
+[[ $(/usr/bin/plutil -extract CFBundleIdentifier raw "$candidate/Contents/Info.plist") == "$label" ]]
+/usr/bin/codesign --verify --strict "$candidate"
+req=$(<"$stage/requirement")
+if [[ $version == other ]]; then
+  if /usr/bin/codesign --verify --strict -R "=$req" "$candidate"; then
+    echo 'different signer unexpectedly matches the original requirement' >&2
+    exit 1
+  fi
+else
+  /usr/bin/codesign --verify --strict -R "=$req" "$candidate"
+fi
+
+host_stage=$(sudo /usr/bin/mktemp -d /Library/Basecamp/.fda-lab-stage.XXXXXX)
+sudo /usr/bin/ditto "$candidate" "$host_stage/new.app"
+sudo /usr/sbin/chown -R root:wheel "$host_stage/new.app"
+sudo /bin/chmod -RN "$host_stage/new.app"
+sudo /bin/chmod -R a+rX,go-w "$host_stage/new.app"
+sudo /usr/bin/codesign --verify --strict "$host_stage/new.app"
+
+if current=$(/bin/launchctl print "$job" 2>/dev/null); then
+  if /usr/bin/grep -Eq '^[[:space:]]*pid = [0-9]+' <<<"$current"; then
+    echo 'wait for the lab job to exit before replacing its bundle' >&2
+    exit 1
+  fi
+  sudo /bin/launchctl bootout "$job"
+fi
+
+if [[ -e $app || -L $app ]]; then
+  [[ -d $app && ! -L $app ]]
+  [[ $(/usr/bin/plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == "$label" ]]
+  sudo /bin/mv "$app" "$host_stage/.previous-build"
+fi
+sudo /bin/mv "$host_stage/new.app" "$app"
+
+cat >"$stage/$label.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$label</string>
+<key>ProgramArguments</key><array><string>$app/Contents/MacOS/fda-probe</string></array>
+<key>UserName</key><string>_bcfdalab</string>
+<key>GroupName</key><string>_bcfdalab</string>
+<key>WorkingDirectory</key><string>/private/var/db/bc-fda/home</string>
+<key>Umask</key><integer>63</integer>
+<key>RunAtLoad</key><true/>
+<key>StartOnMount</key><true/>
+<key>ExitTimeOut</key><integer>75</integer>
+<key>StandardOutPath</key><string>/private/var/db/bc-fda/stdout</string>
+<key>StandardErrorPath</key><string>/private/var/db/bc-fda/stderr</string>
+</dict></plist>
+EOF
+/usr/bin/plutil -lint "$stage/$label.plist"
+sudo /usr/bin/install -m 0644 -o root -g wheel "$stage/$label.plist" "$plist"
+sudo /bin/launchctl bootstrap system "$plist"
