@@ -21,10 +21,10 @@ Core principle: **Increase agent autonomy without increasing agent authority.**
 - Apply least privilege to every future agent role, including planning, research, implementation, and verification.
 - Agents cannot expand their permissions, authorize their own work, bypass policy, or modify live trusted infrastructure.
 - Agents cannot weaken protected acceptance criteria or their own security boundaries.
-- Agents may propose security and infrastructure changes through reviewable PRs, but cannot activate them.
+- Agents may propose security and infrastructure changes through reviewable PRs, but cannot activate them. **Owner decision (2026-12-08):** standing authorization supports explicit **repository-wide draft-PR proposal authority** (`scope: "repository"`) alongside constrained explicit file allowlists (`scope: "paths"`), so Basecamp can participate in its own engineering work while keeping permission to propose draft PRs strictly distinct from permission to merge, deploy, or execute/activate changes on the trusted host.
 - Merges, deployments, security policy changes, and paid overages remain owner-controlled.
 - Repository governance remains the owner's responsibility. Do not restore mandatory GitHub ruleset inspection or personal GitHub authentication.
-- Documentation, plans, and agent instructions are not authorization.
+- Documentation, plans, repository instructions (such as `AGENTS.md`), and proposed security implementation changes are untrusted content, never runtime authorization.
 
 Every future implementation milestone must define explicit **functional and security acceptance criteria**. Basecamp must maintain **continuous adversarial regression testing** covering isolation, credential exposure, unauthorized publishing, prompt injection, verification tampering, cancellation, and unauthorized resource use.
 

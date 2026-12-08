@@ -72,6 +72,7 @@ const (
 	ReasonStandingLimitsInvalid         = "standing_limits_invalid"
 	ReasonStandingModelMissing          = "standing_model_missing"
 	ReasonStandingModelInvalid          = "standing_model_invalid"
+	ReasonStandingScopeInvalid          = "standing_scope_invalid"
 )
 
 // ProfileError is a safe, structured error returned by Runner.Profile when a
@@ -94,6 +95,7 @@ type Profile struct {
 	TargetBranch      string    `json:"target_branch,omitempty"`
 	Model             string    `json:"model,omitempty"`
 	StandingPolicy    string    `json:"standing_policy,omitempty"`
+	Scope             string    `json:"scope,omitempty"`
 	AllowedPaths      []string  `json:"allowed_paths,omitempty"`
 	Allowed           bool      `json:"allowed"`
 	BlockedReasons    []string  `json:"blocked_reasons,omitempty"`

@@ -714,6 +714,8 @@ func describeProfileReason(reason string, p Profile) string {
 		return "standing policy has no subscription.model configured"
 	case ReasonStandingModelInvalid:
 		return "standing policy subscription.model is invalid"
+	case ReasonStandingScopeInvalid:
+		return "standing policy scope or allowed_paths configuration is invalid"
 	default:
 		return reason
 	}
@@ -754,6 +756,9 @@ func remediationHint(id string, reasons []string, customHint string) string {
 	}
 	if has(ReasonStandingModelMissing) || has(ReasonStandingModelInvalid) {
 		addHint("Inspect listed models with 'basecamp subscription -policy <policy.json> models', set subscription.model, re-pin the profile, and re-register.")
+	}
+	if has(ReasonStandingScopeInvalid) {
+		addHint(fmt.Sprintf("Set an explicit valid standing scope with owner approval (for example 'basecamp standing scope %s -repository' or 'basecamp standing scope %s -paths <file1,file2>').", id, id))
 	}
 	if has(ReasonStandingIncludedUsageRequired) || has(ReasonStandingAttemptLimitInvalid) || has(ReasonStandingLimitsInvalid) {
 		addHint("Fix the standing policy fields, re-pin its SHA-256 in the project profile, pause, re-register, and resume.")

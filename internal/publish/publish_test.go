@@ -2143,3 +2143,266 @@ func TestDefaultBranchResolutionAndExplicitTargetSelection(t *testing.T) {
 		}
 	})
 }
+
+func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
+	git, source, base := richRepoFixture(t)
+	t.Setenv("PATH", "/nonexistent")
+	t.Setenv("GH_TOKEN", "")
+	t.Setenv("GITHUB_TOKEN", "")
+	files := evalTempSecretsDir(t)
+	keyDir := filepath.Join(files, "github-app")
+	key := enrollFixtureKey(t, keyDir)
+
+	marker := filepath.Join(t.TempDir(), "never-exec")
+	repoWidePatch := strings.Join([]string{
+		"diff --git a/internal/calc/calc.go b/internal/calc/calc.go",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/internal/calc/calc.go",
+		"@@ -0,0 +1,3 @@",
+		"+package calc",
+		"+",
+		"+func Mul(a, b int) int { return a * b }",
+		"diff --git a/internal/calc/calc_test.go b/internal/calc/calc_test.go",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/internal/calc/calc_test.go",
+		"@@ -0,0 +1,5 @@",
+		"+package calc",
+		"+",
+		"+import \"testing\"",
+		"+",
+		"+func TestMul(t *testing.T) { if Mul(2, 3) != 6 { t.Fatal(\"bad\") } }",
+		"diff --git a/obsolete.txt b/obsolete.txt",
+		"deleted file mode 100644",
+		"--- a/obsolete.txt",
+		"+++ /dev/null",
+		"@@ -1 +0,0 @@",
+		"-delete me",
+		"diff --git a/old.go b/pkg/refactored.go",
+		"similarity index 100%",
+		"rename from old.go",
+		"rename to pkg/refactored.go",
+		"diff --git a/scripts/tool.sh b/scripts/tool.sh",
+		"new file mode 100755",
+		"--- /dev/null",
+		"+++ b/scripts/tool.sh",
+		"@@ -0,0 +1,2 @@",
+		"+#!/bin/sh",
+		"+/usr/bin/touch '" + marker + "'",
+		"diff --git a/.gitignore b/.gitignore",
+		"new file mode 100644",
+		"--- /dev/null",
+		"+++ b/.gitignore",
+		"@@ -0,0 +1 @@",
+		"+*.out",
+		"",
+	}, "\n")
+	digest := patchDigest(repoWidePatch)
+	patchPath := filepath.Join(files, "repo-wide.patch")
+	if err := os.WriteFile(patchPath, []byte(repoWidePatch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := preparePatch(context.Background(), git, source, base, []byte(repoWidePatch), digest)
+	if err != nil {
+		t.Fatalf("preparePatch repo-wide: %v", err)
+	}
+
+	const (
+		repo         = "/repos/owner/repo"
+		branch       = "basecamp/repo-wide-job"
+		token        = "synthetic-repo-wide-token"
+		permissions  = `"metadata":"read","contents":"write","pull_requests":"write"`
+		repositories = `"repositories":[{"id":7,"full_name":"owner/repo"}]`
+	)
+	newCommit := strings.Repeat("c", 40)
+
+	t.Run("publishes multi-file source, test, deletion, rename, script, and config draft PR with minimal App permissions", func(t *testing.T) {
+		taskDir := privateTaskDir(t)
+		recordPath := filepath.Join(taskDir, "task.json")
+		assignment, err := NewTaskAssignment("repo-wide-job", "owner/repo", 7, "main", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recordPath, assignment); err != nil {
+			t.Fatal(err)
+		}
+
+		var uploadedTree []map[string]any
+		var revoked bool
+		branchCreated := false
+		api := newGitHubAPI()
+		api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+			rawBody, err := io.ReadAll(io.LimitReader(io.NopCloser(bytes.NewReader(nil)), 0))
+			if req.Body != nil {
+				rawBody, err = io.ReadAll(req.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Body = io.NopCloser(bytes.NewReader(rawBody))
+			}
+			assertNoForbiddenOperation(t, req.Method, req.URL.Path, rawBody)
+			auth := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+			if req.URL.Path == "/app" || req.URL.Path == repo+"/installation" || req.URL.Path == "/app/installations/6/access_tokens" {
+				checkJWT(t, auth, &key.PublicKey)
+			} else if auth != token {
+				t.Fatal("request did not use the scoped installation token")
+			}
+
+			switch {
+			case req.Method == http.MethodGet && req.URL.Path == "/app":
+				return jsonReply(200, `{"id":5,"permissions":{`+permissions+`}}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo+"/installation":
+				return jsonReply(200, `{"id":6,"app_id":5,"repository_selection":"selected","permissions":{`+permissions+`}}`), nil
+			case req.Method == http.MethodPost && req.URL.Path == "/app/installations/6/access_tokens":
+				// Ensure publisher NEVER requests workflows or administration permissions.
+				if strings.Contains(string(rawBody), "workflows") || strings.Contains(string(rawBody), "administration") {
+					t.Fatalf("publisher requested forbidden permissions: %s", rawBody)
+				}
+				exp := time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339)
+				return jsonReply(201, `{"token":"`+token+`","expires_at":"`+exp+`","permissions":{`+permissions+`}}`), nil
+			case req.Method == http.MethodGet && req.URL.RequestURI() == tokenReposPath:
+				return jsonReply(200, `{"total_count":1,`+repositories+`}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo:
+				return jsonReply(200, `{"id":7,"full_name":"owner/repo","default_branch":"main"}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/ref/heads/main":
+				return jsonReply(200, `{"ref":"refs/heads/main","object":{"type":"commit","sha":"`+base+`"}}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/commits/"+base:
+				return jsonReply(200, `{"sha":"`+base+`","tree":{"sha":"`+prepared.baseTree+`"},"parents":[]}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/ref/heads/"+branch:
+				if !branchCreated {
+					return jsonReply(404, `{}`), nil
+				}
+				return jsonReply(200, `{"ref":"refs/heads/`+branch+`","object":{"type":"commit","sha":"`+newCommit+`"}}`), nil
+			case req.Method == http.MethodPost && req.URL.Path == repo+"/git/trees":
+				var body struct {
+					BaseTree string           `json:"base_tree"`
+					Tree     []map[string]any `json:"tree"`
+				}
+				if err := json.Unmarshal(rawBody, &body); err != nil {
+					t.Fatal(err)
+				}
+				if body.BaseTree != prepared.baseTree {
+					t.Fatalf("unexpected base_tree: %s", body.BaseTree)
+				}
+				uploadedTree = body.Tree
+				return jsonReply(201, `{"sha":"`+prepared.resultTree+`"}`), nil
+			case req.Method == http.MethodPost && req.URL.Path == repo+"/git/commits":
+				return jsonReply(201, `{"sha":"`+newCommit+`","tree":{"sha":"`+prepared.resultTree+`"},"parents":[{"sha":"`+base+`"}]}`), nil
+			case req.Method == http.MethodPost && req.URL.Path == repo+"/git/refs":
+				jsonFixture(t, req, map[string]string{"ref": "refs/heads/" + branch, "sha": newCommit})
+				branchCreated = true
+				return jsonReply(201, `{"ref":"refs/heads/`+branch+`","object":{"type":"commit","sha":"`+newCommit+`"}}`), nil
+			case req.Method == http.MethodPost && req.URL.Path == repo+"/pulls":
+				var prReq map[string]any
+				if err := json.Unmarshal(rawBody, &prReq); err != nil {
+					t.Fatal(err)
+				}
+				if prReq["head"] != branch || prReq["base"] != "main" || prReq["draft"] != true {
+					t.Fatalf("unexpected PR payload: %+v", prReq)
+				}
+				return jsonReply(201, `{"number":21,"state":"open","draft":true,"merged":false,"head":{"ref":"`+branch+`","sha":"`+newCommit+`","repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":"main","sha":"`+base+`","repo":{"id":7,"full_name":"owner/repo"}}}`), nil
+			case req.Method == http.MethodDelete && req.URL.Path == "/installation/token":
+				revoked = true
+				return jsonReply(204, ""), nil
+			default:
+				t.Fatalf("unexpected GitHub request: %s %s", req.Method, req.URL.RequestURI())
+				return nil, nil
+			}
+		})
+
+		res, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recordPath, PatchFile: patchPath, PatchSHA256: digest,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		})
+		if err != nil {
+			t.Fatalf("repository-wide publish failed: %v", err)
+		}
+		if res.Branch != branch || res.Commit != newCommit || res.PullRequest != 21 || !revoked {
+			t.Fatalf("unexpected publish result: %+v revoked=%t", res, revoked)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Fatal("executable script in published patch ran on trusted host")
+		}
+
+		// Verify uploaded Git tree entries include deletions (sha: nil), executable script (100755),
+		// refactored rename (old.go deleted, pkg/refactored.go added), Go code, tests, and .gitignore.
+		byPath := make(map[string]map[string]any, len(uploadedTree))
+		for _, e := range uploadedTree {
+			byPath[e["path"].(string)] = e
+		}
+		for _, deleted := range []string{"obsolete.txt", "old.go"} {
+			entry, ok := byPath[deleted]
+			if !ok {
+				t.Fatalf("missing deletion entry for %s: %+v", deleted, byPath)
+			}
+			if shaVal, hasSHA := entry["sha"]; !hasSHA || shaVal != nil {
+				t.Fatalf("expected explicit null sha for deleted file %s, got %+v", deleted, entry)
+			}
+		}
+		if byPath["scripts/tool.sh"]["mode"] != "100755" {
+			t.Fatalf("expected 100755 mode for scripts/tool.sh, got %+v", byPath["scripts/tool.sh"])
+		}
+		for _, added := range []string{"internal/calc/calc.go", "internal/calc/calc_test.go", "pkg/refactored.go", ".gitignore"} {
+			if _, ok := byPath[added]["content"]; !ok {
+				t.Fatalf("missing content entry for %s", added)
+			}
+		}
+	})
+
+	t.Run("rejects workflow patch before touching GitHub or minting installation token", func(t *testing.T) {
+		wfPatch := "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n--- a/.github/workflows/ci.yml\n+++ b/.github/workflows/ci.yml\n@@ -1,2 +1,2 @@\n name: CI\n-on: pull_request\n+on: push\n"
+		wfPath := filepath.Join(files, "wf.patch")
+		if err := os.WriteFile(wfPath, []byte(wfPatch), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		taskDir := privateTaskDir(t)
+		recordPath := filepath.Join(taskDir, "task-wf.json")
+		assignment, err := NewTaskAssignment("wf-rejected", "owner/repo", 7, "main", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CreateTaskRecord(recordPath, assignment); err != nil {
+			t.Fatal(err)
+		}
+		api := newGitHubAPI()
+		api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+			t.Fatalf("workflow patch must fail locally before any GitHub API call: %s %s", req.Method, req.URL.Path)
+			return nil, nil
+		})
+		if _, err := api.publish(t.Context(), git, Request{
+			Source: source, TaskRecordPath: recordPath, PatchFile: wfPath, PatchSHA256: patchDigest(wfPatch),
+			AppID: 5, InstallationID: 6, KeyDir: keyDir,
+		}); err == nil {
+			t.Fatal("expected workflow patch to fail closed")
+		}
+	})
+
+	t.Run("rejects App with Workflows or Administration permissions", func(t *testing.T) {
+		for _, extra := range []string{`"workflows":"write"`, `"administration":"write"`} {
+			taskDir := privateTaskDir(t)
+			recordPath := filepath.Join(taskDir, "task-perm.json")
+			assignment, err := NewTaskAssignment("perm-check", "owner/repo", 7, "main", base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := CreateTaskRecord(recordPath, assignment); err != nil {
+				t.Fatal(err)
+			}
+			api := newGitHubAPI()
+			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path == "/app" {
+					return jsonReply(200, `{"id":5,"permissions":{`+permissions+`,`+extra+`}}`), nil
+				}
+				t.Fatalf("unexpected call after broad App permission check: %s %s", req.Method, req.URL.Path)
+				return nil, nil
+			})
+			if _, err := api.publish(t.Context(), git, Request{
+				Source: source, TaskRecordPath: recordPath, PatchFile: patchPath, PatchSHA256: digest,
+				AppID: 5, InstallationID: 6, KeyDir: keyDir,
+			}); err == nil {
+				t.Fatalf("accepted App with extra permission %s", extra)
+			}
+		}
+	})
+}

@@ -85,8 +85,8 @@ usage: basecamp-ctl {status|project|job|reviews} [args...]
 
 Routine local operator wrapper for the dedicated Basecamp service.
 Uses standard interactive sudo authentication with a scrubbed environment.
-Grant renewal (basecamp standing renew) and credential enrollment remain
-separate explicit administrative commands.
+Grant renewal and scope updates (basecamp standing renew|scope) and credential
+enrollment remain separate explicit administrative commands.
 EOF
     }
     if [ "$#" -eq 0 ]; then
