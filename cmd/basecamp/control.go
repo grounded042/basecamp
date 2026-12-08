@@ -555,8 +555,12 @@ func writeProjectSummaryLine(w io.Writer, pv control.ProjectView, now time.Time,
 		if repo == "" {
 			repo = "-"
 		}
-		fmt.Fprintf(w, "  %-16s %-14s standing  %s  attempts %d/%d (%d left)  %s\n",
-			pv.ID, state, repo, p.AttemptsUsed, p.AttemptLimit, p.AttemptsRemaining, formatExpiryShort(p.ExpiresAt, now))
+		scope := p.Scope
+		if scope == "" {
+			scope = "paths"
+		}
+		fmt.Fprintf(w, "  %-16s %-14s standing  %s  scope=%s  attempts %d/%d (%d left)  %s\n",
+			pv.ID, state, repo, scope, p.AttemptsUsed, p.AttemptLimit, p.AttemptsRemaining, formatExpiryShort(p.ExpiresAt, now))
 	} else {
 		fmt.Fprintf(w, "  %-16s %-14s %s\n", pv.ID, state, p.Mode)
 	}
@@ -607,6 +611,15 @@ func formatProjectInspectText(w io.Writer, pv control.ProjectView, now time.Time
 			}
 			if p.StandingPolicy != "" {
 				fmt.Fprintf(w, "  policy:         %s\n", p.StandingPolicy)
+			}
+			scope := p.Scope
+			if scope == "" {
+				scope = "paths"
+			}
+			if scope == "repository" {
+				fmt.Fprintf(w, "  scope:          repository (draft PR proposals only; no merge/deploy/host execution)\n")
+			} else {
+				fmt.Fprintf(w, "  scope:          %s\n", scope)
 			}
 			if len(p.AllowedPaths) > 0 {
 				fmt.Fprintf(w, "  allowed paths:  %s\n", strings.Join(p.AllowedPaths, ", "))

@@ -19,6 +19,7 @@ import (
 
 	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 )
 
@@ -33,6 +34,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	policy := standingPolicy{
 		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1",
 		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true,
+		AllowedPaths: []string{"README.md"},
 		Subscription: siwc.Config{Model: siwc.DefaultModel},
 	}
 	data, err := json.Marshal(policy)
@@ -98,6 +100,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
 		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 2, IncludedUsageOnly: true,
 		MaxInferenceRequests: &maxReq, MaxTaskSeconds: &maxSec,
+		Scope:        publish.StandingScopeRepository,
 		Subscription: siwc.Config{Model: siwc.DefaultModel},
 	}
 	limitedData, err := json.Marshal(limitedPolicy)
@@ -113,9 +116,10 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	lp, err := r.Profile("limited", "")
-	if err != nil || !lp.Allowed || lp.MaxInferenceRequests == nil || *lp.MaxInferenceRequests != 12 ||
+	if err != nil || !lp.Allowed || lp.Scope != publish.StandingScopeRepository || len(lp.AllowedPaths) != 0 ||
+		lp.MaxInferenceRequests == nil || *lp.MaxInferenceRequests != 12 ||
 		lp.MaxTaskSeconds == nil || *lp.MaxTaskSeconds != 900 {
-		t.Fatalf("expected explicit owner limits on profile, got %+v err=%v", lp, err)
+		t.Fatalf("expected explicit owner limits and repository scope on profile, got %+v err=%v", lp, err)
 	}
 
 	zero := 0
@@ -154,8 +158,44 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		t.Fatal(err)
 	}
 	dp, err := r.Profile("default-branch", "")
-	if err != nil || dp.TargetBranch != "" || dp.Model != "" || dp.Allowed {
-		t.Fatalf("standing profile without explicit target_branch/model must not assume main or allow standing: profile=%+v err=%v", dp, err)
+	if err != nil || dp.TargetBranch != "" || dp.Model != "" || dp.Allowed ||
+		!slices.Contains(dp.BlockedReasons, control.ReasonStandingScopeInvalid) {
+		t.Fatalf("standing profile without explicit target_branch/model/scope must fail closed: profile=%+v err=%v", dp, err)
+	}
+
+	// Policy with omitted scope and empty allowed_paths must fail closed (never silently acquire repository scope),
+	// and contradictory repository scope + allowed_paths must also fail closed.
+	for _, tc := range []struct {
+		name  string
+		scope string
+		paths []string
+	}{
+		{"silent-widen-empty", "", nil},
+		{"contradictory-repo-paths", publish.StandingScopeRepository, []string{"README.md"}},
+		{"unknown-scope", "all", nil},
+	} {
+		sp := standingPolicy{
+			Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
+			ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 2, IncludedUsageOnly: true,
+			Scope: tc.scope, AllowedPaths: tc.paths,
+			Subscription: siwc.Config{Model: siwc.DefaultModel},
+		}
+		spData, err := json.Marshal(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spPath := filepath.Join(standing, tc.name+".json")
+		if err := os.WriteFile(spPath, spData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		spGrant, _ := json.Marshal(projectGrant{Mode: "standing", Policy: spPath, SHA256: fmt.Sprintf("%x", sha256.Sum256(spData))})
+		if err := os.WriteFile(filepath.Join(grants, tc.name+".json"), spGrant, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gotProf, err := r.Profile(tc.name, "")
+		if err != nil || gotProf.Allowed || !slices.Contains(gotProf.BlockedReasons, control.ReasonStandingScopeInvalid) {
+			t.Fatalf("%s: expected fail-closed standing_scope_invalid, got prof=%+v err=%v", tc.name, gotProf, err)
+		}
 	}
 }
 
@@ -511,10 +551,24 @@ func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	inspectOut := buf.String()
-	for _, want := range []string{"/tmp/standing/policy.json", "docs/control.md", "2/2 used (0 remaining)", "expired"} {
+	for _, want := range []string{"/tmp/standing/policy.json", "scope:          paths", "docs/control.md", "2/2 used (0 remaining)", "expired"} {
 		if !strings.Contains(inspectOut, want) {
 			t.Fatalf("project inspect output missing %q:\n%s", want, inspectOut)
 		}
+	}
+
+	// Repository-wide project inspect clearly distinguishes draft PR proposal scope from host execution.
+	repoPV := pv
+	repoProf := *pv.Profile
+	repoProf.Scope = publish.StandingScopeRepository
+	repoProf.AllowedPaths = nil
+	repoPV.Profile = &repoProf
+	buf.Reset()
+	if err := formatProjectInspectText(&buf, repoPV, now, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "repository (draft PR proposals only; no merge/deploy/host execution)") {
+		t.Fatalf("repository-wide project inspect output missing proposal authority boundary:\n%s", buf.String())
 	}
 
 	// End-to-end daemon check with real projectRunner on an expired+exhausted grant.
@@ -634,17 +688,33 @@ func TestStandingValidationEquivalence(t *testing.T) {
 	for _, allowStanding := range []bool{false, true} {
 		for _, used := range []int{0, 1, 2} {
 			for _, model := range models {
-				p := standingPolicy{
-					IncludedUsageOnly: true,
-					ExpiresAt:         now.Add(time.Hour),
-					MaxAttempts:       2,
-					Subscription:      siwc.Config{Model: model},
-				}
-				reasons := p.authorizationBlockReasons(now, used, allowStanding)
-				wantAllowed := allowStanding && p.checkUsage(now) == nil && used < p.MaxAttempts && siwc.ValidateModelSlug(model) == nil
-				if (len(reasons) == 0) != wantAllowed {
-					t.Fatalf("authorizationBlockReasons mismatch (allowStanding=%t used=%d model=%q): reasons=%v wantAllowed=%t",
-						allowStanding, used, model, reasons, wantAllowed)
+				for _, scopeCase := range []struct {
+					scope string
+					paths []string
+					valid bool
+				}{
+					{"", []string{"README.md"}, true},
+					{publish.StandingScopePaths, []string{"docs/control.md"}, true},
+					{publish.StandingScopeRepository, nil, true},
+					{"", nil, false},
+					{publish.StandingScopeRepository, []string{"README.md"}, false},
+					{"bogus", nil, false},
+				} {
+					p := standingPolicy{
+						IncludedUsageOnly: true,
+						ExpiresAt:         now.Add(time.Hour),
+						MaxAttempts:       2,
+						Scope:             scopeCase.scope,
+						AllowedPaths:      scopeCase.paths,
+						Subscription:      siwc.Config{Model: model},
+					}
+					reasons := p.authorizationBlockReasons(now, used, allowStanding)
+					wantAllowed := allowStanding && p.checkUsage(now) == nil && used < p.MaxAttempts &&
+						siwc.ValidateModelSlug(model) == nil && scopeCase.valid
+					if (len(reasons) == 0) != wantAllowed {
+						t.Fatalf("authorizationBlockReasons mismatch (allowStanding=%t used=%d model=%q scope=%q paths=%v): reasons=%v wantAllowed=%t",
+							allowStanding, used, model, scopeCase.scope, scopeCase.paths, reasons, wantAllowed)
+					}
 				}
 			}
 		}
@@ -822,6 +892,9 @@ exit 99
 	// 2. Unsupported subcommand (e.g. standing) is rejected with exit code 2.
 	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "renew", "demo").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
 		t.Fatalf("expected wrapper to reject standing subcommand, got err=%v out=%q", err, out)
+	}
+	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "scope", "demo", "-repository").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
+		t.Fatalf("expected wrapper to reject standing scope subcommand, got err=%v out=%q", err, out)
 	}
 
 	// 3. Real PTY stdout defaults to concise human-readable text.

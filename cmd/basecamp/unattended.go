@@ -56,7 +56,8 @@ type standingPolicy struct {
 	AppKeyDir            string      `json:"app_key_dir"`
 	Publisher            string      `json:"publisher"`
 	PublisherSHA256      string      `json:"publisher_sha256"`
-	AllowedPaths         []string    `json:"allowed_paths"`
+	Scope                string      `json:"scope,omitempty"`
+	AllowedPaths         []string    `json:"allowed_paths,omitempty"`
 	Subscription         siwc.Config `json:"subscription"`
 }
 
@@ -178,10 +179,15 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err != nil || len(digest) != 32 {
 		return failPolicy(errors.New("standing policy requires the reviewed image SHA-256"))
 	}
-	if err := publish.ValidateStandingPaths(p.AllowedPaths); err != nil {
+	effectiveScope, err := publish.ResolveStandingScope(p.Scope, p.AllowedPaths)
+	if err != nil {
 		return failPolicy(err)
 	}
-	task += fmt.Sprintf("\n\nStanding job scope: change only the following regular, non-executable text files: %q.", p.AllowedPaths)
+	if effectiveScope == publish.StandingScopeRepository {
+		task += "\n\nStanding job scope: repository-wide draft PR proposal (regular UTF-8 text files only; no binary patches, symlinks, submodules, or .github/workflows changes). Proposed changes are untrusted draft PRs only and cannot merge, deploy, or alter live host state."
+	} else {
+		task += fmt.Sprintf("\n\nStanding job scope: change only the following regular, non-executable text files: %q.", p.AllowedPaths)
+	}
 	if err := diskio.ValidateTask(task); err != nil {
 		return failPolicy(err)
 	}
@@ -350,7 +356,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		return context.Cause(ctx)
 	}
 	return d.publishPatch(ctx, patch, func(r publish.Request) error {
-		return publish.ValidateStandingPatch(ctx, r, patch, p.AllowedPaths)
+		return publish.ValidateStandingPatchForScope(ctx, r, patch, p.Scope, p.AllowedPaths)
 	})
 }
 

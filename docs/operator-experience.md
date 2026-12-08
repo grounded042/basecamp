@@ -30,9 +30,9 @@ This document records the first local Operator Experience vertical slice for Bas
     - `project_paused`, `standing_execution_disabled`
     - `profile_dir_unsafe`, `profile_missing`, `profile_unsafe`, `profile_invalid`, `profile_modified`
     - `standing_dir_unsafe`, `standing_policy_missing`, `standing_policy_unsafe`, `standing_policy_invalid`, `standing_policy_modified`, `standing_ledger_unavailable`
-    - `standing_authorization_expired`, `standing_allowance_exhausted`, `standing_included_usage_required`, `standing_attempt_limit_invalid`, `standing_limits_invalid`, `standing_model_missing`, `standing_model_invalid`
+    - `standing_authorization_expired`, `standing_allowance_exhausted`, `standing_included_usage_required`, `standing_attempt_limit_invalid`, `standing_limits_invalid`, `standing_model_missing`, `standing_model_invalid`, `standing_scope_invalid`
 - **Enriched read-only project views (`internal/control/state.go`):**
-  - `Profile` adds `standing_policy`, `allowed_paths`, `attempts_remaining`, and `blocked_reasons`; `ProjectView` adds `blocked_reasons` and `hint`.
+  - `Profile` adds `standing_policy`, `scope`, `allowed_paths`, `attempts_remaining`, and `blocked_reasons`; `ProjectView` adds `blocked_reasons` and `hint`.
   - No `state.json` snapshot schema changes were introduced; no credentials or secret bytes are exposed.
 
 ### 3. Minimal local operator wrapper (`basecamp-ctl`)
@@ -49,12 +49,17 @@ This document records the first local Operator Experience vertical slice for Bas
 ### 4. Guided owner-operated standing authorization workflow
 
 - **Local administrative commands (`cmd/basecamp/standing_renew.go`):**
-  - `basecamp standing inspect <project>` — read-only inspection of `profiles/<project>.json`, pinned `policy.json` digest verification, scope, expiry, and cumulative `attempt-*` ledger (works even when the daemon is stopped).
-  - `basecamp standing renew <project> [-extend DURATION | -expires RFC3339] [-add-attempts N] [-dry-run]` — eliminates manual JSON editing, `shasum -a 256` calculation, manual profile re-pinning, and manual pause/register/resume steps while upholding all security invariants:
+  - `basecamp standing inspect <project>` — read-only inspection of `profiles/<project>.json`, pinned `policy.json` digest verification, explicit proposal `scope` (`paths` or `repository`) and `allowed_paths`, expiry, and cumulative `attempt-*` ledger (works even when the daemon is stopped).
+  - `basecamp standing renew <project> [-extend DURATION | -expires RFC3339] [-add-attempts N] [-dry-run]` — eliminates manual JSON editing, `shasum -a 256` calculation, manual profile re-pinning, and manual pause/register/resume steps while preserving the existing `scope` and `allowed_paths` verbatim.
+  - `basecamp standing scope <project> (-repository | -paths PATH[,PATH...]) [-dry-run]` — guided owner-operated mechanism to explicitly switch standing proposal scope between constrained file allowlists (`scope: "paths"` with 1–10 relative non-hidden `.md`/`.txt` files) and explicit repository-wide draft-PR proposal authority (`scope: "repository"`, omitting `allowed_paths`), without manual JSON editing or digest calculation. Reuses the exact shared transactional update engine (`commitStandingPolicyUpdate`) and safety properties of `standing renew`:
     - Separate local authority: never exposed over `control.sock`, excluded from `basecamp-ctl`, and never invoked automatically by `job submit`.
-    - Explicit owner approval: requires an interactive owner terminal (`/dev/tty` or interactive stdin/stderr TTY) and exact typed confirmation (`renew <project>`) after displaying the preserved scope, cumulative ledger count, and before/after values. There is no `-yes` or `-force` bypass flag.
-    - Cumulative attempt accounting: never deletes, renames, or resets `attempt-*` files; computes `new_max_attempts = max(current_max_attempts, attempts_used) + add_attempts` (bounded `1..100`).
-    - Scope preservation: updates only `expires_at` and/or `max_attempts`; preserves `repository`, `repository_id`, `target_branch`, `allowed_paths`, `included_usage_only`, `subscription`, binary/image SHA-256 pins, and optional limits untouched.
+    - Explicit scope-specific owner approval: requires an interactive owner terminal and exact typed confirmation (`authorize repository scope <project>` or `authorize paths scope <project>`, no bypass flag) after displaying preserved authorization fields, the before/after scope transition, and the explicit authority boundary (draft PR proposals only; no merge, deploy, `.github/workflows` edits, GitHub App permission expansion, or host execution/activation; repository instructions like `AGENTS.md` and proposed security diffs remain untrusted content).
+    - Preserves non-scope fields verbatim: never alters `expires_at`, `max_attempts`, cumulative `attempt-*` accounting, `repository`, `repository_id`, `target_branch`, `included_usage_only`, `subscription`, binary/image SHA-256 pins, or optional limits. Works even while a policy is expired or exhausted (printing a follow-up `standing renew` hint before `project resume`).
+  - **Shared transactional safety properties (`standing renew` and `standing scope`):**
+    - Separate local authority: never exposed over `control.sock`, excluded from `basecamp-ctl`, and never invoked automatically by `job submit`.
+    - Explicit owner approval: requires an interactive owner terminal (`/dev/tty` or interactive stdin/stderr TTY) and exact typed confirmation (`renew <project>`, `authorize repository scope <project>`, or `authorize paths scope <project>`) after displaying the preserved scope, cumulative ledger count, and before/after values. There is no `-yes` or `-force` bypass flag.
+    - Cumulative attempt accounting: never deletes, renames, or resets `attempt-*` files; `standing renew` computes `new_max_attempts = max(current_max_attempts, attempts_used) + add_attempts` (bounded `1..100`).
+    - Scope preservation on renewal: `standing renew` updates only `expires_at` and/or `max_attempts`; preserves `repository`, `repository_id`, `target_branch`, `scope`, `allowed_paths`, `included_usage_only`, `subscription`, binary/image SHA-256 pins, and optional limits untouched.
     - **Post-confirmation revalidation, pause gating, and explicit owner resume:** Holds `run.lock` on the standing directory throughout. After interactive owner confirmation, revalidates the approved expiry against the current clock, re-reads and verifies exact SHA-256 digests of `policy.json` and `profiles/<project>.json`, re-counts the cumulative `attempt-*` ledger, and re-inspects daemon registration, paused state, and active/queued jobs before touching disk. If another operator independently paused, resumed, registered, submitted a job, modified files, or charged an attempt during confirmation, renewal fails closed with zero disk modifications. For active registered projects, renewal pauses the project; immediately before writing authorization files (for **all** registered projects, including projects that were already paused before renewal), renewal revalidates that the project remains registered with the approved profile pin, remains paused, and still has zero active or queued jobs, plus re-verifies disk digests. Renewal **never automatically resumes** a project: after updating files and re-registering with the daemon, the project remains paused and the CLI prints the explicit owner resume command (`project resume <project>`).
     - **Atomic write outcome classification and failure handling:** `writePrivateFileAtomicWithHooks` explicitly distinguishes pre-rename failures (`Replaced: false`, destination untouched) from post-rename parent-directory sync failures (`Replaced: true`, destination already replaced on disk with unconfirmed directory durability). Callers never claim a file is unchanged or rolled back after a post-rename error:
       - Pre-rename policy failure: neither file replaced; project remains paused if paused.
@@ -76,9 +81,9 @@ This document records the first local Operator Experience vertical slice for Bas
   - Rather than adding a throwaway local privileged helper or interim unauthenticated network listener, converge local and remote operator authentication on Milestone 2's authenticated loopback API (explicit paired owner credentials or a Touch ID / macOS `LocalAuthentication`-gated local credential broker). This allows prompt-light, owner-present authentication from both the local CLI and Outpost without exposing raw `control.sock` to personal-account coding agents or weakening dedicated-account isolation.
   - Implementing any new authentication broker, Touch ID helper, or remote API remains gated on explicit owner design approval.
 
-### Scope-changing policy updates
+### Other policy updates and Outpost approvals
 
-- Changing standing policy scope (such as `allowed_paths`, `target_branch`, `subscription.model`, or optional execution limits) or renewing grants from Outpost remains deferred to a future owner-approved slice so `standing renew` stays strictly limited to expiry and attempt-allowance renewal over an already-reviewed scope.
+- Standing proposal scope transitions (`paths` ↔ `repository`) are now handled by the local administrative command `basecamp standing scope` (requiring explicit interactive owner confirmation and leaving registered projects paused). Changing other standing policy fields (such as `target_branch`, `subscription.model`, or optional execution limits) or renewing/changing grants from Outpost remains deferred to a future owner-approved slice.
 
 ## Workstream coordination (Reliable Operation)
 
@@ -130,3 +135,13 @@ Run this procedure only after reviewing the PR and (for steps 3–4) activating 
      /run/current-system/sw/bin/basecamp standing renew basecamp -extend 24h -add-attempts 2 -dry-run
    ```
    Confirm the dry-run displays the preserved scope, cumulative attempt count (unchanged), and computed digests while leaving `policy.json` and `profiles/basecamp.json` byte-for-byte untouched. Actual renewal (omitting `-dry-run` and typing `renew basecamp`) remains a separate explicit owner decision.
+5. **Owner verification before enabling repository-wide standing scope (separate explicit owner decision — NOT activated by this PR):**
+   - Complete the GitHub repository verification checklist in [github-publishing.md](github-publishing.md#owner-verification-before-repository-wide-proposals) (zero Actions secrets exposed to `pull_request`, zero `pull_request_target` workflows, zero self-hosted runners, read-only default `GITHUB_TOKEN`, verified Apps/webhooks, and `main` branch protection with no Basecamp App bypass).
+   - Preview the scope transition read-only without modifying live authorization:
+     ```sh
+     sudo -u basecamp -- /usr/bin/env -i HOME=/private/var/db/basecamp USER=basecamp LOGNAME=basecamp \
+       SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin BASECAMP_STATE=/private/var/db/basecamp/control \
+       /run/current-system/sw/bin/basecamp standing scope basecamp -repository -dry-run
+     ```
+   - Verify `basecamp-ctl standing scope basecamp -repository` is **refused** by `basecamp-ctl`.
+   - Only when explicitly ready to authorize repository-wide draft-PR proposals, re-run without `-dry-run`, verify the printed summary and authority boundary, type `authorize repository scope basecamp`, renew expiry/attempts separately if expired/exhausted (`basecamp standing renew basecamp ...`), and explicitly run `basecamp-ctl project resume basecamp`.

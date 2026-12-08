@@ -68,7 +68,18 @@ type preparedPatch struct {
 	entries              []treeEntry
 }
 
-// ValidateStandingPaths limits the first unattended slice to explicit text paths.
+const (
+	// StandingScopePaths restricts standing publication to explicit relative text paths.
+	StandingScopePaths = "paths"
+	// StandingScopeRepository permits repository-wide draft-PR proposals for ordinary
+	// source, test, documentation, configuration, addition, deletion, and refactoring
+	// changes while preserving structural patch validation, safe path checks, bounded
+	// artifact sizes, and rejection of unsafe or unsupported Git objects and workflows.
+	StandingScopeRepository = "repository"
+)
+
+// ValidateStandingPaths restricts constrained standing publication to explicit
+// relative non-hidden text paths.
 func ValidateStandingPaths(paths []string) error {
 	if len(paths) == 0 || len(paths) > 10 {
 		return errors.New("standing publication requires 1–10 explicit relative text paths")
@@ -86,13 +97,43 @@ func ValidateStandingPaths(paths []string) error {
 	return nil
 }
 
+// ResolveStandingScope validates a standing policy's scope and explicit allowlist
+// and returns the effective normalized scope ("paths" or "repository").
+//
+// Omitted scope ("") always resolves to StandingScopePaths and requires valid
+// allowed_paths so existing policies never silently acquire repository-wide scope.
+func ResolveStandingScope(scope string, paths []string) (string, error) {
+	switch scope {
+	case "", StandingScopePaths:
+		if err := ValidateStandingPaths(paths); err != nil {
+			return "", err
+		}
+		return StandingScopePaths, nil
+	case StandingScopeRepository:
+		if len(paths) > 0 {
+			return "", errors.New("repository-wide standing scope cannot be combined with allowed_paths")
+		}
+		return StandingScopeRepository, nil
+	default:
+		return "", fmt.Errorf("unsupported standing scope %q (expected %q or %q)", scope, StandingScopePaths, StandingScopeRepository)
+	}
+}
+
 func ValidateStandingPatch(ctx context.Context, r Request, patch []byte, paths []string) error {
-	if err := ValidateStandingPaths(paths); err != nil {
+	return ValidateStandingPatchForScope(ctx, r, patch, StandingScopePaths, paths)
+}
+
+func ValidateStandingPatchForScope(ctx context.Context, r Request, patch []byte, scope string, paths []string) error {
+	effectiveScope, err := ResolveStandingScope(scope, paths)
+	if err != nil {
 		return err
 	}
 	prepared, err := preparePatch(ctx, "/usr/bin/git", r.Source, r.Base, patch, r.PatchSHA256)
 	if err != nil {
 		return err
+	}
+	if effectiveScope == StandingScopeRepository {
+		return nil
 	}
 	for _, entry := range prepared.entries {
 		if !slices.Contains(paths, entry.Path) || entry.Mode != "100644" || entry.Content == nil {
@@ -127,7 +168,12 @@ func preparePatch(ctx context.Context, git, source, base string, patch []byte, d
 	// Use only repository objects and an index. No working files, filters, or
 	// repo-provided configuration are carried into this disposable checkout.
 	run := func(input io.Reader, limit int, args ...string) ([]byte, error) {
-		cmd := gitinput.Command(ctx, git, dir, append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"}, args...)...)
+		cmd := gitinput.Command(ctx, git, dir, append([]string{
+			"-c", "core.hooksPath=/dev/null",
+			"-c", "core.fsmonitor=false",
+			"-c", "core.protectHFS=true",
+			"-c", "core.protectNTFS=true",
+		}, args...)...)
 		cmd.Stdin = input
 		out := boundedOutput{remaining: limit}
 		cmd.Stdout = &out

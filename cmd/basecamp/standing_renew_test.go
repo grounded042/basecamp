@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/control"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 )
 
@@ -1118,6 +1119,415 @@ func TestStandingRenewAtomicWriteFailureInjection(t *testing.T) {
 		pv := getProjectView(t, env.stateDir)
 		if pv.Pin != origPin || !pv.Paused || !slices.Contains(pv.BlockedReasons, control.ReasonProfileModified) {
 			t.Fatalf("expected daemon fail-closed on profile_modified with original pin, got %+v", pv)
+		}
+	})
+}
+
+func TestStandingScopeTransitionAndRenewalPreservation(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	// Start with a legacy policy (Scope omitted, explicit AllowedPaths) that is expired/exhausted.
+	orig := sampleStandingPolicy(now.Add(-2*time.Hour), 2)
+	if orig.Scope != "" {
+		t.Fatalf("expected legacy fixture with omitted scope, got %q", orig.Scope)
+	}
+	env := newStandingFixture(t, "demo", orig, 2)
+
+	stop := startStandingTestDaemon(t, env)
+	defer stop()
+	if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+		t.Fatal(err)
+	}
+
+	origPolBytes, _ := os.ReadFile(env.policyPath)
+	origProfBytes, _ := os.ReadFile(env.profilePath)
+
+	// 1. Dry-run previews repository-wide transition and authority boundary without modifying files.
+	dryRes, err := executeStandingScope(t.Context(), standingScopeOptions{
+		stateDir:   env.stateDir,
+		project:    "demo",
+		repository: true,
+		dryRun:     true,
+	}, standingRenewDeps{
+		now: func() time.Time { return now },
+		confirm: func(_, _ string) (bool, error) {
+			t.Fatal("dry-run must not prompt for confirmation")
+			return false, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("standing scope dry-run failed: %v", err)
+	}
+	if !dryRes.DryRun || dryRes.PreviousScope != publish.StandingScopePaths || dryRes.NewScope != publish.StandingScopeRepository ||
+		len(dryRes.NewAllowedPaths) != 0 || !dryRes.Expired || !dryRes.Exhausted {
+		t.Fatalf("unexpected dry-run scope result: %+v", dryRes)
+	}
+	if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPolBytes) {
+		t.Fatal("dry-run modified policy.json")
+	}
+	if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProfBytes) {
+		t.Fatal("dry-run modified profile")
+	}
+
+	// 2. Guided transition to repository-wide scope requires explicit typed phrase,
+	// preserves expiry/attempts/ledger/pins verbatim, re-registers, and leaves project paused.
+	var sawSummary, sawExpected string
+	res, err := executeStandingScope(t.Context(), standingScopeOptions{
+		stateDir:   env.stateDir,
+		project:    "demo",
+		repository: true,
+	}, standingRenewDeps{
+		now: func() time.Time { return now },
+		confirm: func(summary, expected string) (bool, error) {
+			sawSummary, sawExpected = summary, expected
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("standing scope -repository failed: %v", err)
+	}
+	if sawExpected != "authorize repository scope demo" {
+		t.Fatalf("unexpected confirmation phrase: %q", sawExpected)
+	}
+	for _, want := range []string{
+		"draft pull request proposals across the repository only",
+		"Does NOT grant permission to merge, deploy, modify GitHub Actions workflows",
+		"AGENTS.md",
+		"cumulative ledger never reset or refunded",
+	} {
+		if !strings.Contains(sawSummary, want) {
+			t.Fatalf("scope confirmation summary missing %q:\n%s", want, sawSummary)
+		}
+	}
+	if res.NewScope != publish.StandingScopeRepository || !res.DaemonRegistered || !res.ProjectPaused ||
+		res.AttemptsUsed != 2 || res.AttemptLimit != 2 {
+		t.Fatalf("unexpected scope update result: %+v", res)
+	}
+	if count, err := countAttempts(env.standingDir); err != nil || count != 2 {
+		t.Fatalf("attempt ledger altered during scope change: count=%d err=%v", count, err)
+	}
+
+	// Verify output guides explicit owner renew + resume.
+	var textBuf bytes.Buffer
+	ctlOp := operatorCommands{routineCmd: "basecamp-ctl", adminCmd: "basecamp"}
+	if err := formatStandingScopeText(&textBuf, res, ctlOp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(textBuf.String(), "basecamp-ctl project resume demo") ||
+		!strings.Contains(textBuf.String(), "basecamp standing renew demo") {
+		t.Fatalf("scope output missing renew/resume guidance:\n%s", textBuf.String())
+	}
+
+	// Verify policy file has scope="repository", no allowed_paths, mode 0600, and all other fields intact.
+	reloaded, rawPol, err := readStrictStandingPolicy(env.policyPath, env.standingDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Scope != publish.StandingScopeRepository || len(reloaded.AllowedPaths) != 0 ||
+		strings.Contains(string(rawPol), "allowed_paths") ||
+		!reloaded.ExpiresAt.Equal(orig.ExpiresAt) || reloaded.MaxAttempts != orig.MaxAttempts ||
+		reloaded.Repository != orig.Repository || reloaded.RepositoryID != orig.RepositoryID ||
+		reloaded.ImageSHA256 != orig.ImageSHA256 || reloaded.PublisherSHA256 != orig.PublisherSHA256 ||
+		reloaded.Subscription.Model != orig.Subscription.Model {
+		t.Fatalf("policy after scope update had unexpected fields: %+v\n%s", reloaded, rawPol)
+	}
+	if info, err := os.Lstat(env.policyPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("policy lost 0600 permissions: %v %v", info, err)
+	}
+
+	// Standing inspect reports repository scope cleanly.
+	inspected, err := inspectStandingProject(env.stateDir, "demo", now)
+	if err != nil || !inspected.DigestMatch || inspected.Scope != publish.StandingScopeRepository || len(inspected.AllowedPaths) != 0 {
+		t.Fatalf("unexpected inspect after scope update: %+v err=%v", inspected, err)
+	}
+
+	// Daemon shows project paused with repository scope.
+	rawPV, err := control.Request(t.Context(), env.stateDir, "GET", "/projects/demo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pv control.ProjectView
+	if err := json.Unmarshal(rawPV, &pv); err != nil {
+		t.Fatal(err)
+	}
+	if !pv.Paused || pv.Profile == nil || pv.Profile.Scope != publish.StandingScopeRepository || len(pv.Profile.AllowedPaths) != 0 {
+		t.Fatalf("daemon did not observe paused repository-wide project: %+v", pv)
+	}
+
+	// 3. Subsequent standing renew preserves repository-wide scope verbatim.
+	renewRes, err := executeStandingRenew(t.Context(), standingRenewOptions{
+		stateDir:    env.stateDir,
+		project:     "demo",
+		extend:      24 * time.Hour,
+		addAttempts: 3,
+	}, standingRenewDeps{
+		now:     func() time.Time { return now },
+		confirm: func(_, _ string) (bool, error) { return true, nil },
+	})
+	if err != nil {
+		t.Fatalf("standing renew on repository-wide policy failed: %v", err)
+	}
+	if renewRes.Scope != publish.StandingScopeRepository || len(renewRes.AllowedPaths) != 0 || !renewRes.ProjectPaused {
+		t.Fatalf("standing renew altered repository-wide scope or unpaused project: %+v", renewRes)
+	}
+
+	// 4. Explicit owner resume makes the repository-wide project ready.
+	resumedRaw, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumedPV control.ProjectView
+	_ = json.Unmarshal(resumedRaw, &resumedPV)
+	if resumedPV.Paused || resumedPV.Profile == nil || !resumedPV.Profile.Allowed ||
+		resumedPV.Profile.Scope != publish.StandingScopeRepository {
+		t.Fatalf("expected resumed repository-wide project to be ready: %+v", resumedPV)
+	}
+
+	// 5. Guided narrowing back from repository -> explicit paths scope works and re-pauses project.
+	narrowRes, err := executeStandingScope(t.Context(), standingScopeOptions{
+		stateDir: env.stateDir,
+		project:  "demo",
+		pathsSet: true,
+		paths:    []string{"docs/control.md"},
+	}, standingRenewDeps{
+		now: func() time.Time { return now },
+		confirm: func(_, expected string) (bool, error) {
+			if expected != "authorize paths scope demo" {
+				return false, fmt.Errorf("unexpected phrase %q", expected)
+			}
+			return true, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("standing scope narrowing failed: %v", err)
+	}
+	if narrowRes.PreviousScope != publish.StandingScopeRepository || narrowRes.NewScope != publish.StandingScopePaths ||
+		!slices.Equal(narrowRes.NewAllowedPaths, []string{"docs/control.md"}) || !narrowRes.ProjectPaused {
+		t.Fatalf("unexpected narrowed scope result: %+v", narrowRes)
+	}
+
+	// 6. CLI flag parsing supports flexible placement and comma-separated -paths in dry-run mode.
+	if err := runStanding(t.Context(), []string{"scope", "demo", "-state", env.stateDir, "-paths", "docs/control.md,docs/roadmap.md", "-dry-run", "-json"}); err != nil {
+		t.Fatalf("runStanding scope CLI dry-run failed: %v", err)
+	}
+	if err := runStanding(t.Context(), []string{"-state", env.stateDir, "scope", "-repository", "-dry-run", "demo"}); err != nil {
+		t.Fatalf("runStanding pre-state scope -repository dry-run failed: %v", err)
+	}
+}
+
+func TestStandingScopeAdversarialAndFailureSafety(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("declined confirmation leaves files untouched", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return false, nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("expected cancel error, got %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("declined scope update modified policy")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("declined scope update modified profile")
+		}
+	})
+
+	t.Run("refuses invalid flag combinations, invalid paths, and no-op updates", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		for _, tc := range []struct {
+			name string
+			opts standingScopeOptions
+		}{
+			{"neither flag", standingScopeOptions{stateDir: env.stateDir, project: "demo", dryRun: true}},
+			{"both flags", standingScopeOptions{stateDir: env.stateDir, project: "demo", repository: true, pathsSet: true, paths: []string{"docs/control.md"}, dryRun: true}},
+			{"empty paths", standingScopeOptions{stateDir: env.stateDir, project: "demo", pathsSet: true, paths: []string{""}, dryRun: true}},
+			{"duplicate paths", standingScopeOptions{stateDir: env.stateDir, project: "demo", pathsSet: true, paths: []string{"docs/control.md", "docs/control.md"}, dryRun: true}},
+			{"source file in -paths", standingScopeOptions{stateDir: env.stateDir, project: "demo", pathsSet: true, paths: []string{"cmd/basecamp/main.go"}, dryRun: true}},
+			{"hidden file in -paths", standingScopeOptions{stateDir: env.stateDir, project: "demo", pathsSet: true, paths: []string{".hidden.md"}, dryRun: true}},
+			{"no-op identical paths", standingScopeOptions{stateDir: env.stateDir, project: "demo", pathsSet: true, paths: []string{"docs/control.md", "docs/roadmap.md"}, dryRun: true}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := executeStandingScope(t.Context(), tc.opts, standingRenewDeps{now: func() time.Time { return now }}); err == nil {
+					t.Fatalf("expected failure for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("refuses stale policy SHA-256 pin and stale daemon profile pin", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		origPol, _ := os.ReadFile(env.policyPath)
+		if err := os.WriteFile(env.policyPath, append(slices.Clone(origPol), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+		}); err == nil || !strings.Contains(err.Error(), "SHA-256") {
+			t.Fatalf("expected stale policy digest refusal, got %v", err)
+		}
+
+		// Restore policy, register on daemon, then drift profile on disk so daemon pin is stale.
+		if err := os.WriteFile(env.policyPath, origPol, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		origProf, _ := os.ReadFile(env.profilePath)
+		if err := os.WriteFile(env.profilePath, append(slices.Clone(origProf), '\n'), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+		}); err == nil || !strings.Contains(err.Error(), "registered pin") {
+			t.Fatalf("expected stale daemon pin refusal, got %v", err)
+		}
+	})
+
+	t.Run("refuses scope update while active job exists on daemon", func(t *testing.T) {
+		env := newStandingFixture(t, "active-scope", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		blockRun := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- control.Serve(ctx, env.stateDir, blockingControlRunner{
+				inner: projectRunner{dir: env.profilesDir, allowStanding: true},
+				block: blockRun,
+			})
+		}()
+		t.Cleanup(func() {
+			close(blockRun)
+			cancel()
+			<-done
+		})
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := control.Request(t.Context(), env.stateDir, "GET", "/status", nil); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "active-scope"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/active-scope/jobs", map[string]string{"task": "running task"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "active-scope", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+		}); err == nil || !strings.Contains(err.Error(), "active or queued job") {
+			t.Fatalf("expected active job refusal for scope update, got %v", err)
+		}
+	})
+
+	t.Run("interrupted scope update rolls back pre-rename profile failure and fails closed on post-rename sync failure", func(t *testing.T) {
+		// Case A: pre-rename profile failure rolls back policy.json cleanly.
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				beforeRename: func(dest string, _ int) error {
+					if dest == env.profilePath {
+						return errors.New("injected profile pre-rename failure")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "rolled back") {
+			t.Fatalf("expected rollback on profile pre-rename failure, got %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("policy.json was not rolled back after interrupted scope update")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile changed despite pre-rename failure")
+		}
+
+		// Case B: post-rename policy dir-sync failure leaves daemon fail-closed on standing_policy_modified.
+		_, err = executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now:     func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) { return true, nil },
+			writeHooks: &atomicWriteHooks{
+				afterRename: func(dest string, _ int) error {
+					if dest == env.policyPath {
+						return errors.New("injected policy dir-sync failure")
+					}
+					return nil
+				},
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "was replaced on disk, but parent directory sync failed") {
+			t.Fatalf("expected post-rename durability error, got %v", err)
+		}
+		rawPV, getErr := control.Request(t.Context(), env.stateDir, "GET", "/projects/demo", nil)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		var pv control.ProjectView
+		_ = json.Unmarshal(rawPV, &pv)
+		if !pv.Paused || !slices.Contains(pv.BlockedReasons, control.ReasonStandingPolicyModified) {
+			t.Fatalf("expected daemon fail-closed on standing_policy_modified after interrupted scope update, got %+v", pv)
+		}
+	})
+
+	t.Run("concurrent mutation during scope confirmation fails closed without writing", func(t *testing.T) {
+		env := newStandingFixture(t, "demo", sampleStandingPolicy(now.Add(time.Hour), 2), 0)
+		stop := startStandingTestDaemon(t, env)
+		defer stop()
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		origPol, _ := os.ReadFile(env.policyPath)
+		origProf, _ := os.ReadFile(env.profilePath)
+		_, err := executeStandingScope(t.Context(), standingScopeOptions{
+			stateDir: env.stateDir, project: "demo", repository: true,
+		}, standingRenewDeps{
+			now: func() time.Time { return now },
+			confirm: func(_, _ string) (bool, error) {
+				if _, pErr := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/pause", nil); pErr != nil {
+					return false, pErr
+				}
+				return true, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "paused independently") {
+			t.Fatalf("expected concurrent pause refusal during scope confirmation, got %v", err)
+		}
+		if got, _ := os.ReadFile(env.policyPath); !bytes.Equal(got, origPol) {
+			t.Fatal("policy modified despite concurrent pause during confirmation")
+		}
+		if got, _ := os.ReadFile(env.profilePath); !bytes.Equal(got, origProf) {
+			t.Fatal("profile modified despite concurrent pause during confirmation")
 		}
 	})
 }

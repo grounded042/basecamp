@@ -16,6 +16,7 @@ import (
 
 	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
+	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/secretstore"
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
@@ -249,6 +250,9 @@ func (p standingPolicy) authorizationBlockReasons(now time.Time, usedAttempts in
 	} else if siwc.ValidateModelSlug(p.Subscription.Model) != nil {
 		reasons = append(reasons, control.ReasonStandingModelInvalid)
 	}
+	if _, err := publish.ResolveStandingScope(p.Scope, p.AllowedPaths); err != nil {
+		reasons = append(reasons, control.ReasonStandingScopeInvalid)
+	}
 	return reasons
 }
 
@@ -287,6 +291,13 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	profile.Repository, profile.RepositoryID, profile.TargetBranch, profile.ExpiresAt = p.Repository, p.RepositoryID, p.TargetBranch, p.ExpiresAt
 	profile.Model = p.Subscription.Model
 	profile.StandingPolicy = grant.Policy
+	if effectiveScope, err := publish.ResolveStandingScope(p.Scope, p.AllowedPaths); err == nil {
+		profile.Scope = effectiveScope
+	} else if p.Scope != "" {
+		profile.Scope = p.Scope
+	} else {
+		profile.Scope = publish.StandingScopePaths
+	}
 	profile.AllowedPaths = slices.Clone(p.AllowedPaths)
 	profile.AttemptLimit, profile.AttemptsUsed = p.MaxAttempts, used
 	profile.AttemptsRemaining = max(0, p.MaxAttempts-used)
