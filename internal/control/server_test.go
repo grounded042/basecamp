@@ -486,3 +486,115 @@ func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
 		t.Fatalf("compaction dropped lifecycle milestones: sawAdmission=%t sawRenewal=%t", sawAdmission, sawRenewal)
 	}
 }
+
+type configurableProfileRunner struct {
+	profile func(id, pin string) (Profile, error)
+}
+
+func (r configurableProfileRunner) Profile(id, pin string) (Profile, error) {
+	return r.profile(id, pin)
+}
+
+func (r configurableProfileRunner) Run(context.Context, Project, Job, func(string) error) (*Review, error) {
+	return &Review{Kind: "mock"}, nil
+}
+
+func TestSubmitStructuredAuthorizationErrors(t *testing.T) {
+	dir := shortTestDir(t)
+	expiredAt := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	var currentProfile func(id, pin string) (Profile, error)
+	currentProfile = func(_, _ string) (Profile, error) {
+		return Profile{
+			Pin:               "pin-1",
+			Mode:              "standing",
+			Repository:        "owner/repo",
+			RepositoryID:      7,
+			TargetBranch:      "main",
+			Model:             "gpt-6.2-sol",
+			Allowed:           false,
+			ExpiresAt:         expiredAt,
+			AttemptsUsed:      2,
+			AttemptLimit:      2,
+			AttemptsRemaining: 0,
+			BlockedReasons: []string{
+				ReasonStandingAuthorizationExpired,
+				ReasonStandingAllowanceExhausted,
+			},
+		}, nil
+	}
+	runner := configurableProfileRunner{profile: func(id, pin string) (Profile, error) {
+		return currentProfile(id, pin)
+	}}
+	stop := startControl(t, dir, runner)
+	defer stop()
+
+	// Register project even while expired+exhausted (registration pins the valid profile).
+	reg := request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	if len(reg.BlockedReasons) != 2 || reg.BlockedReasons[0] != ReasonStandingAuthorizationExpired ||
+		reg.BlockedReasons[1] != ReasonStandingAllowanceExhausted || reg.Hint == "" {
+		t.Fatalf("expected structured blocked reasons and hint on inspect/register, got %+v", reg)
+	}
+
+	// Submitting to an expired AND exhausted project returns specific structured error.
+	_, err := Request(t.Context(), dir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *APIError, got %T: %v", err, err)
+	}
+	if apiErr.Status != 409 || apiErr.Code != ErrCodeAuthorizationDenied ||
+		len(apiErr.Reasons) != 2 ||
+		apiErr.Reasons[0] != ReasonStandingAuthorizationExpired ||
+		apiErr.Reasons[1] != ReasonStandingAllowanceExhausted ||
+		strings.Contains(apiErr.Message, "operation is unavailable in the current state") ||
+		!strings.Contains(apiErr.Message, "expired") ||
+		!strings.Contains(apiErr.Message, "2/2") ||
+		apiErr.Hint == "" {
+		t.Fatalf("unexpected expired+exhausted APIError: %+v", apiErr)
+	}
+
+	// Pausing the project adds ReasonProjectPaused alongside standing reasons.
+	request[ProjectView](t, dir, "POST", "/projects/demo/pause", nil)
+	_, err = Request(t.Context(), dir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
+	apiErr = nil
+	if !errors.As(err, &apiErr) || len(apiErr.Reasons) != 3 || apiErr.Reasons[0] != ReasonProjectPaused {
+		t.Fatalf("expected paused + standing reasons, got %+v (err=%v)", apiErr, err)
+	}
+
+	// Modified standing policy returns ReasonStandingPolicyModified.
+	request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
+	currentProfile = func(_, _ string) (Profile, error) {
+		return Profile{}, &ProfileError{
+			Reason:  ReasonStandingPolicyModified,
+			Message: "standing policy no longer matches the registered SHA-256",
+			Hint:    "Re-pin standing_sha256 and re-register.",
+		}
+	}
+	_, err = Request(t.Context(), dir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
+	apiErr = nil
+	if !errors.As(err, &apiErr) || apiErr.Code != ErrCodeProfileUnavailable ||
+		len(apiErr.Reasons) != 1 || apiErr.Reasons[0] != ReasonStandingPolicyModified {
+		t.Fatalf("expected standing_policy_modified error, got %+v (err=%v)", apiErr, err)
+	}
+
+	// Re-registering an unpaused project returns ErrCodeProjectMustBePaused.
+	currentProfile = func(_, _ string) (Profile, error) {
+		return Profile{Pin: "pin-2", Mode: "mock", Allowed: true}, nil
+	}
+	_, err = Request(t.Context(), dir, "POST", "/projects", map[string]string{"id": "demo"})
+	apiErr = nil
+	if !errors.As(err, &apiErr) || apiErr.Code != ErrCodeProjectMustBePaused {
+		t.Fatalf("expected project_must_be_paused error, got %+v (err=%v)", apiErr, err)
+	}
+
+	// Missing project returns HTTP 404 with ErrCodeProjectNotFound.
+	_, err = Request(t.Context(), dir, "POST", "/projects/missing/jobs", map[string]string{"task": "Update docs"})
+	apiErr = nil
+	if !errors.As(err, &apiErr) || apiErr.Status != 404 || apiErr.Code != ErrCodeProjectNotFound {
+		t.Fatalf("expected project_not_found error, got %+v (err=%v)", apiErr, err)
+	}
+
+	// Zero jobs were queued by any rejected submission.
+	if jobs := request[[]Job](t, dir, "GET", "/projects/demo/jobs", nil); len(jobs) != 0 {
+		t.Fatalf("rejected submissions unexpectedly queued jobs: %+v", jobs)
+	}
+}

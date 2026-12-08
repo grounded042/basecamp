@@ -100,9 +100,10 @@ func (s *server) projectRead(render func(Project) any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		p, ok := s.state.Projects[r.PathValue("project")]
+		id := r.PathValue("project")
+		p, ok := s.state.Projects[id]
 		if !ok {
-			reply(w, nil, missing)
+			reply(w, nil, projectNotFoundError(id))
 			return
 		}
 		reply(w, render(p), nil)
@@ -113,24 +114,39 @@ func (s *server) jobRead(render func(Job) any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		j, ok := s.state.Jobs[r.PathValue("job")]
-		if !ok || j.Project != r.PathValue("project") {
-			reply(w, nil, missing)
+		projectID, jobID := r.PathValue("project"), r.PathValue("job")
+		j, ok := s.state.Jobs[jobID]
+		if !ok || j.Project != projectID {
+			reply(w, nil, jobNotFoundError(projectID, jobID))
 			return
 		}
 		reply(w, render(j), nil)
 	}
 }
 
-type apiError struct {
-	Error string `json:"error"`
+// APIError is a safe, structured error returned by the control HTTP API.
+// The "error" field preserves compatibility with existing machine-readable clients.
+type APIError struct {
+	Status  int      `json:"-"`
+	Message string   `json:"error"`
+	Code    string   `json:"code,omitempty"`
+	Reasons []string `json:"reasons,omitempty"`
+	Hint    string   `json:"hint,omitempty"`
+}
+
+func (e *APIError) Error() string {
+	return strings.ReplaceAll(e.Message, "\n", ": ")
 }
 
 func readRequest(w http.ResponseWriter, r *http.Request, value any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
 	d.DisallowUnknownFields()
 	if d.Decode(value) != nil || d.Decode(new(any)) != io.EOF {
-		reply(w, nil, invalid)
+		reply(w, nil, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    ErrCodeInvalidRequest,
+			Message: "invalid JSON request body",
+		})
 		return false
 	}
 	return true
@@ -140,17 +156,31 @@ func reply(w http.ResponseWriter, value any, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	if err != nil {
-		status := http.StatusInternalServerError
-		switch {
-		case errors.Is(err, invalid):
-			status = http.StatusBadRequest
-		case errors.Is(err, missing):
-			status = http.StatusNotFound
-		case errors.Is(err, conflict):
-			status = http.StatusConflict
+		var apiErr *APIError
+		if errors.As(err, &apiErr) {
+			status := apiErr.Status
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			w.WriteHeader(status)
+			value = *apiErr
+		} else {
+			status := http.StatusInternalServerError
+			code := ErrCodeStorageError
+			switch {
+			case errors.Is(err, invalid):
+				status = http.StatusBadRequest
+				code = ErrCodeInvalidRequest
+			case errors.Is(err, missing):
+				status = http.StatusNotFound
+				code = ErrCodeProjectNotFound
+			case errors.Is(err, conflict):
+				status = http.StatusConflict
+				code = ErrCodeAuthorizationDenied
+			}
+			w.WriteHeader(status)
+			value = APIError{Message: err.Error(), Code: code}
 		}
-		w.WriteHeader(status)
-		value = apiError{err.Error()}
 	}
 	_ = json.NewEncoder(w).Encode(value)
 }
@@ -193,11 +223,15 @@ func Request(ctx context.Context, dir, method, path string, input any) (json.Raw
 		return nil, errors.New("invalid control response")
 	}
 	if response.StatusCode != http.StatusOK {
-		var e apiError
-		if json.Unmarshal(b, &e) != nil || e.Error == "" {
-			return nil, fmt.Errorf("control request failed (%d)", response.StatusCode)
+		var e APIError
+		if json.Unmarshal(b, &e) != nil || e.Message == "" {
+			return nil, &APIError{
+				Status:  response.StatusCode,
+				Message: fmt.Sprintf("control request failed (%d)", response.StatusCode),
+			}
 		}
-		return nil, errors.New(strings.ReplaceAll(e.Error, "\n", ": "))
+		e.Status = response.StatusCode
+		return nil, &e
 	}
 	return b, nil
 }

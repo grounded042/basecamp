@@ -1,15 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/siwc"
 )
@@ -253,5 +261,600 @@ func TestControlDiagnosticsAndStatusRoute(t *testing.T) {
 	nixRunner := projectRunner{secretsDir: "/nix/store/basecamp-secrets"}
 	if got := nixRunner.Diagnostics().Credentials; got.SIWC != "unsafe" || got.GitHubAppKey != "unsafe" {
 		t.Fatalf("expected unsafe for /nix/store path, got %+v", got)
+	}
+}
+
+func TestControlStructuredStandingProfileDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	profiles, standing := filepath.Join(root, "profiles"), filepath.Join(root, "standing")
+	for _, dir := range []string{profiles, standing} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writePolicyAndProfile := func(project string, policy standingPolicy) (string, string) {
+		t.Helper()
+		data, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pPath := filepath.Join(standing, project+"-policy.json")
+		if err := os.WriteFile(pPath, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gData, err := json.Marshal(projectGrant{
+			Mode:   "standing",
+			Policy: pPath,
+			SHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gPath := filepath.Join(profiles, project+".json")
+		if err := os.WriteFile(gPath, gData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return pPath, gPath
+	}
+
+	// Expired AND exhausted standing policy reports both reasons simultaneously.
+	if err := reserveAttempt(standing, "a1", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := reserveAttempt(standing, "a2", 2); err != nil {
+		t.Fatal(err)
+	}
+	pPath, gPath := writePolicyAndProfile("expired-exhausted", standingPolicy{
+		Repository:        "owner/repo",
+		RepositoryID:      42,
+		TargetBranch:      "main",
+		ExpiresAt:         time.Now().Add(-2 * time.Hour),
+		MaxAttempts:       2,
+		IncludedUsageOnly: true,
+		AllowedPaths:      []string{"docs/control.md"},
+		Subscription:      siwc.Config{Model: siwc.DefaultModel},
+	})
+	r := projectRunner{dir: profiles, allowStanding: true}
+	prof, err := r.Profile("expired-exhausted", "")
+	if err != nil {
+		t.Fatalf("unexpected error inspecting expired+exhausted profile: %v", err)
+	}
+	if prof.Allowed || prof.AttemptsUsed != 2 || prof.AttemptLimit != 2 || prof.AttemptsRemaining != 0 ||
+		prof.StandingPolicy != pPath || len(prof.AllowedPaths) != 1 || prof.AllowedPaths[0] != "docs/control.md" {
+		t.Fatalf("unexpected expired+exhausted profile metadata: %+v", prof)
+	}
+	if !slices.Contains(prof.BlockedReasons, control.ReasonStandingAuthorizationExpired) ||
+		!slices.Contains(prof.BlockedReasons, control.ReasonStandingAllowanceExhausted) {
+		t.Fatalf("expected both expired and exhausted reasons, got %v", prof.BlockedReasons)
+	}
+
+	// Modified standing policy produces ReasonStandingPolicyModified.
+	origPolicy, err := os.ReadFile(pPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pPath, append(origPolicy, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = r.Profile("expired-exhausted", prof.Pin)
+	var pe *control.ProfileError
+	if !errors.As(err, &pe) || pe.Reason != control.ReasonStandingPolicyModified {
+		t.Fatalf("expected ReasonStandingPolicyModified, got %T %v", err, err)
+	}
+
+	// Missing standing policy produces ReasonStandingPolicyMissing.
+	if err := os.Remove(pPath); err != nil {
+		t.Fatal(err)
+	}
+	pe = nil
+	_, err = r.Profile("expired-exhausted", prof.Pin)
+	if !errors.As(err, &pe) || pe.Reason != control.ReasonStandingPolicyMissing {
+		t.Fatalf("expected ReasonStandingPolicyMissing, got %T %v", err, err)
+	}
+
+	// Modified profile produces ReasonProfileModified.
+	if err := os.WriteFile(gPath, []byte(`{"mode":"mock"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pe = nil
+	_, err = r.Profile("expired-exhausted", prof.Pin)
+	if !errors.As(err, &pe) || pe.Reason != control.ReasonProfileModified {
+		t.Fatalf("expected ReasonProfileModified, got %T %v", err, err)
+	}
+
+	// Missing profile produces ReasonProfileMissing.
+	pe = nil
+	_, err = r.Profile("absent", "")
+	if !errors.As(err, &pe) || pe.Reason != control.ReasonProfileMissing {
+		t.Fatalf("expected ReasonProfileMissing, got %T %v", err, err)
+	}
+}
+
+func TestResolveControlStateDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("BASECAMP_STATE", "")
+
+	// Default falls back to $HOME/.basecamp when $HOME/control does not exist.
+	dir, source := resolveControlStateDir("")
+	if dir != filepath.Join(home, ".basecamp") || !strings.Contains(source, ".basecamp") {
+		t.Fatalf("expected $HOME/.basecamp fallback, got %q (%s)", dir, source)
+	}
+
+	// Creating $HOME/control with control.sock is auto-discovered without env or flag.
+	ctrlDir := filepath.Join(home, "control")
+	if err := os.Mkdir(ctrlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shortSockDir, err := os.MkdirTemp("/tmp", "bc-home-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shortSockDir) })
+	shortCtrl := filepath.Join(shortSockDir, "control")
+	if err := os.Mkdir(shortCtrl, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: control.Socket(shortCtrl), Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	t.Setenv("HOME", shortSockDir)
+	dir, source = resolveControlStateDir("")
+	if dir != shortCtrl || source != "$HOME/control" {
+		t.Fatalf("expected $HOME/control discovery, got %q (%s)", dir, source)
+	}
+
+	// BASECAMP_STATE takes precedence over $HOME/control.
+	t.Setenv("BASECAMP_STATE", "/tmp/from-env")
+	dir, source = resolveControlStateDir("")
+	if dir != "/tmp/from-env" || source != "BASECAMP_STATE" {
+		t.Fatalf("expected BASECAMP_STATE precedence, got %q (%s)", dir, source)
+	}
+
+	// Explicit -state takes precedence over BASECAMP_STATE.
+	dir, source = resolveControlStateDir("/tmp/from-flag")
+	if dir != "/tmp/from-flag" || source != "-state" {
+		t.Fatalf("expected -state precedence, got %q (%s)", dir, source)
+	}
+}
+
+func TestParseControlClientArgs(t *testing.T) {
+	// Legacy flag placement before subcommand still works.
+	opts, pos, err := parseControlClientArgs("job", []string{"-state", "/tmp/s", "submit", "demo", "Update docs"})
+	if err != nil || opts.state != "/tmp/s" || opts.format != "auto" || len(pos) != 3 || pos[2] != "Update docs" {
+		t.Fatalf("legacy job submit args failed: opts=%+v pos=%v err=%v", opts, pos, err)
+	}
+
+	// Natural flag placement after subcommand works.
+	opts, pos, err = parseControlClientArgs("project", []string{"inspect", "demo", "-state", "/tmp/s", "-json"})
+	if err != nil || opts.state != "/tmp/s" || opts.format != "json" || len(pos) != 2 || pos[0] != "inspect" || pos[1] != "demo" {
+		t.Fatalf("trailing project inspect flags failed: opts=%+v pos=%v err=%v", opts, pos, err)
+	}
+
+	// Leading-dash task text is never misparsed as a flag.
+	opts, pos, err = parseControlClientArgs("job", []string{"submit", "-json", "demo", "- update docs/control.md"})
+	if err != nil || opts.format != "json" || len(pos) != 3 || pos[2] != "- update docs/control.md" {
+		t.Fatalf("leading-dash task text was misparsed: opts=%+v pos=%v err=%v", opts, pos, err)
+	}
+
+	// Conflicting -json and -format text is rejected.
+	if _, _, err := parseControlClientArgs("status", []string{"-json", "-format", "text"}); err == nil {
+		t.Fatal("expected error when combining -json and -format text")
+	}
+}
+
+func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
+	now := time.Date(2026, 12, 7, 18, 0, 0, 0, time.UTC)
+	expired := time.Date(2026, 12, 6, 4, 0, 0, 0, time.UTC)
+	st := control.Status{
+		Service:        "basecamp",
+		StateDir:       "/tmp/state",
+		AllowStanding:  true,
+		StandingReady:  true,
+		Credentials:    &control.CredentialStatus{SIWC: "present", GitHubAppKey: "present"},
+		Projects:       1,
+		Jobs:           2,
+		ActiveJobs:     0,
+		PendingReviews: 1,
+	}
+	pv := control.ProjectView{
+		Project: control.Project{ID: "demo"},
+		Profile: &control.Profile{
+			Mode:              "standing",
+			Repository:        "owner/repo",
+			RepositoryID:      7,
+			TargetBranch:      "main",
+			Model:             siwc.DefaultModel,
+			StandingPolicy:    "/tmp/standing/policy.json",
+			AllowedPaths:      []string{"docs/control.md"},
+			Allowed:           false,
+			ExpiresAt:         expired,
+			AttemptsUsed:      2,
+			AttemptLimit:      2,
+			AttemptsRemaining: 0,
+			BlockedReasons: []string{
+				control.ReasonStandingAuthorizationExpired,
+				control.ReasonStandingAllowanceExhausted,
+			},
+		},
+		BlockedReasons: []string{
+			control.ReasonStandingAuthorizationExpired,
+			control.ReasonStandingAllowanceExhausted,
+		},
+		Hint: "Renew standing authorization with owner approval.",
+	}
+	op := operatorCommands{routineCmd: "basecamp", adminCmd: "basecamp"}
+	var buf bytes.Buffer
+	if err := formatStatusText(&buf, st, []control.ProjectView{pv}, now, op); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		"standing mode:  enabled",
+		"siwc=present, github_app_key=present",
+		"standing ready: yes",
+		"attempts 2/2 (0 left)",
+		control.ReasonStandingAuthorizationExpired,
+		control.ReasonStandingAllowanceExhausted,
+		"Renew standing authorization",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status output missing %q:\n%s", want, out)
+		}
+	}
+
+	buf.Reset()
+	if err := formatProjectInspectText(&buf, pv, now, op); err != nil {
+		t.Fatal(err)
+	}
+	inspectOut := buf.String()
+	for _, want := range []string{"/tmp/standing/policy.json", "docs/control.md", "2/2 used (0 remaining)", "expired"} {
+		if !strings.Contains(inspectOut, want) {
+			t.Fatalf("project inspect output missing %q:\n%s", want, inspectOut)
+		}
+	}
+
+	// End-to-end daemon check with real projectRunner on an expired+exhausted grant.
+	stateDir, err := os.MkdirTemp("/tmp", "bc-cli-state-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profilesDir := filepath.Join(stateDir, "profiles")
+	standingPathDir := filepath.Join(stateDir, "standing")
+	for _, d := range []string{profilesDir, standingPathDir} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reserveAttempt(standingPathDir, "job-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	polBytes, err := json.Marshal(standingPolicy{
+		Repository:        "owner/repo",
+		RepositoryID:      7,
+		TargetBranch:      "main",
+		ExpiresAt:         time.Now().Add(-time.Hour),
+		MaxAttempts:       1,
+		IncludedUsageOnly: true,
+		AllowedPaths:      []string{"docs/control.md"},
+		Subscription:      siwc.Config{Model: siwc.DefaultModel},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polFile := filepath.Join(standingPathDir, "policy.json")
+	if err := os.WriteFile(polFile, polBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	grantBytes, err := json.Marshal(projectGrant{
+		Mode:   "standing",
+		Policy: polFile,
+		SHA256: fmt.Sprintf("%x", sha256.Sum256(polBytes)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(profilesDir, "demo.json"), grantBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- control.Serve(ctx, stateDir, projectRunner{dir: profilesDir, allowStanding: true})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := control.Request(t.Context(), stateDir, "GET", "/status", nil); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := control.Request(t.Context(), stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+		t.Fatalf("register demo: %v", err)
+	}
+	_, err = control.Request(t.Context(), stateDir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
+	formatted := describeControlError(stateDir, "-state", err, op)
+	if formatted == nil || !strings.Contains(formatted.Error(), control.ReasonStandingAuthorizationExpired) ||
+		!strings.Contains(formatted.Error(), control.ReasonStandingAllowanceExhausted) ||
+		!strings.Contains(formatted.Error(), "basecamp standing renew demo") {
+		t.Fatalf("unexpected formatted rejection error: %v", formatted)
+	}
+}
+
+func TestStandingValidationEquivalence(t *testing.T) {
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	intPtr := func(v int) *int { return &v }
+
+	expiries := []time.Time{now.Add(-time.Second), now, now.Add(time.Hour)}
+	limits := []*int{nil, intPtr(-1), intPtr(0), intPtr(60)}
+	models := []string{"", "bad model", siwc.DefaultModel}
+
+	for _, included := range []bool{false, true} {
+		for _, exp := range expiries {
+			for _, maxAtt := range []int{0, 1, 2, 100, 101} {
+				for _, maxSec := range limits {
+					for _, maxReq := range limits {
+						p := standingPolicy{
+							IncludedUsageOnly:    included,
+							ExpiresAt:            exp,
+							MaxAttempts:          maxAtt,
+							MaxTaskSeconds:       maxSec,
+							MaxInferenceRequests: maxReq,
+						}
+						usageReasons := p.usageBlockReasons(now)
+						usageErr := p.checkUsage(now)
+						if (len(usageReasons) == 0) != (usageErr == nil) {
+							t.Fatalf("usageBlockReasons/checkUsage mismatch for %+v: reasons=%v err=%v", p, usageReasons, usageErr)
+						}
+						// Verify exact legacy condition equivalence.
+						legacyUsageOK := p.IncludedUsageOnly && now.Before(p.ExpiresAt) && p.MaxAttempts >= 1 && p.MaxAttempts <= 100 &&
+							(p.MaxTaskSeconds == nil || *p.MaxTaskSeconds > 0) &&
+							(p.MaxInferenceRequests == nil || *p.MaxInferenceRequests > 0)
+						if (usageErr == nil) != legacyUsageOK {
+							t.Fatalf("checkUsage diverged from legacy rule for %+v: err=%v legacyOK=%t", p, usageErr, legacyUsageOK)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for _, allowStanding := range []bool{false, true} {
+		for _, used := range []int{0, 1, 2} {
+			for _, model := range models {
+				p := standingPolicy{
+					IncludedUsageOnly: true,
+					ExpiresAt:         now.Add(time.Hour),
+					MaxAttempts:       2,
+					Subscription:      siwc.Config{Model: model},
+				}
+				reasons := p.authorizationBlockReasons(now, used, allowStanding)
+				wantAllowed := allowStanding && p.checkUsage(now) == nil && used < p.MaxAttempts && siwc.ValidateModelSlug(model) == nil
+				if (len(reasons) == 0) != wantAllowed {
+					t.Fatalf("authorizationBlockReasons mismatch (allowStanding=%t used=%d model=%q): reasons=%v wantAllowed=%t",
+						allowStanding, used, model, reasons, wantAllowed)
+				}
+			}
+		}
+	}
+}
+
+func TestOperatorCommandGuidanceAdaptation(t *testing.T) {
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "basecamp-ctl")
+	t.Setenv("BASECAMP_SERVICE_USER", "svcuser")
+	t.Setenv("BASECAMP_SERVICE_HOME", "/tmp/svc-home")
+	t.Setenv("BASECAMP_ADMIN_BIN", "/run/current-system/sw/bin/basecamp")
+
+	op := detectOperatorCommands("", "/tmp/svc-home/control", "BASECAMP_STATE")
+	wantAdminPrefix := "sudo -u svcuser -- /usr/bin/env -i HOME=/tmp/svc-home USER=svcuser LOGNAME=svcuser SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin BASECAMP_STATE=/tmp/svc-home/control /run/current-system/sw/bin/basecamp"
+
+	var buf bytes.Buffer
+	j := control.Job{ID: "0123456789abcdef01234567", Project: "demo", Status: control.Queued, Repository: "owner/repo", PublishBranch: "basecamp/0123456789abcdef01234567", Created: time.Now().UTC()}
+	if err := formatJobSubmittedText(&buf, j, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job watch demo 0123456789abcdef01234567") {
+		t.Fatalf("expected basecamp-ctl watch command:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := formatJobInspectText(&buf, j, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job logs demo 0123456789abcdef01234567") {
+		t.Fatalf("expected basecamp-ctl logs command:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	j.Review = &control.Review{Kind: "draft", URL: "https://github.com/owner/repo/pull/1"}
+	if err := formatReviewsText(&buf, "demo", []control.Job{j}, op); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "basecamp-ctl job ack <project> <job-id>") {
+		t.Fatalf("expected basecamp-ctl ack command:\n%s", buf.String())
+	}
+
+	apiErr := &control.APIError{
+		Status:  409,
+		Code:    control.ErrCodeAuthorizationDenied,
+		Message: "task submission denied",
+		Reasons: []string{control.ReasonStandingAuthorizationExpired, control.ReasonStandingAllowanceExhausted},
+		Hint:    "Renew standing authorization with owner approval (for example 'basecamp standing renew demo -extend 24h -add-attempts 2', preserving cumulative attempt accounting). Resume the project with 'basecamp project resume demo' once ready.",
+	}
+	errOut := describeControlError("/tmp/svc-home/control", "BASECAMP_STATE", apiErr, op).Error()
+	if !strings.Contains(errOut, wantAdminPrefix+" standing renew demo -extend 24h -add-attempts 2") {
+		t.Fatalf("expected full dedicated-account standing renew command:\n%s", errOut)
+	}
+	if !strings.Contains(errOut, "'basecamp-ctl project resume demo'") {
+		t.Fatalf("expected basecamp-ctl routine resume command:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "$state") || strings.Contains(errOut, "as_service") {
+		t.Fatalf("remediation hint must not assume shell variables or aliases:\n%s", errOut)
+	}
+
+	// Explicit -state without wrapper propagates -state to routine/standing commands, never subscription.
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "")
+	t.Setenv("BASECAMP_SERVICE_USER", "")
+	t.Setenv("BASECAMP_SERVICE_HOME", "")
+	t.Setenv("BASECAMP_ADMIN_BIN", "")
+	localOp := detectOperatorCommands("/tmp/local-state", "/tmp/local-state", "-state")
+	if got := localOp.routine("job", "watch", "demo", "abc"); got != "basecamp job -state /tmp/local-state watch demo abc" {
+		t.Fatalf("unexpected local routine command: %q", got)
+	}
+	if got := localOp.admin("standing", "renew", "demo"); got != "basecamp standing -state /tmp/local-state renew demo" {
+		t.Fatalf("unexpected local standing command: %q", got)
+	}
+	if got := localOp.admin("subscription", "-policy", "/tmp/p.json", "models"); got != "basecamp subscription -policy /tmp/p.json models" {
+		t.Fatalf("subscription command must not inject -state: %q", got)
+	}
+
+	// Unsafe shell metacharacters in env vars are ignored safely.
+	t.Setenv("BASECAMP_OPERATOR_COMMAND", "bad;cmd")
+	t.Setenv("BASECAMP_SERVICE_USER", "bad user")
+	if safeOp := detectOperatorCommands("", "/tmp/s", "BASECAMP_STATE"); safeOp.routineCmd != "basecamp" || safeOp.adminCmd != "basecamp" {
+		t.Fatalf("unsafe env vars were accepted: %+v", safeOp)
+	}
+}
+
+func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
+	scriptBin, err := exec.LookPath("script")
+	if err != nil {
+		t.Skip("script binary unavailable for PTY test")
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("go binary unavailable for wrapper build test")
+	}
+
+	tmpDir, err := os.MkdirTemp("/tmp", "bc-wrap-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(tmpDir, "control")
+	profilesDir := filepath.Join(stateDir, "profiles")
+	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(profilesDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	binPath := filepath.Join(tmpDir, "basecamp")
+	buildCmd := exec.CommandContext(t.Context(), goBin, "build", "-o", binPath, ".")
+	buildCmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build basecamp binary: %v\n%s", err, out)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- control.Serve(ctx, stateDir, projectRunner{dir: profilesDir, allowStanding: false})
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := control.Request(t.Context(), stateDir, "GET", "/status", nil); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Exercise the exact wrapper script structure from nix/darwin-basecamp.nix using
+	// the current UID (exercising the direct exec /usr/bin/env -i branch without sudo).
+	wrapperPath := filepath.Join(tmpDir, "basecamp-ctl")
+	wrapper := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$#" -eq 0 ]; then exit 2; fi
+case "$1" in
+  status|project|job|reviews) ;;
+  *) printf 'basecamp-ctl: unsupported subcommand "%%s"\n' "$1" >&2; exit 2 ;;
+esac
+if [ "$(/usr/bin/id -u)" -eq %d ]; then
+  exec /usr/bin/env -i \
+    HOME=%s USER=testuser LOGNAME=testuser \
+    SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+    BASECAMP_STATE=%s \
+    BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
+    BASECAMP_SERVICE_USER=testuser \
+    BASECAMP_SERVICE_HOME=%s \
+    BASECAMP_ADMIN_BIN=%s \
+    %s "$@"
+fi
+exit 99
+`, os.Geteuid(), tmpDir, stateDir, tmpDir, binPath, binPath)
+	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Piped stdout emits valid machine-readable JSON.
+	pipeOut, err := exec.CommandContext(t.Context(), wrapperPath, "status").Output()
+	if err != nil {
+		t.Fatalf("piped wrapper status failed: %v", err)
+	}
+	var st control.Status
+	if err := json.Unmarshal(pipeOut, &st); err != nil || st.Service != "basecamp" || st.StateDir != stateDir {
+		t.Fatalf("expected valid JSON on piped stdout, got %q (err=%v)", pipeOut, err)
+	}
+
+	// 2. Unsupported subcommand (e.g. standing) is rejected with exit code 2.
+	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "renew", "demo").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
+		t.Fatalf("expected wrapper to reject standing subcommand, got err=%v out=%q", err, out)
+	}
+
+	// 3. Real PTY stdout defaults to concise human-readable text.
+	runPTY := func(args ...string) string {
+		t.Helper()
+		var cmd *exec.Cmd
+		if runtime.GOOS == "darwin" {
+			cmdArgs := append([]string{"-q", "/dev/null", wrapperPath}, args...)
+			cmd = exec.CommandContext(t.Context(), scriptBin, cmdArgs...)
+		} else {
+			quoted := wrapperPath + " " + strings.Join(args, " ")
+			cmd = exec.CommandContext(t.Context(), scriptBin, "-qec", quoted, "/dev/null")
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("PTY wrapper %v failed: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	ptyText := runPTY("status")
+	if !strings.Contains(ptyText, "Basecamp status") || !strings.Contains(ptyText, "standing mode:  disabled") {
+		t.Fatalf("expected human-readable status on real PTY, got:\n%s", ptyText)
+	}
+
+	// 4. Explicit -json on a real PTY emits valid JSON.
+	ptyJSON := strings.TrimSpace(runPTY("status", "-json"))
+	// Strip any carriage returns inserted by PTY line discipline.
+	ptyJSON = strings.ReplaceAll(ptyJSON, "\r\n", "\n")
+	if start := strings.IndexByte(ptyJSON, '{'); start >= 0 {
+		ptyJSON = ptyJSON[start:]
+	}
+	var ptyStatus control.Status
+	if err := json.Unmarshal([]byte(ptyJSON), &ptyStatus); err != nil || ptyStatus.Service != "basecamp" {
+		t.Fatalf("expected valid JSON with -json on real PTY, got %q (err=%v)", ptyJSON, err)
 	}
 }

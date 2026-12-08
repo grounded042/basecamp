@@ -38,17 +38,21 @@ state=/tmp/bc-control.REPLACE
 "$basecamp" job -state "$state" submit demo 'Check the project workflow'
 ```
 
-Copy the returned job ID into `job`. `watch` prints progress as it arrives and ends when the job reaches a terminal state. Other commands return JSON. The mock does local bookkeeping, waits briefly so it can be canceled, and creates a clearly labeled mock review. It uses zero inference requests and starts no VM or child process.
+Copy the returned job ID into `job`. `watch` prints progress as it arrives and ends when the job reaches a terminal state. In an interactive terminal, control commands default to concise, secret-free human-readable output; when piped or passed `-json` (`-format json`), they emit indented JSON for scripts and integrations. State directory resolution checks `-state`, then `BASECAMP_STATE`, then `$HOME/control` (when a service socket or control directory exists there), and finally `$HOME/.basecamp`. Flags (`-state`, `-json`, `-format`) may appear before or after subcommands (task text in `job submit` is never parsed as flags). The mock does local bookkeeping, waits briefly so it can be canceled, and creates a clearly labeled mock review. It uses zero inference requests and starts no VM or child process.
 
 ```sh
+export BASECAMP_STATE="$state"
 job=REPLACE_WITH_RETURNED_ID
-"$basecamp" job -state "$state" watch demo "$job"
-"$basecamp" job -state "$state" logs demo "$job"
-"$basecamp" project -state "$state" reviews demo
-"$basecamp" job -state "$state" ack demo "$job"
-"$basecamp" project -state "$state" pause demo
-"$basecamp" project -state "$state" resume demo
+"$basecamp" job watch demo "$job"
+"$basecamp" job logs demo "$job"
+"$basecamp" project reviews demo
+"$basecamp" reviews
+"$basecamp" job ack demo "$job"
+"$basecamp" project pause demo
+"$basecamp" project resume demo
 ```
+
+Acknowledging a review in Basecamp (`basecamp job ack <project> <job-id>`) updates only Basecamp's local inbox and leaves GitHub review state unchanged. Rejected submissions and blocked projects return structured error codes, allowlisted reason lists (for example distinguishing `standing_authorization_expired`, `standing_allowance_exhausted`, `project_paused`, `profile_modified`, `standing_policy_modified`, and missing/unsafe files), and concise remediation hints instead of generic state errors. See [Local Operator Experience](operator-experience.md) for the complete CLI and renewal workflow.
 
 Submit another task and use `job -state "$state" cancel demo "$job"` with the new ID to request cancellation. Pause holds queued work and refuses new submissions. A running job continues until it finishes or is canceled. Press Ctrl+C in the daemon terminal for a graceful stop. Start it again at the same path to inspect the saved projects, logs, and job status.
 
@@ -57,7 +61,7 @@ Submit another task and use `job -state "$state" cancel demo "$job"` with the ne
 - `control.sock` uses mode `0600` inside the owner-only state directory. One daemon holds an exclusive lock on that directory. The HTTP JSON API listens on that Unix socket. Rex and standalone CLI calls use the same owner identity. Keep the socket on the Mac and outside worker VMs and forwarded Rex sockets.
 - The daemon persists a versioned JSON snapshot by syncing and atomically replacing the state file. The snapshot holds project registrations, queued and finished jobs, bounded lifecycle events, and local review acknowledgements. History is capped at 1,024 jobs, with up to 64 projects and 32 active or queued jobs. The service dispatches one job at a time. Control events omit raw subprocess output, patches, and credentials. Task text is stored with its job, so use tasks that contain no secrets.
 - A restart preserves queued jobs. An in-flight job is marked interrupted and its project is paused. Check for a leftover Tart worker or draft branch after a hard stop before resuming. Interrupted jobs are never replayed automatically. Cancellation may arrive after the publisher created a branch or draft. Any confirmed draft receipt remains in the inbox for reconciliation.
-- Registration requires an owner-written `profiles/<project>.json`. The daemon pins that file at registration. To change a profile, pause its project, clear pending jobs, edit the owner-private file, register again, and resume. The socket can register an existing grant. It cannot write a project profile, set an execution mode, or change the daemon's startup policy.
+- Registration requires an owner-written `profiles/<project>.json`. The daemon pins that file at registration. To change a profile, pause its project, clear pending jobs, edit the owner-private file, register again, and resume. The socket can register an existing grant. It cannot write a project profile, set an execution mode, or change the daemon's startup policy. For routine standing expiry or attempt-allowance renewals without manual JSON editing or digest calculation, run the separate local administrative command `basecamp standing inspect <project>` / `basecamp standing renew <project> [-extend DURATION | -expires RFC3339] [-add-attempts N] [-dry-run]` in the service account context (requires interactive owner confirmation, preserves cumulative `attempt-*` accounting and policy scope, leaves registered projects paused after re-registration pending explicit owner `project resume`, and never runs over `control.sock`).
 - The inbox records draft receipts returned by the enrolled publisher and pending mock reviews. `ack` records local acknowledgement. GitHub continues to own review, CI, and merge state.
 
 ### Standing execution
@@ -80,7 +84,7 @@ The daemon job ID carries through to the immutable `task-<job-id>.json` trusted 
 
 ## Opt-in nix-darwin service
 
-For the dedicated non-admin `basecamp` system service (recommended production path), import `basecamp.darwinModules.default` and configure `services.basecamp` as documented in [the dedicated service runbook](service-environment.md#production-nix-darwin-module-darwinmodulesdefault) and [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix). That module runs `basecamp serve -state /private/var/db/basecamp/control -secrets /private/var/db/basecamp/secrets` under system LaunchDaemon `org.basecamp.daemon` (UID/GID `5500`), starts cleanly without enrolled credentials, and exposes read-only status diagnostics through `basecamp status -state /private/var/db/basecamp/control`.
+For the dedicated non-admin `basecamp` system service (recommended production path), import `basecamp.darwinModules.default` and configure `services.basecamp` as documented in [the dedicated service runbook](service-environment.md#production-nix-darwin-module-darwinmodulesdefault) and [examples/nix-darwin/flake.nix](../examples/nix-darwin/flake.nix). That module runs `basecamp serve -state /private/var/db/basecamp/control -secrets /private/var/db/basecamp/secrets` under system LaunchDaemon `org.basecamp.daemon` (UID/GID `5500`), starts cleanly without enrolled credentials, installs an unprivileged routine operator wrapper `basecamp-ctl` (restricted to `status`, `project`, `job`, and `reviews` over standard interactive `sudo` with a scrubbed environment), and exposes read-only status diagnostics through `basecamp-ctl status` (or `basecamp status -state /private/var/db/basecamp/control` in the `basecamp` account context).
 
 The legacy personal LaunchAgent below describes the earlier deployed pilot path (`basecamp.darwinModules.control`). Import `basecamp.darwinModules.control` into the owner's configuration only if maintaining that personal LaunchAgent. The user LaunchAgent runs as the nix-darwin primary user. It starts in that user's login session and uses the same local CLI and owner-private state directory. Confirm `system.primaryUser` and the state path before activating an owner-reviewed host configuration. [nix-darwin LaunchAgent options](https://nix-darwin.github.io/nix-darwin/manual/#opt-launchd.user.agents)
 

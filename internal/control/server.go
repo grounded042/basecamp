@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -187,33 +188,76 @@ func (s *server) status() Status {
 
 func (s *server) view(p Project) ProjectView {
 	v := ProjectView{Project: p}
+	var reasons []string
+	var customHint string
+	if p.Paused {
+		reasons = append(reasons, ReasonProjectPaused)
+	}
 	profile, err := s.runner.Profile(p.ID, p.Pin)
 	if err != nil {
 		v.Blocked = err.Error()
+		var pe *ProfileError
+		if errors.As(err, &pe) && pe.Reason != "" {
+			reasons = appendReason(reasons, pe.Reason)
+			customHint = pe.Hint
+		} else {
+			reasons = appendReason(reasons, ErrCodeProfileUnavailable)
+		}
 	} else {
 		v.Profile = &profile
+		for _, r := range profile.BlockedReasons {
+			reasons = appendReason(reasons, r)
+		}
+		if !profile.Allowed && len(profile.BlockedReasons) == 0 {
+			reasons = appendReason(reasons, ErrCodeAuthorizationDenied)
+		}
+	}
+	v.BlockedReasons = reasons
+	if len(reasons) > 0 {
+		v.Hint = remediationHint(p.ID, reasons, customHint)
 	}
 	return v
 }
 
 func (s *server) register(id string) (ProjectView, error) {
 	if !ValidID(id) {
-		return ProjectView{}, invalid
+		return ProjectView{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    ErrCodeInvalidRequest,
+			Message: "invalid project ID (use lowercase letters, digits, and internal hyphens)",
+		}
 	}
 	profile, err := s.runner.Profile(id, "")
 	if err != nil {
-		return ProjectView{}, errors.Join(conflict, err)
+		return ProjectView{}, profileAPIError(id, err)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, exists := s.state.Projects[id]
 	if exists {
-		if !p.Paused || slices.ContainsFunc(s.jobList(id), func(j Job) bool { return active(j.Status) }) {
-			return ProjectView{}, conflict
+		if !p.Paused {
+			return ProjectView{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    ErrCodeProjectMustBePaused,
+				Message: fmt.Sprintf("project %q must be paused before re-registering its profile", id),
+				Hint:    fmt.Sprintf("Pause the project with 'basecamp project pause %s', register again, and then resume.", id),
+			}
+		}
+		if slices.ContainsFunc(s.jobList(id), func(j Job) bool { return active(j.Status) }) {
+			return ProjectView{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    ErrCodeProjectHasActiveJob,
+				Message: fmt.Sprintf("project %q still has active or queued jobs and cannot be re-registered", id),
+				Hint:    fmt.Sprintf("Wait for active jobs on %q to finish or cancel them with 'basecamp job cancel %s <job-id>' before re-registering.", id, id),
+			}
 		}
 	} else {
 		if len(s.state.Projects) >= maxProjects {
-			return ProjectView{}, conflict
+			return ProjectView{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    ErrCodeProjectLimitReached,
+				Message: fmt.Sprintf("project limit reached (%d projects)", maxProjects),
+			}
 		}
 		p = Project{ID: id, Created: now()}
 	}
@@ -221,7 +265,10 @@ func (s *server) register(id string) (ProjectView, error) {
 	next := s.state
 	next.Projects = maps.Clone(next.Projects)
 	next.Projects[id] = p
-	return ProjectView{Project: p, Profile: &profile}, s.commit(next)
+	if err := s.commit(next); err != nil {
+		return ProjectView{}, err
+	}
+	return s.view(p), nil
 }
 
 func (s *server) pause(id string, paused bool) (ProjectView, error) {
@@ -229,7 +276,7 @@ func (s *server) pause(id string, paused bool) (ProjectView, error) {
 	defer s.mu.Unlock()
 	p, ok := s.state.Projects[id]
 	if !ok {
-		return ProjectView{}, missing
+		return ProjectView{}, projectNotFoundError(id)
 	}
 	p.Paused = paused
 	next := s.state
@@ -244,16 +291,24 @@ func (s *server) pause(id string, paused bool) (ProjectView, error) {
 
 func (s *server) submit(id, task string) (Job, error) {
 	if len(task) > 4096 || diskio.ValidateTask(task) != nil {
-		return Job{}, invalid
+		return Job{}, &APIError{
+			Status:  http.StatusBadRequest,
+			Code:    ErrCodeInvalidRequest,
+			Message: "invalid task text (expected non-empty UTF-8 up to 4096 bytes without control characters)",
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.state.Projects[id]
 	if !ok {
-		return Job{}, missing
+		return Job{}, projectNotFoundError(id)
 	}
-	if p.Paused || len(s.state.Jobs) >= maxJobs {
-		return Job{}, conflict
+	if len(s.state.Jobs) >= maxJobs {
+		return Job{}, &APIError{
+			Status:  http.StatusConflict,
+			Code:    ErrCodeJobHistoryFull,
+			Message: fmt.Sprintf("persisted job history limit reached (%d jobs)", maxJobs),
+		}
 	}
 	pending := 0
 	for _, job := range s.state.Jobs {
@@ -262,11 +317,16 @@ func (s *server) submit(id, task string) (Job, error) {
 		}
 	}
 	if pending >= maxPending {
-		return Job{}, conflict
+		return Job{}, &APIError{
+			Status:  http.StatusConflict,
+			Code:    ErrCodeQueueFull,
+			Message: fmt.Sprintf("active/queued job limit reached (%d jobs)", maxPending),
+			Hint:    "Wait for queued jobs to finish or cancel an active job before submitting another.",
+		}
 	}
 	profile, err := s.runner.Profile(id, p.Pin)
-	if err != nil || !profile.Allowed {
-		return Job{}, errors.Join(conflict, err)
+	if p.Paused || err != nil || !profile.Allowed {
+		return Job{}, submitDeniedError(id, p.Paused, profile, err)
 	}
 	var nonce [12]byte
 	rand.Read(nonce[:])
@@ -292,7 +352,7 @@ func (s *server) cancel(id, jobID string) (Job, error) {
 	defer s.mu.Unlock()
 	j, ok := s.state.Jobs[jobID]
 	if !ok || j.Project != id {
-		return Job{}, missing
+		return Job{}, jobNotFoundError(id, jobID)
 	}
 	switch j.Status {
 	case Queued:
@@ -304,7 +364,11 @@ func (s *server) cancel(id, jobID string) (Job, error) {
 	case Canceling:
 		return j, nil
 	default:
-		return Job{}, conflict
+		return Job{}, &APIError{
+			Status:  http.StatusConflict,
+			Code:    ErrCodeJobNotCancelable,
+			Message: fmt.Sprintf("job %q is already %s and cannot be canceled", jobID, j.Status),
+		}
 	}
 	if err := s.setJob(j); err != nil {
 		return Job{}, err
@@ -319,8 +383,15 @@ func (s *server) acknowledge(id, jobID string) (Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	j, ok := s.state.Jobs[jobID]
-	if !ok || j.Project != id || j.Review == nil {
-		return Job{}, missing
+	if !ok || j.Project != id {
+		return Job{}, jobNotFoundError(id, jobID)
+	}
+	if j.Review == nil {
+		return Job{}, &APIError{
+			Status:  http.StatusNotFound,
+			Code:    ErrCodeReviewNotFound,
+			Message: fmt.Sprintf("job %q has no review receipt to acknowledge", jobID),
+		}
 	}
 	if j.Review.Acknowledged.IsZero() {
 		review := *j.Review
@@ -528,3 +599,173 @@ func addEvent(j *Job, message string) {
 }
 
 func now() time.Time { return time.Now().UTC() }
+
+func appendReason(reasons []string, reason string) []string {
+	if reason == "" || slices.Contains(reasons, reason) {
+		return reasons
+	}
+	return append(reasons, reason)
+}
+
+func projectNotFoundError(id string) *APIError {
+	return &APIError{
+		Status:  http.StatusNotFound,
+		Code:    ErrCodeProjectNotFound,
+		Message: fmt.Sprintf("project %q is not registered", id),
+		Hint:    fmt.Sprintf("List registered projects with 'basecamp project list' or register %q with 'basecamp project register %s'.", id, id),
+	}
+}
+
+func jobNotFoundError(projectID, jobID string) *APIError {
+	return &APIError{
+		Status:  http.StatusNotFound,
+		Code:    ErrCodeJobNotFound,
+		Message: fmt.Sprintf("job %q was not found in project %q", jobID, projectID),
+		Hint:    fmt.Sprintf("List project jobs with 'basecamp project jobs %s'.", projectID),
+	}
+}
+
+func profileAPIError(id string, err error) *APIError {
+	var pe *ProfileError
+	if errors.As(err, &pe) {
+		reasons := []string{}
+		if pe.Reason != "" {
+			reasons = append(reasons, pe.Reason)
+		}
+		return &APIError{
+			Status:  http.StatusConflict,
+			Code:    ErrCodeProfileUnavailable,
+			Message: pe.Message,
+			Reasons: reasons,
+			Hint:    remediationHint(id, reasons, pe.Hint),
+		}
+	}
+	return &APIError{
+		Status:  http.StatusConflict,
+		Code:    ErrCodeProfileUnavailable,
+		Message: err.Error(),
+		Reasons: []string{ErrCodeProfileUnavailable},
+		Hint:    fmt.Sprintf("Inspect project %q with 'basecamp project inspect %s'.", id, id),
+	}
+}
+
+func submitDeniedError(id string, paused bool, profile Profile, profileErr error) *APIError {
+	var reasons []string
+	var details []string
+	var customHint string
+	if paused {
+		reasons = appendReason(reasons, ReasonProjectPaused)
+		details = append(details, "project is paused")
+	}
+	if profileErr != nil {
+		var pe *ProfileError
+		if errors.As(profileErr, &pe) && pe.Reason != "" {
+			reasons = appendReason(reasons, pe.Reason)
+			details = append(details, pe.Message)
+			customHint = pe.Hint
+		} else {
+			reasons = appendReason(reasons, ErrCodeProfileUnavailable)
+			details = append(details, profileErr.Error())
+		}
+	} else if !profile.Allowed {
+		if len(profile.BlockedReasons) == 0 {
+			reasons = appendReason(reasons, ErrCodeAuthorizationDenied)
+			details = append(details, "standing authorization is not currently permitted")
+		} else {
+			for _, r := range profile.BlockedReasons {
+				reasons = appendReason(reasons, r)
+				details = append(details, describeProfileReason(r, profile))
+			}
+		}
+	}
+	code := ErrCodeAuthorizationDenied
+	if len(reasons) == 1 && reasons[0] == ReasonProjectPaused {
+		code = ErrCodeProjectPaused
+	} else if profileErr != nil {
+		code = ErrCodeProfileUnavailable
+	}
+	return &APIError{
+		Status:  http.StatusConflict,
+		Code:    code,
+		Message: fmt.Sprintf("task submission denied for project %q: %s", id, strings.Join(details, "; ")),
+		Reasons: reasons,
+		Hint:    remediationHint(id, reasons, customHint),
+	}
+}
+
+func describeProfileReason(reason string, p Profile) string {
+	switch reason {
+	case ReasonStandingExecutionDisabled:
+		return "standing execution is disabled on the daemon"
+	case ReasonStandingAuthorizationExpired:
+		if !p.ExpiresAt.IsZero() {
+			return fmt.Sprintf("standing authorization expired at %s", p.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+		return "standing authorization has expired"
+	case ReasonStandingAllowanceExhausted:
+		return fmt.Sprintf("standing attempt allowance is exhausted (%d/%d attempts used)", p.AttemptsUsed, p.AttemptLimit)
+	case ReasonStandingIncludedUsageRequired:
+		return "standing policy must attest included_usage_only: true"
+	case ReasonStandingAttemptLimitInvalid:
+		return fmt.Sprintf("standing policy max_attempts (%d) must be between 1 and 100", p.AttemptLimit)
+	case ReasonStandingLimitsInvalid:
+		return "standing policy optional limits must be positive integers when set"
+	case ReasonStandingModelMissing:
+		return "standing policy has no subscription.model configured"
+	case ReasonStandingModelInvalid:
+		return "standing policy subscription.model is invalid"
+	default:
+		return reason
+	}
+}
+
+func remediationHint(id string, reasons []string, customHint string) string {
+	var hints []string
+	addHint := func(h string) {
+		if h != "" && !slices.Contains(hints, h) {
+			hints = append(hints, h)
+		}
+	}
+	has := func(r string) bool { return slices.Contains(reasons, r) }
+
+	expired := has(ReasonStandingAuthorizationExpired)
+	exhausted := has(ReasonStandingAllowanceExhausted)
+	switch {
+	case expired && exhausted:
+		addHint(fmt.Sprintf("Renew standing authorization with owner approval (for example 'basecamp standing renew %s -extend 24h -add-attempts 2', preserving cumulative attempt accounting).", id))
+	case expired:
+		addHint(fmt.Sprintf("Renew standing authorization expiry with owner approval (for example 'basecamp standing renew %s -extend 24h').", id))
+	case exhausted:
+		addHint(fmt.Sprintf("Extend standing attempt allowance with owner approval (for example 'basecamp standing renew %s -add-attempts 2', preserving cumulative attempt accounting).", id))
+	}
+	if has(ReasonStandingExecutionDisabled) {
+		addHint("Enable standing execution on the daemon (-allow-standing or services.basecamp.allowStanding = true) with owner approval.")
+	}
+	if has(ReasonProfileModified) {
+		addHint(fmt.Sprintf("Verify profile changes, then run 'basecamp project pause %s', 'basecamp project register %s', and 'basecamp project resume %s'.", id, id, id))
+	}
+	if has(ReasonStandingPolicyModified) {
+		addHint(fmt.Sprintf("Verify standing policy changes, update standing_sha256 in the project profile (or run 'basecamp standing inspect %s'), then pause, re-register, and resume.", id))
+	}
+	if has(ReasonProfileMissing) || has(ReasonStandingPolicyMissing) || has(ReasonProfileDirUnsafe) || has(ReasonProfileUnsafe) ||
+		has(ReasonStandingDirUnsafe) || has(ReasonStandingPolicyUnsafe) || has(ReasonProfileInvalid) || has(ReasonStandingPolicyInvalid) ||
+		has(ReasonStandingLedgerUnavailable) {
+		addHint(customHint)
+	}
+	if has(ReasonStandingModelMissing) || has(ReasonStandingModelInvalid) {
+		addHint("Inspect listed models with 'basecamp subscription -policy <policy.json> models', set subscription.model, re-pin the profile, and re-register.")
+	}
+	if has(ReasonStandingIncludedUsageRequired) || has(ReasonStandingAttemptLimitInvalid) || has(ReasonStandingLimitsInvalid) {
+		addHint("Fix the standing policy fields, re-pin its SHA-256 in the project profile, pause, re-register, and resume.")
+	}
+	if has(ReasonProjectPaused) {
+		addHint(fmt.Sprintf("Resume the project with 'basecamp project resume %s' once ready.", id))
+	}
+	if len(hints) == 0 {
+		addHint(customHint)
+	}
+	if len(hints) == 0 {
+		addHint(fmt.Sprintf("Inspect authorization state with 'basecamp project inspect %s'.", id))
+	}
+	return strings.Join(hints, " ")
+}
