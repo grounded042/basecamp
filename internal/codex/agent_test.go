@@ -134,7 +134,7 @@ func TestExecutorReadinessFailureIsRecorded(t *testing.T) {
 	}
 }
 
-func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage), onInterrupt func()) (*rpc, func()) {
+func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage), onInterrupt func(), honorSandbox ...bool) (*rpc, func()) {
 	t.Helper()
 	childRead, hostWrite, err := os.Pipe()
 	if err != nil {
@@ -171,13 +171,20 @@ func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage
 			case "environment/info":
 				reply(map[string]any{"cwd": "file://" + remotewire.Workspace})
 			case "thread/start":
-				reply(map[string]any{
+				selected := map[string]any{
 					"cwd":                   remotewire.Workspace,
 					"runtimeWorkspaceRoots": []string{remotewire.Workspace},
 					"model":                 "gpt-6.2-sol",
 					"modelProvider":         subscriptionProvider,
 					"thread":                map[string]string{"id": "thr_1"},
-				})
+				}
+				var params map[string]any
+				if len(honorSandbox) > 0 && honorSandbox[0] && json.Unmarshal(req.Params, &params) == nil &&
+					params["sandbox"] == "read-only" && params["approvalPolicy"] == "never" {
+					selected["sandbox"] = map[string]string{"type": "readOnly"}
+					selected["approvalPolicy"] = "never"
+				}
+				reply(selected)
 			case "environment/status":
 				var p struct {
 					EnvironmentID string `json:"environmentId"`

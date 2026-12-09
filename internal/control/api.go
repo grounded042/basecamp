@@ -72,7 +72,17 @@ func (s *server) routes() http.Handler {
 		if !readRequest(w, r, &input) {
 			return
 		}
-		j, err := s.submit(r.PathValue("project"), input.Task)
+		j, err := s.submit(r.PathValue("project"), input.Task, nil)
+		reply(w, j, err)
+	})
+	mux.HandleFunc("POST /v1/projects/{project}/jobs/{job}/review", func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Criteria string `json:"criteria"`
+		}
+		if !readRequest(w, r, &input) {
+			return
+		}
+		j, err := s.submit(r.PathValue("project"), "", &ReviewRequest{OriginalJob: r.PathValue("job"), Criteria: input.Criteria})
 		reply(w, j, err)
 	})
 	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}", s.jobRead(func(j Job) any { return j }))
@@ -115,12 +125,23 @@ func (s *server) projectRead(render func(Project) any) http.HandlerFunc {
 func (s *server) jobRead(render func(Job) any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		projectID, jobID := r.PathValue("project"), r.PathValue("job")
 		j, ok := s.state.Jobs[jobID]
+		s.mu.Unlock()
 		if !ok || j.Project != projectID {
 			reply(w, nil, jobNotFoundError(projectID, jobID))
 			return
+		}
+		if j.Review != nil && j.Review.Report != nil {
+			review, report := *j.Review, *j.Review.Report
+			report.Freshness = "unknown"
+			if checker, ok := s.runner.(interface {
+				ReviewFreshness(context.Context, Job) string
+			}); ok {
+				report.Freshness = checker.ReviewFreshness(r.Context(), j)
+			}
+			review.Report = &report
+			j.Review = &review
 		}
 		reply(w, render(j), nil)
 	}

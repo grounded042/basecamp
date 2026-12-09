@@ -77,7 +77,54 @@ func readTree(ctx context.Context, git, dir, revision string) (job.Source, error
 	return result, nil
 }
 
+// ReadReviewTrees exports the checked-out head plus additional comparison
+// trees, without transferring history, refs or Git configuration.
+func ReadReviewTrees(ctx context.Context, git, dir, head string, comparisons ...string) (job.Source, []string, error) {
+	source, err := ReadCommit(ctx, git, dir, head)
+	if err != nil {
+		return job.Source{}, nil, err
+	}
+	trees := make([]string, 0, len(comparisons))
+	for _, commit := range comparisons {
+		comparison, err := ReadCommit(ctx, git, dir, commit)
+		if err != nil {
+			return job.Source{}, nil, err
+		}
+		trees = append(trees, comparison.Tree)
+	}
+	roots := append([]string{source.Tree}, trees...)
+	source.Stream = func(ctx context.Context, out io.Writer) error {
+		return streamTrees(ctx, git, dir, out, roots...)
+	}
+	return source, trees, nil
+}
+
 func streamTree(ctx context.Context, git, dir, tree string, out io.Writer) error {
+	return streamTrees(ctx, git, dir, out, tree)
+}
+
+func streamTrees(ctx context.Context, git, dir string, out io.Writer, trees ...string) error {
+	ids, feed := io.Pipe()
+	defer ids.Close()
+	listed := make(chan error, 1)
+	go func() {
+		var err error
+		for _, tree := range trees {
+			if err = writeTreeIDs(ctx, git, dir, tree, feed); err != nil {
+				break
+			}
+		}
+		feed.CloseWithError(err)
+		listed <- err
+	}()
+	cmd := Command(ctx, git, dir, "pack-objects", "--stdout", "--threads=1", "--window=0", "--no-reuse-delta")
+	cmd.Stdin, cmd.Stdout = ids, out
+	packErr := cmd.Run()
+	ids.Close()
+	return errors.Join(gitError(ctx, "list committed Git objects", <-listed), gitError(ctx, "pack committed source", packErr))
+}
+
+func writeTreeIDs(ctx context.Context, git, dir, tree string, out io.Writer) error {
 	list := Command(ctx, git, dir, "ls-tree", "-rtz", "--full-tree", "--format=%(objectmode) %(objectname)", tree)
 	entries, err := list.StdoutPipe()
 	if err != nil {
@@ -87,25 +134,11 @@ func streamTree(ctx context.Context, git, dir, tree string, out io.Writer) error
 	if err := list.Start(); err != nil {
 		return err
 	}
-	// Feed only the selected tree objects to pack-objects. Git walks no
-	// history and the pipe applies backpressure to the tree listing.
-	ids, feed := io.Pipe()
-	defer ids.Close()
-	listed := make(chan error, 1)
-	go func() {
-		err := listTreeIDs(feed, entries, tree)
-		feed.CloseWithError(err)
-		if err != nil {
-			entries.Close()
-		}
-		listed <- errors.Join(err, list.Wait())
-	}()
-	cmd := Command(ctx, git, dir, "pack-objects", "--stdout", "--threads=1", "--window=0", "--no-reuse-delta")
-	cmd.Stdin, cmd.Stdout = ids, out
-	packErr := cmd.Run()
-	ids.Close()
-	entries.Close()
-	return errors.Join(gitError(ctx, "list committed Git objects", <-listed), gitError(ctx, "pack committed source", packErr))
+	err = listTreeIDs(out, entries, tree)
+	if err != nil {
+		entries.Close()
+	}
+	return errors.Join(err, list.Wait())
 }
 
 func listTreeIDs(out io.Writer, listing io.Reader, tree string) error {

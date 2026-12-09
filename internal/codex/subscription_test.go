@@ -75,7 +75,7 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				t.Fatal(err)
 			}
 			home := t.TempDir()
-			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability", []byte(nativeModelFixture)); err != nil {
+			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability", []byte(nativeModelFixture), false); err != nil {
 				t.Fatal(err)
 			}
 
@@ -254,7 +254,7 @@ func TestLiveSubscriptionHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability", bundle); err != nil {
+		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability", bundle, false); err != nil {
 			t.Fatal(err)
 		}
 		app, err := startRPC(ctx, hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),

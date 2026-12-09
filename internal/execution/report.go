@@ -25,6 +25,7 @@ const (
 	Turn                Stage = "agent_turn"
 	Provider            Stage = "provider"
 	Export              Stage = "patch_export"
+	ReviewFindings      Stage = "review_findings"
 	WorkerCleanup       Stage = "worker_cleanup"
 	AgentCleanup        Stage = "agent_cleanup"
 	Patch               Stage = "patch_validation"
@@ -85,6 +86,7 @@ const (
 	StreamEncodingUnsupported Reason = "provider_response_encoding_unsupported"
 	UsageIncomplete           Reason = "provider_usage_incomplete"
 	ExportFailed              Reason = "worker_patch_export_failed"
+	ReviewFindingsInvalid     Reason = "invalid_reviewer_findings"
 	PatchRejected             Reason = "patch_staging_or_validation_failed"
 	CleanupFailed             Reason = "verify_cleanup_before_retrying"
 	TokenRevocationFailed     Reason = "token_revocation_request_failed"
@@ -138,7 +140,7 @@ var stageReasons = map[Stage][]Reason{
 		RequestDenied, InferenceLimitReached, ProviderUnavailable, ProviderRejected,
 		ProviderUsageExhausted, ProviderCredential, StreamInvalid, StreamMediaUnexpected, StreamEncodingUnsupported, UsageIncomplete,
 	},
-	Export: {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
+	Export: {ExportFailed}, ReviewFindings: {ReviewFindingsInvalid}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
 	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, legacyProtection: {legacyProtectionFailed}, Base: {BaseFailed, legacyBaseFailed},
 	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed},

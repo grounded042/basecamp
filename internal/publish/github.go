@@ -71,7 +71,12 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	if err != nil {
 		return errors.New("invalid GitHub request")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else {
+		// Anonymous draft reads are used to check current revision identity.
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	if input != nil {

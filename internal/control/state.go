@@ -143,12 +143,14 @@ type Event struct {
 }
 
 type Review struct {
+	Report       *PRReview `json:"report,omitempty"`
 	Kind         string    `json:"kind"`
 	URL          string    `json:"url,omitempty"`
 	Acknowledged time.Time `json:"acknowledged_at,omitzero"`
 }
 
 type Job struct {
+	ReviewRequest       *ReviewRequest   `json:"review_request,omitempty"`
 	ID                  string           `json:"id"`
 	Project             string           `json:"project"`
 	Task                string           `json:"task,omitempty"`

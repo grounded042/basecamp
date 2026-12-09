@@ -358,6 +358,9 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	if grant.Mode == "mock" {
+		if j.ReviewRequest != nil {
+			return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, errors.New("independent review requires standing execution"))
+		}
 		return runControlMock(ctx, log)
 	}
 	if !r.allowStanding || ctx.Err() != nil {
@@ -379,14 +382,22 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		execution.Progress(ctx, message)
 		return nil
 	}
-	return nil, policy.executeJob(tart.WithStorageNotice(ctx, storageNotice), dir, j.Task, policy.Subscription.Action, nil,
-		standingExecution{id: j.ID, recheck: func() error {
+	var review *standingReview
+	if j.ReviewRequest != nil {
+		review = &standingReview{request: *j.ReviewRequest, repository: j.Repository, repositoryID: j.RepositoryID}
+	}
+	err = policy.executeJob(tart.WithStorageNotice(ctx, storageNotice), dir, j.Task, policy.Subscription.Action, nil,
+		standingExecution{id: j.ID, review: review, recheck: func() error {
 			if _, _, err := r.grant(p.ID, p.Pin); err != nil {
 				return err
 			}
 			_, err := readStandingPolicy(grant.Policy, dir, grant.SHA256)
 			return err
 		}})
+	if err != nil || review == nil {
+		return nil, err
+	}
+	return &control.Review{Kind: "independent", URL: fmt.Sprintf("https://github.com/%s/pull/%d", review.repository, review.report.PullRequest), Report: &review.report}, nil
 }
 
 func runControlMock(ctx context.Context, log func(string) error) (*control.Review, error) {

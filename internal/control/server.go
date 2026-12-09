@@ -294,8 +294,8 @@ func (s *server) pause(id string, paused bool) (ProjectView, error) {
 	return s.view(p), nil
 }
 
-func (s *server) submit(id, task string) (Job, error) {
-	if err := diskio.ValidateTask(task); err != nil {
+func (s *server) submit(id, task string, review *ReviewRequest) (Job, error) {
+	if err := diskio.ValidateTask(task); review == nil && err != nil {
 		return Job{}, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    ErrCodeInvalidRequest,
@@ -333,18 +333,39 @@ func (s *server) submit(id, task string) (Job, error) {
 	if p.Paused || err != nil || !profile.Allowed {
 		return Job{}, submitDeniedError(id, p.Paused, profile, err)
 	}
+	if review != nil {
+		original, ok := s.state.Jobs[review.OriginalJob]
+		if !ok || original.Project != id {
+			return Job{}, jobNotFoundError(id, review.OriginalJob)
+		}
+		if profile.Mode != "standing" || !original.Standing || original.ReviewRequest != nil ||
+			original.Review == nil || original.Review.Kind != "draft" || active(original.Status) ||
+			original.Repository != profile.Repository || original.RepositoryID != profile.RepositoryID {
+			return Job{}, &APIError{Status: http.StatusConflict, Code: ErrCodeInvalidRequest, Message: "independent review requires a completed draft job in the registered standing repository"}
+		}
+		if len(review.Criteria) > MaxReviewCriteria || diskio.ValidateTask(review.Criteria) != nil {
+			return Job{}, &APIError{Status: http.StatusBadRequest, Code: ErrCodeInvalidRequest, Message: "provide nonempty owner acceptance criteria (at most 4096 bytes)"}
+		}
+		task = original.Task
+		review.OriginalStatus = original.Status
+	}
 	var nonce [12]byte
 	rand.Read(nonce[:])
 	jobID := hex.EncodeToString(nonce[:])
 	j := Job{
 		ID: jobID, Project: id, Task: task, Status: Queued, Created: now(), Budget: profile.Budget,
+		ReviewRequest: review,
 		Standing: profile.Mode == "standing", Repository: profile.Repository,
 		RepositoryID: profile.RepositoryID, TargetBranch: profile.TargetBranch,
 	}
-	if j.Standing {
+	if j.Standing && review == nil {
 		j.PublishBranch = "basecamp/" + jobID
 	}
-	addEvent(&j, "Task queued.")
+	if review == nil {
+		addEvent(&j, "Task queued.")
+	} else {
+		addEvent(&j, "Independent review queued.")
+	}
 	if err := s.setJob(j); err != nil {
 		return Job{}, err
 	}
@@ -517,7 +538,7 @@ func (s *server) runNext(ctx context.Context) bool {
 		if report.Stage == execution.Admission && report.Outcome == execution.Passed && current.Status == Checking {
 			current.Status = Running
 		}
-		if report.Stage == execution.Draft && report.Outcome == execution.Passed && current.Repository != "" {
+		if report.Stage == execution.Draft && report.Outcome == execution.Passed && current.Repository != "" && current.ReviewRequest == nil {
 			current.Review = &Review{Kind: "draft", URL: fmt.Sprintf("https://github.com/%s/pull/%d", current.Repository, report.PullRequest)}
 		}
 		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: report.String(), Execution: &report})
@@ -562,7 +583,9 @@ func (s *server) runNext(ctx context.Context) bool {
 	j = s.state.Jobs[j.ID]
 	j.Ended = now()
 	if j.Review == nil {
-		j.Review = review
+		if j.ReviewRequest == nil || (err == nil && j.Status != Canceling && ctx.Err() == nil) {
+			j.Review = review
+		}
 	}
 	switch {
 	case j.Status == Canceling:

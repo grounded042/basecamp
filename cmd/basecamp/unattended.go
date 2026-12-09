@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/codex"
+	"github.com/grounded042/basecamp/internal/control"
 	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
@@ -29,6 +30,7 @@ import (
 )
 
 type standingExecution struct {
+	review *standingReview
 	id          string
 	recheck     func() error
 	now         func() time.Time
@@ -184,9 +186,9 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err != nil {
 		return failPolicy(err)
 	}
-	if effectiveScope == publish.StandingScopeRepository {
+	if options.review == nil && effectiveScope == publish.StandingScopeRepository {
 		task += "\n\nStanding job scope: repository-wide draft PR proposal (regular UTF-8 text files only; no binary patches, symlinks, submodules, or .github/workflows changes). Proposed changes are untrusted draft PRs only and cannot merge, deploy, or alter live host state."
-	} else {
+	} else if options.review == nil {
 		task += fmt.Sprintf("\n\nStanding job scope: change only the following regular, non-executable text files: %q.", p.AllowedPaths)
 	}
 	if err := diskio.ValidateTask(task); err != nil {
@@ -197,17 +199,20 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		rand.Read(nonce[:])
 		options.id = hex.EncodeToString(nonce[:])
 	}
-	d := draftOptions{
-		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true, deployed: p.deployedTools,
-		request: publish.Request{
-			Repository: p.Repository, RepositoryID: p.RepositoryID,
-			TargetBranch: p.TargetBranch, Source: p.Source,
-			JobID: options.id, AppID: p.AppID,
-			InstallationID: p.InstallationID, KeyDir: p.AppKeyDir,
-		},
-	}
-	if err := publish.ValidateTarget(d.request); err != nil {
-		return failPolicy(err)
+	var d draftOptions
+	if options.review == nil {
+		d = draftOptions{
+			publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true, deployed: p.deployedTools,
+			request: publish.Request{
+				Repository: p.Repository, RepositoryID: p.RepositoryID,
+				TargetBranch: p.TargetBranch, Source: p.Source,
+				JobID: options.id, AppID: p.AppID,
+				InstallationID: p.InstallationID, KeyDir: p.AppKeyDir,
+			},
+		}
+		if err := publish.ValidateTarget(d.request); err != nil {
+			return failPolicy(err)
+		}
 	}
 	if _, err := publish.PublishBranchForTask(options.id); err != nil {
 		return failPolicy(err)
@@ -216,7 +221,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	var assignment publish.TaskAssignment
 	var source job.Source
 	var freshSource string
-	if p.deployedTools {
+	if p.deployedTools && options.review == nil {
 		freshSource, err = os.MkdirTemp("", "basecamp-source-")
 		if err != nil {
 			return failPolicy(err)
@@ -254,7 +259,16 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		d.request.Base = a.StartCommit
 		return nil
 	}
-	if p.TargetBranch != "" {
+	if options.review != nil {
+		var err error
+		source, task, err = p.prepareReview(ctx, dir, task, options.review)
+		if options.review.sourceDir != "" {
+			defer os.RemoveAll(options.review.sourceDir)
+		}
+		if err != nil {
+			return failPolicy(err)
+		}
+	} else if p.TargetBranch != "" {
 		if err := pinTarget(p.TargetBranch); err != nil {
 			return failPolicy(err)
 		}
@@ -263,7 +277,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		return err
 	}
 
-	if p.TargetBranch == "" {
+	if options.review == nil && p.TargetBranch == "" {
 		resolvedBranch, err := d.resolveDefaultBranch(ctx)
 		if err != nil {
 			return err
@@ -278,9 +292,10 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			return err
 		}
 	}
-	err = d.runPublisher(ctx, d.request, true)
-	if err != nil {
-		return err
+	if options.review == nil {
+		if err := d.runPublisher(ctx, d.request, true); err != nil {
+			return err
+		}
 	}
 	if agent == nil {
 		if err := execution.Mark(ctx, execution.Subscription, execution.Started); err != nil {
@@ -297,13 +312,18 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			if p.MaxInferenceRequests != nil {
 				maxReq = *p.MaxInferenceRequests
 			}
-			agent, err = codex.NewSubscriptionWithOptions(p.Codex, p.Subscription.Model, strings.NewReader(access), codex.SubscriptionOptions{
+			var configured codex.Agent
+			configured, err = codex.NewSubscriptionWithOptions(p.Codex, p.Subscription.Model, strings.NewReader(access), codex.SubscriptionOptions{
 				Refresher: func(refreshCtx context.Context) (string, error) {
 					return session(refreshCtx, "access")
 				},
 				MaxRequests: maxReq,
 				Now:         nowFn,
 			})
+			if options.review != nil {
+				configured = configured.ForReview()
+			}
+			agent = configured
 		}
 		var result error
 		if err != nil {
@@ -333,7 +353,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		if err := p.checkUsage(nowFn()); err != nil {
 			return err
 		}
-		return reserveAttempt(dir, d.request.JobID, p.MaxAttempts)
+		return reserveAttempt(dir, options.id, p.MaxAttempts)
 	})
 	reason := execution.LedgerUnavailable
 	switch {
@@ -346,6 +366,34 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		return err
 	}
 
+	runOpts := options.jobOpts
+	if p.MaxTaskSeconds != nil {
+		runOpts.TaskTimeout = time.Duration(*p.MaxTaskSeconds) * time.Second
+	}
+	provisioner := options.provisioner
+	if provisioner == nil {
+		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256, DeploymentImage: p.deployedTools}
+	}
+	if options.review != nil {
+		// Output is a completed agent message, never a patch or guest file.
+		if err := context.Cause(ctx); err != nil {
+			return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, err)
+		}
+		runOpts.Output = nil
+		data, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
+		if err != nil {
+			return err
+		}
+		if err := execution.Mark(ctx, execution.ReviewFindings, execution.Started); err != nil {
+			return err
+		}
+		findings, err := control.ParseFindings(data)
+		if err := execution.Finish(ctx, execution.ReviewFindings, execution.ReviewFindingsInvalid, err); err != nil {
+			return err
+		}
+		options.review.report.Findings = findings
+		return context.Cause(ctx)
+	}
 	// Establish the immutable trusted task record before worker execution.
 	taskRecordPath := filepath.Join(dir, "task-"+assignment.TaskID+".json")
 	if _, err := publish.CreateTaskRecord(taskRecordPath, assignment); err != nil {
@@ -355,14 +403,6 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 
 	if err := ctx.Err(); err != nil {
 		return execution.Finish(ctx, execution.Provision, execution.ProvisionFailed, context.Cause(ctx))
-	}
-	runOpts := options.jobOpts
-	if p.MaxTaskSeconds != nil {
-		runOpts.TaskTimeout = time.Duration(*p.MaxTaskSeconds) * time.Second
-	}
-	provisioner := options.provisioner
-	if provisioner == nil {
-		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256, DeploymentImage: p.deployedTools}
 	}
 	return d.publishPatch(ctx, func(out io.Writer) error {
 		runOpts.Output = out
