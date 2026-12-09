@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"slices"
 	"strings"
 	"testing"
@@ -29,11 +30,12 @@ func TestInferencePolicy(t *testing.T) {
 		name, host, method, path, bearer, body string
 		code                                   int
 	}{
-		{"allowed", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer synthetic", requestBody, 200},
-		{"other host", "different.test", "POST", "/private" + inferencePath, "Bearer synthetic", requestBody, 404},
-		{"other method", "127.0.0.1:1234", "CONNECT", "/private" + inferencePath, "Bearer synthetic", requestBody, 404},
-		{"wrong path", "127.0.0.1:1234", "POST", "/wrong" + inferencePath, "Bearer synthetic", requestBody, 404},
-		{"query", "127.0.0.1:1234", "POST", "/private" + inferencePath + "?other=1", "Bearer synthetic", requestBody, 404},
+		{"allowed", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer synthetic-local", requestBody, 200},
+		{"other host", "different.test", "POST", "/private" + inferencePath, "Bearer synthetic-local", requestBody, 404},
+		{"other method", "127.0.0.1:1234", "CONNECT", "/private" + inferencePath, "Bearer synthetic-local", requestBody, 404},
+		{"wrong path", "127.0.0.1:1234", "POST", "/wrong" + inferencePath, "Bearer synthetic-local", requestBody, 404},
+		{"query", "127.0.0.1:1234", "POST", "/private" + inferencePath + "?other=1", "Bearer synthetic-local", requestBody, 404},
+		{"upstream bearer", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer synthetic", requestBody, 401},
 		{"no bearer", "127.0.0.1:1234", "POST", "/private" + inferencePath, "", requestBody, 401},
 		{"other bearer", "127.0.0.1:1234", "POST", "/private" + inferencePath, "Bearer sk-fallback", requestBody, 401},
 	} {
@@ -44,7 +46,6 @@ func TestInferencePolicy(t *testing.T) {
 				}
 				if r.URL.String() != "https://fixed.test"+inferencePath || r.Method != "POST" ||
 					r.Header.Get("Authorization") != "Bearer synthetic" || r.Header.Get("Cookie") != "" ||
-					r.Header.Get("Accept-Encoding") != "identity" ||
 					r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("X-Forwarded-Host") != "" || r.GetBody != nil {
 					t.Error("upstream request escaped its envelope")
 				}
@@ -83,6 +84,19 @@ func TestInferenceRejectsUnsupportedBody(t *testing.T) {
 				t.Fatal("unexpected request was permitted")
 			}
 		})
+	}
+}
+
+func TestInferenceAllowsToolFreeCompaction(t *testing.T) {
+	const compactRequest = `{"model":"reviewed","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,
+	"reasoning":{"effort":"low"},"input":[{"type":"message","role":"user","content":"Summarize the conversation."}]}`
+	gate := testInference(nil)
+	if _, err := gate.prepareRequest([]byte(compactRequest)); err != nil {
+		t.Fatalf("tool-free Responses Lite request denied: %v", err)
+	}
+	hosted := strings.Replace(compactRequest, `"stream":true`, `"stream":true,"tools":[{"type":"web_search"}]`, 1)
+	if _, err := gate.prepareRequest([]byte(hosted)); err == nil {
+		t.Fatal("tool-free compaction permitted a hosted tool")
 	}
 }
 
@@ -148,14 +162,17 @@ func TestInferenceFailureSticks(t *testing.T) {
 		{"revoked", func(*http.Request) (*http.Response, error) {
 			return inferenceResponse(http.StatusUnauthorized, "synthetic secret"), nil
 		}},
+		{"forbidden", func(*http.Request) (*http.Response, error) {
+			return inferenceResponse(http.StatusForbidden, "synthetic secret"), nil
+		}},
 		{"usage exhausted", func(*http.Request) (*http.Response, error) {
 			return inferenceResponse(http.StatusTooManyRequests, "synthetic purchase or reset offer"), nil
 		}},
-		{"unavailable", func(*http.Request) (*http.Response, error) {
+		{"no response after connecting", func(r *http.Request) (*http.Response, error) {
+			if trace := httptrace.ContextClientTrace(r.Context()); trace != nil {
+				trace.GotConn(httptrace.GotConnInfo{})
+			}
 			return nil, errors.New("synthetic secret")
-		}},
-		{"oversized reply", func(*http.Request) (*http.Response, error) {
-			return inferenceResponse(http.StatusOK, strings.Repeat(" ", maxInferenceOutput+1)), nil
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -163,7 +180,7 @@ func TestInferenceFailureSticks(t *testing.T) {
 			w := inferenceCall(gate)
 			if w.Header().Get("Location") != "" || strings.Contains(w.Body.String(), "synthetic secret") ||
 				strings.Contains(w.Body.String(), "purchase") || gate.result(nil) == nil ||
-				inferenceCall(gate).Code != http.StatusTooManyRequests || gate.started != 1 {
+				inferenceCall(gate).Code != http.StatusForbidden || gate.started != 1 {
 				t.Fatal("provider failure allowed redirect, leakage, retry or a successful result")
 			}
 		})
@@ -173,20 +190,20 @@ func TestInferenceFailureSticks(t *testing.T) {
 func TestInferenceResponsePolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name, media, encoding, problem string
-		length                         int64
 	}{
-		{"event stream", "text/event-stream; charset=utf-8", "", "", -1},
-		{"other media", "application/json", "", "provider response is not an event stream", -1},
-		{"encoded", "text/event-stream", "synthetic private header", "provider response uses an unsupported content encoding", -1},
-		{"declared oversized", "text/event-stream", "", "provider response declared a length above the limit", maxInferenceOutput + 1},
+		{"event stream", "text/event-stream; charset=utf-8", "", ""},
+		{"identity encoding", "text/event-stream", "identity", ""},
+		{"other media", "application/json", "", "subscription provider response is not an event stream"},
+		{"encoded", "text/event-stream", "synthetic private header", "subscription provider used an unsupported response encoding"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const stream = "data: synthetic fixture\n\n"
 			gate := testInference(func(*http.Request) (*http.Response, error) {
 				resp := inferenceResponse(http.StatusOK, stream)
 				resp.Header.Set("Content-Type", tc.media)
-				resp.Header.Set("Content-Encoding", tc.encoding)
-				resp.ContentLength = tc.length
+				if tc.encoding != "" {
+					resp.Header.Set("Content-Encoding", tc.encoding)
+				}
 				return resp, nil
 			})
 			w := inferenceCall(gate)
@@ -198,7 +215,7 @@ func TestInferenceResponsePolicy(t *testing.T) {
 				return
 			}
 			if w.Code != http.StatusBadGateway || w.Body.Len() != 0 || err == nil ||
-				err.Error() != tc.problem || gate.finished != 0 || inferenceCall(gate).Code != http.StatusTooManyRequests ||
+				err.Error() != tc.problem || gate.finished != 0 || inferenceCall(gate).Code != http.StatusForbidden ||
 				gate.started != 1 {
 				t.Fatalf("response rejection violated policy: HTTP %d, %v", w.Code, err)
 			}
@@ -207,102 +224,139 @@ func TestInferenceResponsePolicy(t *testing.T) {
 }
 
 func TestInferenceWithoutContentType(t *testing.T) {
-	const (
-		created   = "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_fixture\"}}\n\n"
-		completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\",\"status\":\"completed\"}}\n\n"
-		valid     = created + completed
-	)
-	prefixAtLimit := ":" + strings.Repeat("p", maxSIWCPrefix-len(created)-2) + "\n" + valid
-	streamAtLimit := valid + ":" + strings.Repeat("p", maxInferenceOutput-len(valid)-3) + "\n\n"
-	for _, tc := range []struct {
-		name, target, body, encoding, forwarded string
-		media                                   []string
-		length                                  int64
-		accepted                                bool
-	}{
-		{name: "valid", body: valid, forwarded: valid, accepted: true},
-		{
-			name: "comments and CRLF", body: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"),
-			forwarded: ": keepalive\r\n\r\n" + strings.ReplaceAll(valid, "\n", "\r\n"), accepted: true,
-		},
-		{name: "exact prefix limit", body: prefixAtLimit, forwarded: prefixAtLimit, accepted: true},
-		{name: "exact response limit", body: streamAtLimit, forwarded: streamAtLimit, accepted: true},
-		{name: "other origin", target: "https://fixed.test/v1/responses", body: valid},
-		{name: "other route", target: subscriptionURL + "?other=1", body: valid},
-		{name: "empty header", media: []string{""}, body: valid},
-		{name: "explicit wrong media", media: []string{"application/json"}, body: valid},
-		{name: "conflicting media", media: []string{"text/event-stream", "application/json"}, body: valid},
-		{name: "encoded body", encoding: "gzip", body: valid},
-		{name: "declared size limit", length: maxInferenceOutput + 1, body: valid},
-		{name: "empty response"},
-		{name: "JSON error", body: "{\"error\":{\"message\":\"private fixture\"}}"},
-		{name: "HTML", body: "<html>private fixture</html>\n"},
-		{name: "missing response ID", body: "data: {\"type\":\"response.created\"}\n\n" + completed},
-		{name: "wrong opener", body: completed},
-		{name: "malformed opener", body: "data: {bad JSON}\n\n" + valid},
-		{name: "event type mismatch", body: "event: response.completed\n" + valid},
-		{name: "unterminated opener", body: strings.TrimSuffix(created, "\n")},
-		{name: "opener beyond prefix limit", body: ":" + strings.Repeat("p", 16<<10) + "\n" + valid},
-		{name: "premature EOF", body: created, forwarded: created},
-		{name: "malformed later frame", body: created + "data: {bad JSON}\n\n" + completed, forwarded: created},
-		{name: "trailing garbage", body: valid + "unexpected data\n", forwarded: created},
-		{name: "wrong completion ID", body: created + strings.ReplaceAll(completed, "resp_fixture", "resp_other"), forwarded: created},
-		{name: "incomplete event", body: created + strings.ReplaceAll(completed, "response.completed", "response.incomplete"), forwarded: created},
-		{name: "failed event", body: created + strings.ReplaceAll(completed, "response.completed", "response.failed"), forwarded: created},
-		{name: "response exceeds limit by one", body: streamAtLimit + "\n", forwarded: created},
-		{name: "size limit after opener", body: created + "data: " + strings.Repeat(" ", maxInferenceOutput) + "\n\n" + completed, forwarded: created},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	// Codex consumes SSE framing, extension fields, multi-line data, event
+	// ordering and completion. The transport preserves the bytes as received.
+	const stream = "\xef\xbb\xbfid: 1\rretry: 1000\rextension: fixture\r" +
+		"data: {\"type\":\"response.completed\",\rdata: \"response\":{\"id\":\"resp_fixture\"}}\r\r"
+	for _, target := range []string{subscriptionURL, subscriptionURL + "?other=1", "https://fixed.test/v1/responses"} {
+		t.Run(target, func(t *testing.T) {
 			gate := testInference(func(*http.Request) (*http.Response, error) {
-				response := inferenceResponse(http.StatusOK, tc.body)
-				response.Header.Del("Content-Type")
-				for _, media := range tc.media {
-					response.Header.Add("Content-Type", media)
-				}
-				response.Header.Set("Content-Encoding", tc.encoding)
-				if tc.length != 0 {
-					response.ContentLength = tc.length
-				}
-				return response, nil
+				resp := inferenceResponse(http.StatusOK, stream)
+				resp.Header.Del("Content-Type")
+				return resp, nil
 			})
-			gate.target = subscriptionURL
-			if tc.target != "" {
-				gate.target = tc.target
-			}
+			gate.target = target
 			w := inferenceCall(gate)
-			err := gate.result(nil)
-			if w.Body.String() != tc.forwarded {
-				t.Fatalf("unexpected forwarded bytes: got %d, want %d", w.Body.Len(), len(tc.forwarded))
-			}
-			if tc.accepted {
-				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" || err != nil {
-					t.Fatalf("valid stream returned HTTP %d, %v", w.Code, err)
+			if target == subscriptionURL {
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" ||
+					w.Body.String() != stream || gate.result(nil) != nil {
+					t.Fatal("headerless SIWC stream was altered or rejected")
 				}
-				return
-			}
-			if err == nil || gate.finished != 0 || inferenceCall(gate).Code != http.StatusTooManyRequests || gate.started != 1 {
-				t.Fatalf("denied stream did not fail closed: HTTP %d, %v", w.Code, err)
-			}
-			if tc.forwarded == "" && (w.Code != http.StatusBadGateway || w.Header().Get("Content-Type") != "") {
-				t.Fatal("inference advertised a stream before the prefix passed")
+			} else if w.Code != http.StatusBadGateway || w.Body.Len() != 0 || gate.result(nil) == nil {
+				t.Fatal("missing media type was accepted on a different route")
 			}
 		})
+	}
+}
+
+func TestLargeInferenceResponse(t *testing.T) {
+	for _, headerless := range []bool{false, true} {
+		t.Run(fmt.Sprintf("headerless=%t", headerless), func(t *testing.T) {
+			// Include a large individual frame as well as a large cumulative
+			// response. The first share must flush before the provider sends more.
+			first := ": keepalive\n\n"
+			rest := "data: " + strings.Repeat("x", 5<<20) + "\n\n"
+			gate := testInference(nil)
+			gate.target = subscriptionURL
+			w := httptest.NewRecorder()
+			gate.transport = inferenceTransport(func(*http.Request) (*http.Response, error) {
+				resp := inferenceResponse(http.StatusOK, "")
+				if headerless {
+					resp.Header.Del("Content-Type")
+				}
+				resp.ContentLength = int64(len(first) + len(rest))
+				resp.Body = io.NopCloser(io.MultiReader(strings.NewReader(first), readerFunc(func([]byte) (int, error) {
+					if !w.Flushed || w.Body.String() != first {
+						t.Error("first chunk was buffered until the rest arrived")
+					}
+					return 0, io.EOF
+				}), strings.NewReader(rest)))
+				return resp, nil
+			})
+			gate.ServeHTTP(w, inferenceRequest(gate))
+			if w.Code != http.StatusOK || w.Body.Len() != len(first)+len(rest) || gate.result(nil) != nil {
+				t.Fatalf("large stream truncated or rejected: HTTP %d, %d bytes", w.Code, w.Body.Len())
+			}
+		})
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestInferenceRecoversWithinAttempt(t *testing.T) {
+	const sustained = 300
+	var events []execution.Event
+	hits := 0
+	gate := testInference(func(*http.Request) (*http.Response, error) {
+		hits++
+		switch hits {
+		case 1:
+			return nil, errors.New("private connection details")
+		case 2:
+			return inferenceResponse(http.StatusServiceUnavailable, "private provider body"), nil
+		case 3:
+			resp := inferenceResponse(http.StatusOK, ": keepalive\n\n")
+			resp.Body = io.NopCloser(io.MultiReader(resp.Body, errorReader{}))
+			return resp, nil
+		default:
+			return inferenceResponse(http.StatusOK, "data: {\"type\":\"response.completed\"}\n\n"), nil
+		}
+	})
+	gate.observe = execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	for i := range sustained {
+		w := inferenceCall(gate)
+		want := http.StatusOK
+		if i < 2 {
+			want = http.StatusServiceUnavailable
+		}
+		if w.Code != want || strings.Contains(w.Body.String(), "private") || hits != i+1 {
+			t.Fatalf("request %d got HTTP %d after %d upstream hits", i+1, w.Code, hits)
+		}
+	}
+	var audit strings.Builder
+	if err := gate.result(&audit); err != nil || !strings.Contains(audit.String(), "300 attempts, 297 responses streamed") {
+		t.Fatalf("job failed after recovery: %v (%s)", err, &audit)
+	}
+	if !strings.Contains(audit.String(), "Subscription inference interruptions: 3.") {
+		t.Fatalf("audit omitted the interruption count: %s", &audit)
+	}
+	if len(events) != 2*sustained {
+		t.Fatalf("unexpected number of accounting events: %d", len(events))
+	}
+	want := []execution.Event{
+		{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: execution.ProviderConnectFailed},
+		{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: execution.ProviderTransient, HTTPStatus: 503},
+		{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: execution.StreamInterrupted},
+	}
+	for i, ev := range want {
+		if events[2*i].Outcome != execution.Dispatched || events[2*i+1] != ev {
+			t.Fatalf("unexpected recovery evidence: %+v", events[:6])
+		}
 	}
 }
 
 func testInference(transport inferenceTransport) *inference {
 	return &inference{
 		host: "127.0.0.1:1234", path: "/private", target: "https://fixed.test" + inferencePath,
-		model: "reviewed", transport: transport, localBearer: "Bearer synthetic", accessToken: "synthetic",
+		model: "reviewed", transport: transport, localBearer: "Bearer synthetic-local", accessToken: "synthetic",
 	}
 }
 
-func inferenceCall(gate *inference) *httptest.ResponseRecorder {
+func inferenceRequest(gate *inference) *http.Request {
 	r := httptest.NewRequest(http.MethodPost, gate.path+inferencePath, strings.NewReader(requestBody))
 	r.Host = gate.host
-	r.Header.Set("Authorization", "Bearer synthetic")
+	r.Header.Set("Authorization", gate.localBearer)
+	return r
+}
+
+func inferenceCall(gate *inference) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	gate.ServeHTTP(w, r)
+	gate.ServeHTTP(w, inferenceRequest(gate))
 	return w
 }
 
@@ -323,7 +377,7 @@ func TestInferenceEvidencePrecedesDispatchAndDistinguishesOutcomes(t *testing.T)
 	}{
 		{name: "forwarded", status: 200, want: execution.Forwarded},
 		{name: "credential refused", status: 401, want: execution.Failed, reason: execution.ProviderCredential},
-		{name: "stream interrupted", status: 200, truncated: true, want: execution.Failed, reason: execution.StreamInvalid},
+		{name: "stream interrupted", status: 200, truncated: true, want: execution.Recoverable, reason: execution.StreamInterrupted},
 		{name: "evidence unavailable", status: 200, refuseEvidence: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -365,6 +419,27 @@ func TestInferenceEvidencePrecedesDispatchAndDistinguishesOutcomes(t *testing.T)
 				t.Fatalf("unexpected inference evidence: %v (%d upstream hits)", events, hits)
 			}
 		})
+	}
+}
+
+func TestInferenceRecoveryRequiresDurableEvidence(t *testing.T) {
+	hits := 0
+	gate := testInference(func(*http.Request) (*http.Response, error) {
+		hits++
+		return inferenceResponse(http.StatusServiceUnavailable, ""), nil
+	})
+	recordErr := errors.New("synthetic evidence storage failure")
+	gate.observe = execution.WithObserver(t.Context(), func(e execution.Event) error {
+		if e.Outcome == execution.Recoverable {
+			return recordErr
+		}
+		return nil
+	})
+	if w := inferenceCall(gate); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("initial transient response: HTTP %d", w.Code)
+	}
+	if w := inferenceCall(gate); w.Code != http.StatusForbidden || hits != 1 || !errors.Is(gate.result(nil), recordErr) {
+		t.Fatalf("inference continued after accounting failure: HTTP %d, %d upstream hits", w.Code, hits)
 	}
 }
 
@@ -495,7 +570,7 @@ func TestInferenceProviderUsageExhaustionAndAuthExpiry(t *testing.T) {
 		if w.Code != http.StatusBadGateway || hits != 1 || strings.Contains(w.Body.String(), "canary") {
 			t.Fatalf("unexpected 429 handling: code=%d hits=%d body=%q", w.Code, hits, w.Body.String())
 		}
-		if inferenceCall(gate).Code != http.StatusTooManyRequests || hits != 1 {
+		if inferenceCall(gate).Code != http.StatusForbidden || hits != 1 {
 			t.Fatalf("subsequent call after 429 reached upstream: hits=%d", hits)
 		}
 		want := execution.Event{Stage: execution.Provider, Outcome: execution.Failed, Reason: execution.ProviderUsageExhausted, HTTPStatus: 429}
@@ -579,6 +654,30 @@ func TestInferenceProviderUsageExhaustionAndAuthExpiry(t *testing.T) {
 	})
 }
 
+func TestInferenceOwnerCancellationDuringStream(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	var events []execution.Event
+	gate := testInference(func(r *http.Request) (*http.Response, error) {
+		resp := inferenceResponse(http.StatusOK, ": keepalive\n\n")
+		resp.Body = io.NopCloser(io.MultiReader(resp.Body, readerFunc(func([]byte) (int, error) {
+			stop(execution.ErrPolicyExpired)
+			return 0, r.Context().Err()
+		})))
+		return resp, nil
+	})
+	gate.observe = execution.WithObserver(ctx, func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	w := httptest.NewRecorder()
+	gate.ServeHTTP(w, inferenceRequest(gate).WithContext(gate.observe))
+	want := execution.Event{Stage: execution.Provider, Outcome: execution.Failed, Reason: execution.PolicyExpired}
+	if len(events) != 2 || events[1] != want || !errors.Is(gate.result(nil), execution.ErrPolicyExpired) ||
+		inferenceCall(gate).Code != http.StatusForbidden {
+		t.Fatalf("expected terminal policy expiry after streaming began, got %+v", events)
+	}
+}
+
 func TestInferenceOwnerCancellationDuringFlight(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	var events []execution.Event
@@ -588,7 +687,7 @@ func TestInferenceOwnerCancellationDuringFlight(t *testing.T) {
 		<-r.Context().Done()
 		return nil, r.Context().Err()
 	})
-	gate.observe = execution.WithObserver(t.Context(), func(e execution.Event) error {
+	gate.observe = execution.WithObserver(ctx, func(e execution.Event) error {
 		events = append(events, e)
 		return nil
 	})
@@ -596,7 +695,7 @@ func TestInferenceOwnerCancellationDuringFlight(t *testing.T) {
 	go func() {
 		r := httptest.NewRequest(http.MethodPost, gate.path+inferencePath, strings.NewReader(requestBody)).WithContext(ctx)
 		r.Host = gate.host
-		r.Header.Set("Authorization", "Bearer synthetic")
+		r.Header.Set("Authorization", gate.localBearer)
 		w := httptest.NewRecorder()
 		gate.ServeHTTP(w, r)
 		done <- w.Code

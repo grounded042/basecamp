@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
@@ -257,8 +258,6 @@ name = "Basecamp ChatGPT plan"
 base_url = %q
 env_key = "ACCESS_TOKEN"
 wire_api = "responses"
-request_max_retries = 0
-stream_max_retries = 0
 supports_websockets = false
 requires_openai_auth = false
 `, baseURL+"/v1")
@@ -270,15 +269,21 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 		return nil, "", nil, err
 	}
 	transport := s.transport
+	closeIdle := func() {}
 	if transport == nil {
-		transport = &http.Transport{
+		// Go's HTTP/1 transport with a non-rewindable POST body keeps
+		// upstream dispatches behind the inference accounting guard.
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		upstream := &http.Transport{
 			DialContext:            (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			TLSHandshakeTimeout:    10 * time.Second,
-			ResponseHeaderTimeout:  2 * time.Minute,
 			MaxResponseHeaderBytes: 32 << 10,
-			DisableKeepAlives:      true,
-			DisableCompression:     true,
+			IdleConnTimeout:        30 * time.Second,
+			Protocols:              protocols,
 		}
+		transport = upstream
+		closeIdle = upstream.CloseIdleConnections
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -287,7 +292,7 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 	addr := listener.Addr().String()
 	localToken := s.localToken
 	if localToken == "" {
-		localToken = s.accessToken
+		localToken = randomHex()
 	}
 	gate := &inference{
 		host:        addr,
@@ -317,7 +322,7 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 		_ = server.Serve(listener)
 		close(done)
 	}()
-	return gate, "http://" + addr + gate.path, func() {
+	return gate, "http://" + addr + gate.path, sync.OnceFunc(func() {
 		stop()
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -325,5 +330,6 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 			_ = server.Close()
 		}
 		<-done
-	}, nil
+		closeIdle()
+	}), nil
 }

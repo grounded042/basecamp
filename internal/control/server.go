@@ -572,16 +572,17 @@ func active(status string) bool {
 
 // Bound per-job event retention in state.json while keeping long-running tasks
 // with many inference requests running without aborting. Routine intermediate
-// provider dispatch/forward events are compacted only when this ceiling is
-// reached; total counts remain durable in InferenceDispatched/InferenceForwarded
-// and all lifecycle, renewal, failure, publishing, and cleanup events are kept.
+// dispatch, forwarding, and recoverable provider interruptions can be
+// compacted at the ceiling. The dispatch and forwarding totals remain durable,
+// and lifecycle, renewal, failure, publishing, and cleanup events are kept.
 const maxExecutionEvents = 512
 
 func compactRoutineProviderEvent(events []Event) ([]Event, bool) {
 	seenProvider := false
 	for i, ev := range events {
 		if ev.Execution != nil && ev.Execution.Stage == execution.Provider &&
-			(ev.Execution.Outcome == execution.Dispatched || ev.Execution.Outcome == execution.Forwarded) {
+			(ev.Execution.Outcome == execution.Dispatched || ev.Execution.Outcome == execution.Forwarded ||
+				ev.Execution.Outcome == execution.Recoverable) {
 			if !seenProvider {
 				// Preserve the earliest provider event for first-dispatch forensics.
 				seenProvider = true

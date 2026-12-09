@@ -10,7 +10,10 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
@@ -20,9 +23,8 @@ import (
 const (
 	// maxInferenceInput bounds host memory for one stateless Responses API
 	// request while accommodating multi-turn coding context.
-	maxInferenceInput  = 2 << 20
-	maxInferenceOutput = 1 << 20
-	inferencePath      = "/v1/responses"
+	maxInferenceInput = 2 << 20
+	inferencePath     = "/v1/responses"
 )
 
 type inference struct {
@@ -38,6 +40,9 @@ type inference struct {
 	transport         http.RoundTripper
 	mu                sync.Mutex
 	started, finished int
+	interrupted       int
+	streamed          bool
+	lastInterruption  error
 	active            bool
 	failure           error
 	observe           context.Context
@@ -50,13 +55,6 @@ func (g *inference) currentTime() time.Time {
 	return time.Now()
 }
 
-func (g *inference) expectedLocalBearer() string {
-	if g.localBearer != "" {
-		return g.localBearer
-	}
-	return "Bearer " + g.accessToken
-}
-
 func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Host != g.host || r.Method != http.MethodPost || r.RequestURI != g.path+inferencePath ||
 		r.Header.Get("Upgrade") != "" {
@@ -64,34 +62,28 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(r.Header.Values("Authorization")) != 1 ||
-		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(g.expectedLocalBearer())) != 1 {
+		subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(g.localBearer)) != 1 {
 		http.Error(w, "ChatGPT plan authorization required", http.StatusUnauthorized)
 		return
 	}
-	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
-	if err != nil || r.Header.Get("Content-Encoding") != "" {
-		g.failWith(execution.RequestDenied, 0, errors.New("subscription request exceeded size or encoding policy"))
-		http.Error(w, "request denied", http.StatusBadRequest)
-		return
-	}
-	body, err := g.prepareRequest(payload)
-	if err != nil {
-		g.failWith(execution.RequestDenied, 0, err)
-		http.Error(w, "request denied", http.StatusBadRequest)
-		return
-	}
+
 	g.mu.Lock()
-	if g.failure != nil || g.active {
+	switch {
+	case g.failure != nil || r.Context().Err() != nil:
 		g.mu.Unlock()
-		g.failWith(execution.RequestDenied, 0, errors.New("subscription inference unavailable"))
-		http.Error(w, "inference unavailable", http.StatusTooManyRequests)
+		w.WriteHeader(http.StatusForbidden)
 		return
-	}
-	if g.maxRequests > 0 && g.started >= g.maxRequests {
+	case g.active:
+		// A reconnect can arrive while the preceding handler is unwinding.
+		// Keep one body and one upstream request in flight per job.
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	case g.maxRequests > 0 && g.started >= g.maxRequests:
 		limit := g.maxRequests
 		g.mu.Unlock()
 		g.failWith(execution.InferenceLimitReached, 0, fmt.Errorf("owner-configured inference request limit reached (%d)", limit))
-		http.Error(w, "inference limit reached", http.StatusTooManyRequests)
+		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
 	g.active = true
@@ -103,23 +95,38 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.mu.Unlock()
 	}()
 
+	if r.Header.Get("Content-Encoding") != "" {
+		g.failWith(execution.RequestDenied, 0, errors.New("subscription request must use uncompressed JSON"))
+		http.Error(w, "request denied", http.StatusBadRequest)
+		return
+	}
+	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			g.failWith(execution.RequestDenied, 0, errors.New("subscription request exceeded the host JSON memory limit"))
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		// The local connection broke before any request reached the provider.
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	body, err := g.prepareRequest(payload)
+	if err != nil {
+		g.failWith(execution.RequestDenied, 0, err)
+		http.Error(w, "request denied", http.StatusBadRequest)
+		return
+	}
 	token, err = g.ensureAccessToken(r.Context(), token, exp)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 
-	g.mu.Lock()
-	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
-		g.failure = err
-		g.mu.Unlock()
-		http.Error(w, "inference unavailable", http.StatusServiceUnavailable)
-		return
-	}
-	g.started++
-	g.mu.Unlock()
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, g.target, bytes.NewReader(body))
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(r.Context(), trace), http.MethodPost, g.target, bytes.NewReader(body))
 	if err != nil {
 		g.failWith(execution.ProviderUnavailable, 0, errors.New("invalid subscription destination"))
 		w.WriteHeader(http.StatusBadGateway)
@@ -129,73 +136,110 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Originator", "basecamp")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Accept-Encoding", "identity")
 	req.GetBody = nil
-	// RoundTrip issues a single HTTP request. A redirect is a provider error.
+
+	g.mu.Lock()
+	if req.Context().Err() != nil {
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
+		g.failure = err
+		g.mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	g.started++
+	g.mu.Unlock()
+
+	// One POST per accounting event. RoundTrip cannot follow redirects.
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
-		if r.Context().Err() != nil {
-			g.failWith(execution.ProviderUnavailable, 0, fmt.Errorf("subscription request stopped: %w", context.Cause(r.Context())))
-		} else {
-			g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider unavailable"))
+		switch {
+		case g.observe != nil && g.observe.Err() != nil:
+			g.failWith(execution.ProviderUnavailable, 0, context.Cause(g.observe))
+		case !connected.Load():
+			g.interrupt(execution.ProviderConnectFailed, 0, errors.New("subscription provider connection failed before sending the request"), false)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		default:
+			g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider connection ended without a response; upstream request outcome unknown"))
 		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		reason := execution.ProviderRejected
-		switch resp.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			reason = execution.ProviderCredential
-		case http.StatusTooManyRequests:
-			reason = execution.ProviderUsageExhausted
-		}
-		g.failWith(reason, resp.StatusCode, fmt.Errorf("subscription provider rejected inference (HTTP %d)", resp.StatusCode))
+		g.rejectResponse(w, resp.StatusCode)
+		return
+	}
+	if encoding := resp.Header.Values("Content-Encoding"); len(encoding) != 0 &&
+		(len(encoding) != 1 || !strings.EqualFold(encoding[0], "identity")) {
+		g.failWith(execution.StreamEncodingUnsupported, 0, errors.New("subscription provider used an unsupported response encoding"))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	mediaHeaders := resp.Header.Values("Content-Type")
-	var headerless *headerlessSIWCStream
-	var responseErr error
-	switch {
-	case resp.Header.Get("Content-Encoding") != "":
-		responseErr = errors.New("provider response uses an unsupported content encoding")
-	case resp.ContentLength > maxInferenceOutput:
-		responseErr = errors.New("provider response declared a length above the limit")
-	case len(mediaHeaders) == 0 && req.URL.String() == subscriptionURL:
-		headerless, responseErr = readSIWCPrefix(resp.Body)
-	case len(mediaHeaders) != 1 || err != nil || media != "text/event-stream":
-		responseErr = errors.New("provider response is not an event stream")
-	}
-	if responseErr != nil {
-		if r.Context().Err() != nil {
-			responseErr = fmt.Errorf("subscription response stopped: %w", context.Cause(r.Context()))
+	// The fixed SIWC route has returned successful streams without a media
+	// type. Codex owns SSE parsing and decides when its turn has completed.
+	if len(mediaHeaders) != 0 || req.URL.String() != subscriptionURL {
+		media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+		if len(mediaHeaders) != 1 || err != nil || media != "text/event-stream" {
+			g.failWith(execution.StreamMediaUnexpected, 0, errors.New("subscription provider response is not an event stream"))
+			w.WriteHeader(http.StatusBadGateway)
+			return
 		}
-		g.failWith(execution.StreamInvalid, 0, responseErr)
-		w.WriteHeader(http.StatusBadGateway)
-		return
 	}
+
 	w.Header().Set("Content-Type", "text/event-stream")
-	if headerless != nil {
-		responseErr = headerless.stream(flushingWriter{w})
-	} else {
-		responseErr = streamInferenceResponse(flushingWriter{w}, resp.Body)
-	}
-	if responseErr != nil {
-		if r.Context().Err() != nil {
-			responseErr = fmt.Errorf("subscription response stopped: %w", context.Cause(r.Context()))
+	w.WriteHeader(http.StatusOK)
+	n, err := streamResponse(w, resp.Body)
+	switch {
+	case g.observe != nil && g.observe.Err() != nil:
+		g.failWith(execution.StreamInvalid, 0, context.Cause(g.observe))
+	case err == nil || (r.Context().Err() != nil && n > 0):
+		// Codex closes the body after the terminal event, even if the
+		// provider keeps the connection open. Forwarded is transport
+		// evidence; the app-server separately confirms turn completion.
+		g.mu.Lock()
+		g.finished++
+		g.streamed = g.streamed || n > 0
+		if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}); err != nil {
+			g.failure = err
 		}
-		g.failWith(execution.StreamInvalid, 0, responseErr)
+		g.mu.Unlock()
+	default:
+		g.interrupt(execution.StreamInterrupted, 0, errors.New("subscription event stream interrupted after HTTP 200"), n > 0)
+	}
+}
+
+func (g *inference) rejectResponse(w http.ResponseWriter, status int) {
+	reason := execution.ProviderRejected
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		reason = execution.ProviderCredential
+	case http.StatusTooManyRequests:
+		reason = execution.ProviderUsageExhausted
+	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		g.interrupt(execution.ProviderTransient, status, fmt.Errorf("subscription provider temporarily unavailable (HTTP %d)", status), false)
+		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	g.failWith(reason, status, fmt.Errorf("subscription provider rejected inference (HTTP %d)", status))
+	w.WriteHeader(http.StatusBadGateway)
+}
+
+func (g *inference) interrupt(reason execution.Reason, status int, cause error, streamed bool) {
 	g.mu.Lock()
-	g.finished++
-	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}); err != nil && g.failure == nil {
+	defer g.mu.Unlock()
+	g.interrupted++
+	g.streamed = g.streamed || streamed
+	g.lastInterruption = cause
+	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: reason, HTTPStatus: status}); err != nil {
 		g.failure = err
 	}
-	g.mu.Unlock()
 }
 
 // ensureAccessToken verifies that the current upstream SIWC access token is
@@ -259,21 +303,6 @@ func (g *inference) failSubscriptionRenewal(reason execution.Reason, httpStatus 
 			g.failure = err
 		}
 	}
-}
-
-func streamInferenceResponse(w io.Writer, body io.Reader) error {
-	limited := &io.LimitedReader{R: body, N: maxInferenceOutput}
-	if _, err := io.Copy(w, limited); err != nil {
-		return errors.New("subscription response interrupted")
-	}
-	// Distinguish an exact-size response from one truncated at our limit.
-	if limited.N == 0 {
-		var extra [1]byte
-		if _, err := io.ReadFull(body, extra[:]); err != io.EOF {
-			return errors.New("subscription response exceeded limit")
-		}
-	}
-	return nil
 }
 
 func (g *inference) prepareRequest(body []byte) ([]byte, error) {
@@ -354,8 +383,9 @@ func validateWorkerToolInput(value any) error {
 			}
 		}
 	}
-	if !command || !patch {
-		return errors.New("subscription requires the direct worker shell and patch tools")
+	// Codex sends tool-free requests when it compacts the conversation.
+	if declarations != 0 && (!command || !patch) {
+		return errors.New("subscription requires the direct worker shell and patch tools in a tool declaration")
 	}
 	return nil
 }
@@ -389,6 +419,9 @@ func (g *inference) result(audit io.Writer) error {
 			_, err = fmt.Fprintf(audit, "Subscription inference: %d attempts, %d responses streamed (no request cap).\n",
 				g.started, g.finished)
 		}
+		if err == nil && g.interrupted != 0 {
+			_, err = fmt.Fprintf(audit, "Subscription inference interruptions: %d.\n", g.interrupted)
+		}
 		if err != nil {
 			return errors.New("cannot record subscription inference usage")
 		}
@@ -396,11 +429,19 @@ func (g *inference) result(audit io.Writer) error {
 	if g.failure != nil {
 		return g.failure
 	}
-	if g.started == 0 || g.started != g.finished {
-		err := errors.New("subscription inference did not complete")
+	if g.active || !g.streamed || g.started != g.finished+g.interrupted {
+		err := errors.Join(errors.New("subscription inference did not complete"), g.lastInterruption)
 		return errors.Join(err, g.record(execution.Failure(execution.Provider, execution.UsageIncomplete, err)))
 	}
 	return nil
+}
+
+func streamResponse(w http.ResponseWriter, body io.Reader) (int64, error) {
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return 0, err
+	}
+	// Suppress any source WriterTo method so the copy uses our fixed buffer.
+	return io.CopyBuffer(flushingWriter{w}, struct{ io.Reader }{body}, make([]byte, 32<<10))
 }
 
 type flushingWriter struct{ http.ResponseWriter }

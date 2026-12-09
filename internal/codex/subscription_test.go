@@ -1,9 +1,11 @@
 package codex
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -135,6 +137,51 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubscriptionTransportDecodesGzip(t *testing.T) {
+	const stream = "data: {\"type\":\"response.completed\"}\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept-Encoding") != "gzip" || r.Header.Get("Authorization") != "Bearer synthetic-upstream" {
+			t.Error("upstream did not receive the expected negotiation and authentication")
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("X-Private-Header", "synthetic private data")
+		zw := gzip.NewWriter(w)
+		if _, err := io.WriteString(zw, stream); err != nil {
+			t.Error(err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer upstream.Close()
+
+	s := subscription{target: upstream.URL + inferencePath, model: "reviewed", accessToken: "synthetic-upstream"}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	gate, baseURL, closeGate, err := s.startInference(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeGate()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+inferencePath, strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", gate.localBearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	closeGate()
+	if err != nil || resp.StatusCode != http.StatusOK || string(body) != stream || gate.result(nil) != nil ||
+		resp.Header.Get("Content-Encoding") != "" || resp.Header.Get("X-Private-Header") != "" {
+		t.Fatalf("gzip streaming relayed an unexpected response: HTTP %d, %d bytes, error %v", resp.StatusCode, len(body), err)
 	}
 }
 
@@ -272,7 +319,7 @@ func TestLiveSubscriptionRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer synthetic")
+	req.Header.Set("Authorization", "Bearer "+gate.localToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

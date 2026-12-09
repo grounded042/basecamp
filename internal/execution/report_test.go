@@ -38,12 +38,24 @@ func TestReportUsesOnlyAllowlistedFields(t *testing.T) {
 		{Stage: SubscriptionRenewal, Outcome: Failed, Reason: RenewalNotReady},
 		{Stage: SubscriptionRenewal, Outcome: Failed, Reason: SessionStorage},
 		{Stage: Provider, Outcome: Failed, Reason: ProviderUsageExhausted, HTTPStatus: 429},
+		{Stage: Provider, Outcome: Recoverable, Reason: ProviderTransient, HTTPStatus: 503},
+		{Stage: Provider, Outcome: Recoverable, Reason: ProviderConnectFailed},
+		{Stage: Provider, Outcome: Recoverable, Reason: StreamInterrupted},
 		{Stage: Provider, Outcome: Failed, Reason: InferenceLimitReached},
 		{Stage: Turn, Outcome: Failed, Reason: PolicyExpired},
 		{Stage: Turn, Outcome: Failed, Reason: TaskDurationLimit},
 	} {
 		if !valid.Valid() {
 			t.Fatalf("rejected valid execution event: %+v", valid)
+		}
+	}
+	for _, invalid := range []Event{
+		{Stage: Provider, Outcome: Recoverable, Reason: ProviderTransient, HTTPStatus: 429},
+		{Stage: Provider, Outcome: Recoverable, Reason: ProviderCredential, HTTPStatus: 401},
+		{Stage: Turn, Outcome: Recoverable, Reason: StreamInterrupted},
+	} {
+		if invalid.Valid() {
+			t.Fatalf("accepted invalid recovery evidence: %+v", invalid)
 		}
 	}
 	if got := Failure(Turn, TurnFailed, ErrPolicyExpired); got.Reason != PolicyExpired || !errors.Is(ErrPolicyExpired, context.DeadlineExceeded) {

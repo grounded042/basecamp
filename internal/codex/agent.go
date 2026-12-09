@@ -112,7 +112,10 @@ func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) (_ [
 		defer closeGate()
 		modelAddr = gate.host
 		localSubToken = gate.localToken
-		checkResult = func() error { return gate.result(a.subscription.audit) }
+		checkResult = func() error {
+			closeGate()
+			return gate.result(a.subscription.audit)
+		}
 		if err := a.subscription.writeProfile(home, baseURL, execAddr, token); err != nil {
 			return nil, err
 		}
