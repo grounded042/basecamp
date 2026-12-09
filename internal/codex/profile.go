@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const version = "codex-cli 0.169.0"
@@ -39,7 +41,6 @@ approval_policy = "never"
 sandbox_mode = "workspace-write"
 check_for_update_on_startup = false
 web_search = "disabled"
-project_doc_max_bytes = 0
 
 [analytics]
 enabled = false
@@ -154,12 +155,29 @@ func checkVersion(ctx context.Context, path, home string, strict bool) error {
 		binary = path
 	}
 	cmd := hostCommand(exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", sandbox(home, binary), path, "--version"), home, "")
+	stderr := execution.DiagnosticWriter(ctx, "Codex version stderr")
+	defer stderr.Close()
+	cmd.Stderr = stderr
 	data, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("check isolated Codex version: %w", err)
 	}
 	if strings.TrimSpace(string(data)) != version {
+		execution.Detail(ctx, "Codex version", string(data))
 		return errors.New("adapter requires reviewed Codex 0.169.0")
 	}
 	return nil
+}
+
+func bundledCatalog(ctx context.Context, path, home string) ([]byte, error) {
+	cmd := hostCommand(exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", sandbox(home, path),
+		path, "debug", "models", "--bundled"), home, "")
+	log := execution.DiagnosticWriter(ctx, "Codex bundled catalog")
+	defer log.Close()
+	cmd.Stderr = log
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("read Codex bundled model metadata: %w", err)
+	}
+	return out, nil
 }

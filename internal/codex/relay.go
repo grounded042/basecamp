@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/job"
 )
 
@@ -33,27 +34,35 @@ func newRelay(ctx context.Context, session job.RemoteSession) (*relay, error) {
 		defer context.AfterFunc(ctx, func() { listener.Close() })()
 		local, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() == nil {
+				execution.Detail(ctx, "Executor relay accept", err.Error())
+			}
 			return
 		}
 		defer local.Close()
 		listener.Close()
 		remote, err := session.Dial(ctx)
 		if err != nil {
+			execution.Detail(ctx, "Executor relay dial", err.Error())
 			return
 		}
 		defer remote.Close()
 		defer context.AfterFunc(ctx, func() { local.Close(); remote.Close() })()
-		copied := make(chan struct{})
+		copied := make(chan error, 1)
 		go func() {
-			_, _ = io.Copy(remote, local)
+			_, err := io.Copy(remote, local)
 			local.Close()
 			remote.Close()
-			close(copied)
+			copied <- err
 		}()
-		_, _ = io.Copy(local, remote)
+		_, err = io.Copy(local, remote)
 		local.Close()
 		remote.Close()
-		<-copied
+		for _, err := range []error{err, <-copied} {
+			if ctx.Err() == nil && err != nil && !errors.Is(err, net.ErrClosed) {
+				execution.Detail(ctx, "Executor relay", err.Error())
+			}
+		}
 	}()
 	return r, nil
 }

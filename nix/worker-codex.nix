@@ -1,9 +1,10 @@
 {
   lib,
   pkgs,
+  codexVersion,
   ...
 }: let
-  version = "0.169.0";
+  version = codexVersion;
   target = "aarch64-unknown-linux-musl";
   asset = name: hash:
     pkgs.fetchurl {
@@ -45,12 +46,15 @@ in {
   imports = [./worker-job.nix];
 
   image.repart.name = lib.mkForce "basecamp-worker-codex";
+  systemd.services.basecamp-job.requires = lib.mkForce ["dev-vdb.device"];
+  systemd.services.basecamp-job.after = lib.mkForce ["local-fs.target" "dev-vdb.device"];
   systemd.services.basecamp-job.serviceConfig = {
     ExecStart = lib.mkForce "${guest}/bin/basecamp-executor ${pkgs.gitMinimal}/bin/git ${executor}/bin/codex-exec-server ${pkgs.bashInteractive}/bin/bash";
     # Bubblewrap configures loopback inside its new network namespace via rtnetlink.
     RestrictAddressFamilies = lib.mkForce ["AF_UNIX" "AF_INET" "AF_VSOCK" "AF_NETLINK"];
     IPAddressDeny = "any";
     IPAddressAllow = "localhost";
+    DeviceAllow = lib.mkForce ["/dev/vdb r"];
     TimeoutStartSec = lib.mkForce "infinity";
   };
 }

@@ -45,23 +45,8 @@ func runDaemon(args []string) error {
 	if err := checkRootPath(self, true); err != nil {
 		return fmt.Errorf("daemon executable: %w", err)
 	}
-	if err := checkRootPath(daemonConfigPath, false); err != nil {
-		return fmt.Errorf("daemon configuration: %w", err)
-	}
-	file, err := os.Open(daemonConfigPath)
+	cfg, err := loadDaemonConfig(daemonConfigPath)
 	if err != nil {
-		return err
-	}
-	cfg, err := parseDaemonConfig(file)
-	if err := errors.Join(err, file.Close()); err != nil {
-		return err
-	}
-	groups, err := os.Getgroups()
-	if err != nil {
-		return err
-	}
-	ids := [4]int{os.Getuid(), os.Geteuid(), os.Getgid(), os.Getegid()}
-	if err := checkDaemonIdentity(cfg.AccountID, ids, groups); err != nil {
 		return err
 	}
 	if packetSink {

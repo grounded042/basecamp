@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -62,8 +63,9 @@ func TestProjectLifecycle(t *testing.T) {
 		t.Fatal("a second daemon opened the same state")
 	}
 	jobPath := "/projects/demo/jobs"
-	a := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "first"})
-	if j := waitStarted(t, fixture); j.ID != a.ID || j.Budget.MaxTaskSeconds == nil || *j.Budget.MaxTaskSeconds != 10 {
+	task := strings.Repeat("<>", 4096)
+	a := request[Job](t, dir, "POST", jobPath, map[string]string{"task": task})
+	if j := waitStarted(t, fixture); j.ID != a.ID || j.Task != task || j.Budget.MaxTaskSeconds == nil || *j.Budget.MaxTaskSeconds != 10 {
 		t.Fatal("incorrect job or budget dispatched")
 	}
 	b := request[Job](t, dir, "POST", jobPath, map[string]string{"task": "second"})
@@ -104,6 +106,54 @@ func TestProjectLifecycle(t *testing.T) {
 	request[Job](t, dir, "POST", jobPath+"/"+b.ID+"/ack", nil)
 	if reviews := request[[]Job](t, dir, "GET", "/reviews", nil); len(reviews) != 0 {
 		t.Fatal("acknowledged entry was still pending")
+	}
+}
+
+func TestFailedJobDiagnosticsSurviveRestart(t *testing.T) {
+	dir := shortTestDir(t)
+	const secret = "fixture-job-capability"
+	runner := standingFixture{run: func(ctx context.Context) error {
+		execution.Progress(ctx, "Worker command exited with code 2.")
+		execution.Detail(ctx, "Codex stderr", "executor denied "+secret+"\x1b[31m", secret)
+		out := execution.DiagnosticWriter(ctx, "Codex terminal", secret)
+		_, _ = io.WriteString(out, "begin-large\n"+strings.Repeat("z", 144<<10)+"\nend-large\n")
+		out.Close()
+		return errors.New("app-server rejected thread/start (RPC code -32603)")
+	}}
+	stop := startControl(t, dir, runner)
+	defer func() { stop() }()
+	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	path := "/projects/demo/jobs"
+	j := request[Job](t, dir, "POST", path, map[string]string{"task": "exercise stderr"})
+	waitStatus(t, dir, path+"/"+j.ID, Failed)
+	stop()
+
+	stop = startControl(t, dir, runner)
+	var events []Event
+	if err := StreamLogs(t.Context(), dir, path+"/"+j.ID+"/logs", func(r io.Reader) error {
+		return json.NewDecoder(r).Decode(&events)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Worker command exited with code 2.", "executor denied [redacted]", "RPC code -32603", "begin-large", "end-large"}
+	var found strings.Builder
+	for _, event := range events {
+		found.WriteString(event.Message + "\n")
+	}
+	for _, message := range want {
+		if !strings.Contains(found.String(), message) {
+			t.Errorf("missing diagnostic %q", message)
+		}
+	}
+	if strings.Contains(found.String(), secret) || strings.ContainsRune(found.String(), '\x1b') {
+		t.Fatal("diagnostics retained a capability or terminal escape")
+	}
+	if len(found.String()) < 144<<10 {
+		t.Fatal("logs were truncated")
+	}
+	f, err := os.Stat(filepath.Join(dir, "job-"+j.ID+".log"))
+	if err != nil || f.Mode().Perm() != 0o600 {
+		t.Fatalf("diagnostic file is missing or exposed: %v", err)
 	}
 }
 

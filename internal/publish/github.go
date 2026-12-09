@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const (
@@ -26,13 +29,11 @@ type githubAPI struct {
 func newGitHubAPI() githubAPI {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.ResponseHeaderTimeout = 15 * time.Second
 	return githubAPI{client: &http.Client{
 		Transport: syntheticTransportFromEnv(transport),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
-		Timeout: 30 * time.Second,
 	}}
 }
 
@@ -47,7 +48,19 @@ func (e githubStatus) Error() string {
 
 func (g githubAPI) call(ctx context.Context, method, path, token string, expected int, input, output any) error {
 	var body io.Reader
-	if input != nil {
+	var length int64
+	if file, ok := input.(*os.File); ok {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		body, length = file, info.Size()
+	} else {
+		control, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		ctx = control
+	}
+	if input != nil && body == nil {
 		data, err := json.Marshal(input)
 		if err != nil {
 			return errors.New("could not encode GitHub request")
@@ -64,9 +77,13 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	if input != nil {
 		req.Header.Set("Content-Type", "application/json")
 		req.GetBody = nil
+		if length > 0 {
+			req.ContentLength = length
+		}
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
+		execution.Detail(ctx, "GitHub "+method+" "+path, err.Error(), token)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -74,14 +91,72 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != expected {
+		var failure struct {
+			Message string `json:"message"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&failure) == nil {
+			execution.Detail(ctx, "GitHub "+method+" "+path, failure.Message, token)
+		}
 		return githubStatus{method, path, resp.StatusCode}
 	}
 	if output == nil {
 		return nil
 	}
+	if acknowledgment, ok := output.(*treeAck); ok {
+		return acknowledgment.read(resp.Body)
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse || json.Unmarshal(data, output) != nil {
 		return fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)
+	}
+	return nil
+}
+
+type treeAck struct{ SHA string }
+
+func (a *treeAck) read(body io.Reader) error {
+	d := json.NewDecoder(body)
+	if open, err := d.Token(); err != nil || open != json.Delim('{') {
+		return errors.New("invalid GitHub tree response")
+	}
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if key == "sha" {
+			if a.SHA != "" {
+				return errors.New("duplicate GitHub tree hash")
+			}
+			if err := d.Decode(&a.SHA); err != nil {
+				return err
+			}
+			continue
+		}
+		// GitHub may echo every tree entry. Walk the response without
+		// allocating or imposing a limit on the complete tree.
+		depth := 0
+		for {
+			token, err := d.Token()
+			if err != nil {
+				return err
+			}
+			switch token {
+			case json.Delim('{'), json.Delim('['):
+				depth++
+			case json.Delim('}'), json.Delim(']'):
+				depth--
+			}
+			if depth == 0 {
+				break
+			}
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return errors.New("unexpected data after the GitHub tree response")
 	}
 	return nil
 }

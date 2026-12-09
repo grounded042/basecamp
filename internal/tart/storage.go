@@ -76,15 +76,14 @@ func WithStorageNotice(ctx context.Context, notice func(string) error) context.C
 func storageNotice(ctx context.Context, warning string, err error) error {
 	if notify, _ := ctx.Value(storageNoticeKey{}).(func(string) error); notify != nil {
 		if err != nil {
-			return errors.Join(err, notify(err.Error()))
+			_ = notify(err.Error())
+		} else if warning != "" {
+			_ = notify(warning)
 		}
-		if warning != "" {
-			return notify(warning)
-		}
+		return err
 	}
 	if warning != "" {
-		_, writeErr := fmt.Fprintln(os.Stderr, warning)
-		return writeErr
+		_, _ = fmt.Fprintln(os.Stderr, warning)
 	}
 	return err
 }

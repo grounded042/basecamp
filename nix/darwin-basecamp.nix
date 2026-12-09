@@ -1,6 +1,8 @@
 {
   basecamp,
   basecampDaemon,
+  codexHost,
+  workerImage,
   tartOffline,
   rexServer,
 }: {
@@ -22,8 +24,30 @@
     BASECAMP_TART_WARN_FREE_GB = toString storage.warnFreeGB;
     BASECAMP_TART_MIN_FREE_GB = toString storage.minFreeGB;
   };
+  overrides =
+    if cfg.signedDaemon == null
+    then {}
+    else cfg.signedDaemon.tools;
+  codex = overrides.codex or "";
+  publisher = overrides.publisher or "";
+  deployment = pkgs.writeText "basecamp-daemon.json" (builtins.toJSON {
+    inherit (cfg) accountId allowStanding;
+    storage = tartEnvironment;
+    tools = lib.optionalAttrs cfg.allowStanding {
+      tart = overrides.tart or (lib.getExe tartOffline);
+      codex =
+        if codex == ""
+        then "${codexHost}/bin/codex"
+        else codex;
+      publisher =
+        if publisher == ""
+        then lib.getExe cfg.package
+        else publisher;
+      image = workerImage;
+    };
+  });
   signed = lib.optionalAttrs (cfg.signedDaemon != null) (import ./signed-daemon.nix {
-    inherit basecampDaemon cfg lib pkgs tartEnvironment;
+    inherit basecampDaemon deployment lib;
   });
 
   requiredDirs =
@@ -62,7 +86,7 @@
 
   controlExec =
     "/bin/wait4path /nix/store && exec ${lib.getExe cfg.package} serve -state ${home}/control -secrets ${home}/secrets"
-    + lib.optionalString cfg.allowStanding " -allow-standing";
+    + lib.optionalString cfg.allowStanding " -deployment ${deployment}";
 
   rexConfig = pkgs.writeText "basecamp-rex-init.lua" ''
     rex.set("resume.defaults", false)
@@ -158,17 +182,17 @@ in {
             tart = lib.mkOption {
               type = lib.types.strMatching "/.+";
               default = lib.getExe tartOffline;
-              description = "Exact root-owned Tart executable path approved in the standing policy.";
+              description = "Root-owned Tart executable for this deployment.";
             };
             codex = lib.mkOption {
               type = lib.types.strMatching "(/.+)?";
               default = "";
-              description = "Optional host-wide Codex pin. Otherwise use the root-owned path in the pinned standing policy.";
+              description = "Optional root-owned Codex override. Defaults to the packaged Codex release.";
             };
             publisher = lib.mkOption {
               type = lib.types.strMatching "(/.+)?";
               default = "";
-              description = "Optional host-wide publisher pin. Otherwise use the root-owned path and executable digest in the pinned standing policy.";
+              description = "Optional root-owned publisher override. Defaults to the installed Basecamp package.";
             };
           };
         };

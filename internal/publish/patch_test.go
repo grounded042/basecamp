@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,13 +86,13 @@ func TestPreparePatch(t *testing.T) {
 			if digest == "" {
 				digest = patchDigest(tc.patch)
 			}
-			prepared, err := preparePatch(context.Background(), git, source, base, []byte(tc.patch), digest)
+			prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(tc.patch), digest, nil)
+			defer prepared.close()
 			if (err == nil) != tc.ok {
 				t.Fatalf("prepare returned %v", err)
 			}
-			if tc.ok && (len(prepared.entries) != 1 || prepared.entries[0].Path != "README" ||
-				prepared.entries[0].Content == nil || *prepared.entries[0].Content != "new\n" ||
-				prepared.baseTree == prepared.resultTree) {
+			if tc.ok && (prepared.baseTree == prepared.resultTree ||
+				treeContainsText(t, prepared, "README") != "new\n") {
 				t.Fatal("prepared patch did not match the reviewed file change")
 			}
 			personal, err := os.ReadFile(filepath.Join(source, "README"))
@@ -120,11 +121,12 @@ func TestPatchIsNeverMaterializedOrExecuted(t *testing.T) {
 	body := "#!/bin/sh\n/usr/bin/touch '" + marker + "'\n"
 	patch := "diff --git a/launch.sh b/launch.sh\nnew file mode 100755\n--- /dev/null\n+++ b/launch.sh\n@@ -0,0 +1,2 @@\n+" +
 		strings.TrimSuffix(strings.ReplaceAll(body, "\n", "\n+"), "+")
-	prepared, err := preparePatch(context.Background(), git, source, base, []byte(patch), patchDigest(patch))
+	prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(patch), patchDigest(patch), nil)
+	defer prepared.close()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prepared.entries) != 1 || prepared.entries[0].Content == nil || *prepared.entries[0].Content != body {
+	if treeContainsText(t, prepared, "launch.sh") != body {
 		t.Fatal("script was not preserved as ordinary patch data")
 	}
 	for _, name := range []string{marker, filepath.Join(source, "launch.sh")} {
@@ -132,6 +134,37 @@ func TestPatchIsNeverMaterializedOrExecuted(t *testing.T) {
 			t.Fatal("the patch materialized a file or executed generated code")
 		}
 	}
+}
+
+func TestLargePatchProducesValidatedTreeUpload(t *testing.T) {
+	git, source, base := sourceFixture(t)
+	// A single line exceeds both the old 1 MiB patch and 8 MiB content ceilings.
+	line := strings.Repeat("quote=\" slash=\\ κ ", 600000)
+	patch := "diff --git a/large.txt b/large.txt\nnew file mode 100644\n--- /dev/null\n+++ b/large.txt\n@@ -0,0 +1 @@\n+" + line + "\n"
+	prepared, err := preparePatch(t.Context(), git, source, base, strings.NewReader(patch), patchDigest(patch), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.close()
+	if treeContainsText(t, prepared, "large.txt") != line+"\n" {
+		t.Fatal("streamed tree request altered large UTF-8 blob")
+	}
+}
+
+func treeContainsText(t *testing.T, prepared preparedPatch, path string) string {
+	t.Helper()
+	var body struct {
+		Tree []struct {
+			Path, Content string
+		} `json:"tree"`
+	}
+	if err := json.NewDecoder(prepared.tree).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Tree) != 1 || body.Tree[0].Path != path {
+		t.Fatalf("expected one change at %s", path)
+	}
+	return body.Tree[0].Content
 }
 
 func TestResolveStandingScope(t *testing.T) {
@@ -289,7 +322,7 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 		"",
 	}, "\n")
 
-	if err := ValidateStandingPatchForScope(context.Background(), makeReq(repoWidePatch), []byte(repoWidePatch), StandingScopeRepository, nil); err != nil {
+	if err := ValidateStandingPatchForScope(context.Background(), makeReq(repoWidePatch), strings.NewReader(repoWidePatch), StandingScopeRepository, nil); err != nil {
 		t.Fatalf("repository-wide scope rejected valid engineering patch: %v", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -299,8 +332,7 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 		t.Fatalf("disposable temp directory was not cleaned up: %v %v", remaining, err)
 	}
 
-	// Oversized resulting tree blob (> 8 MiB) must be rejected even when the unified diff is tiny (< 1 MiB).
-	t.Run("repo-wide rejects changed file exceeding 8 MiB tree content limit", func(t *testing.T) {
+	t.Run("small edit in a changed file above the former content limit", func(t *testing.T) {
 		bigRepo := t.TempDir()
 		git, err := exec.LookPath("git")
 		if err != nil {
@@ -315,24 +347,24 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 			return strings.TrimSpace(string(out))
 		}
 		runGit("init", "--quiet", "--template=", "--object-format=sha1")
-		largeBody := "first-line\n" + strings.Repeat("x", maxTreeContent) + "\n"
+		largeBody := "first-line\ncontext\n" + strings.Repeat("x", 9<<20) + "\n"
 		if err := os.WriteFile(filepath.Join(bigRepo, "huge.txt"), []byte(largeBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		runGit("add", "huge.txt")
 		runGit("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base")
 		bigBase := runGit("rev-parse", "HEAD")
-		tinyDiff := "diff --git a/huge.txt b/huge.txt\n--- a/huge.txt\n+++ b/huge.txt\n@@ -1 +1 @@\n-first-line\n+changed-line\n"
+		tinyDiff := "diff --git a/huge.txt b/huge.txt\n--- a/huge.txt\n+++ b/huge.txt\n@@ -1,2 +1,2 @@\n-first-line\n+changed-line\n context\n"
 		bigReq := Request{Source: bigRepo, Base: bigBase, PatchSHA256: patchDigest(tinyDiff)}
-		if err := ValidateStandingPatchForScope(context.Background(), bigReq, []byte(tinyDiff), StandingScopeRepository, nil); err == nil {
-			t.Fatal("repository-wide validation accepted changed file exceeding 8 MiB limit")
+		if err := ValidateStandingPatchForScope(context.Background(), bigReq, strings.NewReader(tinyDiff), StandingScopeRepository, nil); err != nil {
+			t.Fatalf("repository-wide validation refused a large changed file: %v", err)
 		}
 	})
 
 	// Positive constrained policies: both legacy omitted scope and explicit "paths" accept allowed text changes.
 	allowedDocsPatch := "diff --git a/docs/notes.md b/docs/notes.md\n--- a/docs/notes.md\n+++ b/docs/notes.md\n@@ -1 +1 @@\n-original notes\n+updated notes\n"
 	for _, scope := range []string{"", StandingScopePaths} {
-		if err := ValidateStandingPatchForScope(context.Background(), makeReq(allowedDocsPatch), []byte(allowedDocsPatch), scope, []string{"docs/notes.md"}); err != nil {
+		if err := ValidateStandingPatchForScope(context.Background(), makeReq(allowedDocsPatch), strings.NewReader(allowedDocsPatch), scope, []string{"docs/notes.md"}); err != nil {
 			t.Fatalf("constrained scope %q rejected allowed text patch: %v", scope, err)
 		}
 	}
@@ -357,14 +389,13 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 		{"repository scope with contradictory allowed_paths fails closed", StandingScopeRepository, []string{"docs/notes.md"}, allowedDocsPatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateStandingPatchForScope(context.Background(), makeReq(tc.patch), []byte(tc.patch), tc.scope, tc.paths); err == nil {
+			if err := ValidateStandingPatchForScope(context.Background(), makeReq(tc.patch), strings.NewReader(tc.patch), tc.scope, tc.paths); err == nil {
 				t.Fatalf("expected failure for %s", tc.name)
 			}
 		})
 	}
 
 	// Adversarial unsafe patches MUST still be rejected under repository-wide scope.
-	oversizedPatch := "diff --git a/big.txt b/big.txt\nnew file mode 100644\n--- /dev/null\n+++ b/big.txt\n@@ -0,0 +1 @@\n+" + strings.Repeat("a", 1<<20+64) + "\n"
 	for _, tc := range []struct {
 		name   string
 		patch  string
@@ -427,10 +458,6 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 			patch: "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-baseline readme\n+\xff\xfe\n",
 		},
 		{
-			name:  "oversized patch exceeding 1 MiB",
-			patch: oversizedPatch,
-		},
-		{
 			name:   "mismatched patch SHA-256",
 			patch:  allowedDocsPatch,
 			digest: patchDigest("different"),
@@ -441,7 +468,7 @@ func TestValidateStandingPatchRepositoryWideAndConstrained(t *testing.T) {
 			if tc.digest != "" {
 				req.PatchSHA256 = tc.digest
 			}
-			if err := ValidateStandingPatchForScope(context.Background(), req, []byte(tc.patch), StandingScopeRepository, nil); err == nil {
+			if err := ValidateStandingPatchForScope(context.Background(), req, strings.NewReader(tc.patch), StandingScopeRepository, nil); err == nil {
 				t.Fatalf("repository-wide validation accepted unsafe patch %q", tc.name)
 			}
 		})

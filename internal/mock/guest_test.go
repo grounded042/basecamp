@@ -3,6 +3,7 @@ package mock
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -107,7 +108,11 @@ func TestRejectSubmodule(t *testing.T) {
 	gitRun(t, git, repo, nil, "init", "--quiet", "--template=")
 	gitRun(t, git, repo, nil, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("a", 40)+",submodule")
 	gitRun(t, git, repo, nil, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture")
-	_, err := gitinput.Read(context.Background(), git, repo)
+	source, err := gitinput.Read(t.Context(), git, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = source.WritePack(t.Context(), io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "submodules") {
 		t.Fatalf("expected submodule rejection, got %v", err)
 	}

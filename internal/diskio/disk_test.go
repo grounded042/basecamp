@@ -2,7 +2,6 @@ package diskio
 
 import (
 	"bytes"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -19,8 +18,10 @@ func TestRequestRoundTrip(t *testing.T) {
 		t.Fatal("request is not sector aligned")
 	}
 	got, err := ReadRequest(&buf)
-	if err != nil || !reflect.DeepEqual(got, request) {
-		t.Fatalf("got %#v, %v", got, err)
+	var pack bytes.Buffer
+	if err != nil || got.Task != request.Task || got.Source.Tree != request.Source.Tree ||
+		got.Source.WritePack(t.Context(), &pack) != nil || !bytes.Equal(pack.Bytes(), request.Source.Pack) {
+		t.Fatalf("request did not round-trip: %v", err)
 	}
 	for _, task := range []string{" \n", "nul\x00", "\xff", strings.Repeat("a", MaxTask+1)} {
 		request.Task = task

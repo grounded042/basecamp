@@ -66,7 +66,7 @@ func TestLiveHostProfile(t *testing.T) {
 	if err := writeProfile(home, addr, addr, "synthetic-capability"); err != nil {
 		t.Fatal(err)
 	}
-	app, err := startRPC(hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", policy,
+	app, err := startRPC(ctx, hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", policy,
 		path, "app-server", "--listen", "stdio://"), home, "synthetic-model"))
 	if err != nil {
 		t.Fatal(err)

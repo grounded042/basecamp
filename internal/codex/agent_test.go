@@ -70,6 +70,32 @@ func TestWaitForBoundTurn(t *testing.T) {
 	}
 }
 
+func TestRPCReadsLargeNotificationAndReportsDecodeFailure(t *testing.T) {
+	app := &rpc{messages: make(chan rpcMessage, 1), stop: make(chan struct{}), readerDone: make(chan struct{})}
+	go app.read(strings.NewReader(`{"method":"test/notification","params":{"delta":"` +
+		strings.Repeat("x", 3<<20) + `"}}` + "\n{broken\n"))
+	if m, err := app.next(t.Context()); err != nil || m.Method != "test/notification" {
+		t.Fatalf("notification = %s, %v", m.Method, err)
+	}
+	if _, err := app.next(t.Context()); err == nil || !strings.Contains(err.Error(), "decode app-server") {
+		t.Fatalf("stream failure = %v", err)
+	}
+}
+
+func TestRPCReportsFailedCommandWithoutLoggingTheCommand(t *testing.T) {
+	var progress, detail string
+	app := &rpc{
+		logCtx:  execution.WithDiagnostics(t.Context(), func(s string) { progress = s }, func(s string) { detail = s }),
+		secrets: []string{"fixture-token"},
+	}
+	app.observe(rpcMessage{Method: "item/completed", Params: []byte(`{"item":{"type":"commandExecution",
+		"exitCode":2,"command":"do not record arguments","aggregatedOutput":"missing compiler (fixture-token)"}}`)})
+	if progress != "Worker command exited with code 2." || !strings.Contains(detail, "missing compiler ([redacted])") ||
+		strings.Contains(detail, "record arguments") || strings.Contains(detail, "fixture-token") {
+		t.Fatalf("unexpected progress or diagnostic: %q, %q", progress, detail)
+	}
+}
+
 func TestFixtureRejectsOtherPathsAndCredentials(t *testing.T) {
 	for _, tc := range []struct {
 		path, bearer string
@@ -201,7 +227,7 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 		// runTurn imposes bounded control deadlines on setup/turn/start without
 		// imposing an arbitrary turn deadline on active execution.
 		go func() {
-			done <- runTurn(context.Background(), app, "long quiet build", "gpt-6.2-sol", subscriptionProvider, 0, func() error {
+			done <- runTurn(context.Background(), app, "long quiet build", 0, func() error {
 				close(readyCalled)
 				return nil
 			})
@@ -249,7 +275,7 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
-			done <- runTurn(ctx, app, "cancel active work", "gpt-6.2-sol", subscriptionProvider, 0, func() error { return nil })
+			done <- runTurn(ctx, app, "cancel active work", 0, func() error { return nil })
 		}()
 		<-started
 		cancel()

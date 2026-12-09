@@ -35,12 +35,12 @@ func TestDaemonIdentity(t *testing.T) {
 }
 
 func TestDaemonConfig(t *testing.T) {
-	valid := `{"accountId":5500,"allowStanding":true,"tools":{"tart":"/nix/store/tart/bin/tart","codex":"/Library/Basecamp/codex","publisher":"/nix/store/publisher/bin/basecamp"},"storage":{"TART_HOME":"/Volumes/Basecamp/tart"}}`
+	valid := `{"accountId":5500,"allowStanding":true,"tools":{"tart":"/nix/store/tart/bin/tart","codex":"/Library/Basecamp/codex","publisher":"/nix/store/publisher/bin/basecamp","image":"/nix/store/image/worker.raw"},"storage":{"TART_HOME":"/Volumes/Basecamp/tart"}}`
 	if _, err := parseDaemonConfig(strings.NewReader(valid)); err != nil {
 		t.Fatal(err)
 	}
-	usePolicyTools := `{"accountId":5500,"allowStanding":true,"tools":{"tart":"/nix/store/tart/bin/tart"}}`
-	if _, err := parseDaemonConfig(strings.NewReader(usePolicyTools)); err != nil {
+	mockOnly := `{"accountId":5500,"allowStanding":false,"tools":{}}`
+	if _, err := parseDaemonConfig(strings.NewReader(mockOnly)); err != nil {
 		t.Fatal(err)
 	}
 	for _, invalid := range []string{
@@ -57,26 +57,42 @@ func TestDaemonConfig(t *testing.T) {
 	}
 }
 
-func TestDaemonPolicyToolPins(t *testing.T) {
-	pins := daemonToolPins{Tart: "/nix/store/tart/bin/tart", Codex: "/Library/Basecamp/codex", Publisher: "/nix/store/publisher/bin/basecamp"}
-	p := standingPolicy{Tart: pins.Tart, Codex: pins.Codex, Publisher: pins.Publisher}
-	if err := pins.checkPolicy(p); err != nil {
+func TestDeploymentToolsLeaveAuthorizationAndAttemptsIntact(t *testing.T) {
+	dir := t.TempDir()
+	name := filepath.Join(dir, "policy.json")
+	data := []byte(`{"tart":"/retired/tart","codex":"/retired/codex","publisher":"/retired/basecamp","image":"/retired/worker.raw",
+	"publisher_sha256":"legacy","image_sha256":"legacy","repository":"owner/repo","repository_id":123,
+	"target_branch":"main","expires_at":"2035-12-09T00:00:00Z","max_attempts":3,"allowed_paths":["README.md"]}`)
+	if err := os.WriteFile(name, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := (daemonToolPins{Tart: pins.Tart}).checkPolicy(p); err != nil {
-		t.Fatalf("refused tool paths from the approved policy: %v", err)
+	if err := reserveAttempt(dir, strings.Repeat("a", 24), 3); err != nil {
+		t.Fatal(err)
 	}
-	for _, field := range []*string{&p.Tart, &p.Codex, &p.Publisher} {
-		original := *field
-		*field = "/tmp/other"
-		if err := pins.checkPolicy(p); err == nil {
-			t.Errorf("accepted a different tool in place of %s", original)
+	pin := fmt.Sprintf("%x", sha256.Sum256(data))
+	for _, prefix := range []string{"/nix/store/first", "/nix/store/second"} {
+		p, err := readStandingPolicy(name, dir, pin)
+		if err != nil {
+			t.Fatal(err)
 		}
-		*field = original
+		pins := daemonToolPins{Tart: prefix + "/tart", Codex: prefix + "/codex", Publisher: prefix + "/basecamp", Image: prefix + "/worker.raw"}
+		deployed := pins.apply(p)
+		if deployed.Tart != pins.Tart || deployed.Codex != pins.Codex || deployed.Publisher != pins.Publisher ||
+			deployed.Image != pins.Image || deployed.PublisherSHA256 != "" || deployed.ImageSHA256 != "" || !deployed.deployedTools {
+			t.Fatalf("unapplied deployment: %+v", deployed)
+		}
+		if deployed.Repository != p.Repository || deployed.RepositoryID != p.RepositoryID || deployed.TargetBranch != p.TargetBranch ||
+			deployed.ExpiresAt != p.ExpiresAt || deployed.MaxAttempts != p.MaxAttempts || deployed.policyDigest != pin ||
+			deployed.AllowedPaths[0] != p.AllowedPaths[0] {
+			t.Fatal("deployment changed registered authorization")
+		}
+		if used, err := countAttempts(dir); err != nil || used != 1 {
+			t.Fatalf("attempts after rebuild = %d, %v", used, err)
+		}
 	}
 }
 
-func TestSignedDaemonRejectsToolChangeBeforeAttempt(t *testing.T) {
+func TestSignedDaemonRejectsUntrustedDeploymentBeforeAttempt(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "standing")
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -86,7 +102,7 @@ func TestSignedDaemonRejectsToolChangeBeforeAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := filepath.Join(dir, "policy.json")
-	data := []byte(`{"tart":"/nix/store/changed/bin/tart","codex":"/Library/Basecamp/codex","publisher":"/nix/store/publisher/bin/basecamp"}`)
+	data := []byte(`{"tart":"/nix/store/changed/bin/tart","codex":"/Library/Basecamp/codex","publisher":"/nix/store/publisher/bin/basecamp","image":"/nix/store/image/worker.raw"}`)
 	if err := os.WriteFile(policy, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -95,11 +111,11 @@ func TestSignedDaemonRejectsToolChangeBeforeAttempt(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := projectRunner{dir: profiles, allowStanding: true, toolPins: &daemonToolPins{
-		Tart: "/nix/store/approved/bin/tart", Codex: "/Library/Basecamp/codex", Publisher: "/nix/store/publisher/bin/basecamp",
+		Tart: policy, Codex: "/Library/Basecamp/codex", Publisher: "/nix/store/publisher/bin/basecamp",
 	}}
 	p := control.Project{ID: "demo", Pin: fmt.Sprintf("%x", sha256.Sum256(profile))}
 	if _, err := r.Run(t.Context(), p, control.Job{ID: "fixture", Task: "Review fixture"}, func(string) error { return nil }); err == nil ||
-		!strings.Contains(err.Error(), "Tart path differs from the deployment pin") {
+		!strings.Contains(err.Error(), "unsafe root-owned path") {
 		t.Fatalf("tool pin refusal = %v", err)
 	}
 	if count, err := countAttempts(dir); count != 0 || err != nil {

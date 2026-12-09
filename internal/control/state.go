@@ -20,7 +20,7 @@ const (
 	maxProjects = 64
 	maxJobs     = 1024
 	maxPending  = 32
-	maxState    = 64 << 20
+	maxState    = execution.StateReserve
 )
 
 const (
@@ -135,9 +135,11 @@ type ProjectView struct {
 }
 
 type Event struct {
-	Time      time.Time        `json:"time"`
-	Message   string           `json:"message"`
-	Execution *execution.Event `json:"execution,omitempty"`
+	Time       time.Time        `json:"time"`
+	Message    string           `json:"message"`
+	Execution  *execution.Event `json:"execution,omitempty"`
+	Progress   bool             `json:"progress,omitempty"`
+	Diagnostic bool             `json:"diagnostic,omitempty"`
 }
 
 type Review struct {

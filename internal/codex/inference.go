@@ -1,17 +1,15 @@
 package codex
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/http/httptrace"
-	"strings"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -21,10 +19,7 @@ import (
 )
 
 const (
-	// maxInferenceInput bounds host memory for one stateless Responses API
-	// request while accommodating multi-turn coding context.
-	maxInferenceInput = 2 << 20
-	inferencePath     = "/v1/responses"
+	inferencePath = "/v1/responses"
 )
 
 type inference struct {
@@ -100,24 +95,16 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request denied", http.StatusBadRequest)
 		return
 	}
-	payload, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
+	body, size, err := g.stageRequest(r.Body)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			g.failWith(execution.RequestDenied, 0, errors.New("subscription request exceeded the host JSON memory limit"))
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			return
+		if r.Context().Err() != nil {
+			return // The local connection broke before provider dispatch.
 		}
-		// The local connection broke before any request reached the provider.
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	body, err := g.prepareRequest(payload)
-	if err != nil {
 		g.failWith(execution.RequestDenied, 0, err)
 		http.Error(w, "request denied", http.StatusBadRequest)
 		return
 	}
+	defer body.Close()
 	token, err = g.ensureAccessToken(r.Context(), token, exp)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
@@ -126,7 +113,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var connected atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
-	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(r.Context(), trace), http.MethodPost, g.target, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(r.Context(), trace), http.MethodPost, g.target, body)
 	if err != nil {
 		g.failWith(execution.ProviderUnavailable, 0, errors.New("invalid subscription destination"))
 		w.WriteHeader(http.StatusBadGateway)
@@ -136,7 +123,7 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Originator", "basecamp")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
-	req.GetBody = nil
+	req.ContentLength = size
 
 	g.mu.Lock()
 	if req.Context().Err() != nil {
@@ -156,6 +143,9 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// One POST per accounting event. RoundTrip cannot follow redirects.
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
+		if g.observe != nil {
+			execution.Detail(g.observe, "Inference transport", err.Error(), token, g.localToken)
+		}
 		switch {
 		case g.observe != nil && g.observe.Err() != nil:
 			g.failWith(execution.ProviderUnavailable, 0, context.Cause(g.observe))
@@ -174,27 +164,21 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.rejectResponse(w, resp.StatusCode)
 		return
 	}
-	if encoding := resp.Header.Values("Content-Encoding"); len(encoding) != 0 &&
-		(len(encoding) != 1 || !strings.EqualFold(encoding[0], "identity")) {
-		g.failWith(execution.StreamEncodingUnsupported, 0, errors.New("subscription provider used an unsupported response encoding"))
-		w.WriteHeader(http.StatusBadGateway)
-		return
+	// Codex owns SSE parsing and retry behavior. The provider sometimes
+	// omits Content-Type, so supply the requested protocol as the default.
+	media := resp.Header.Get("Content-Type")
+	if media == "" {
+		media = "text/event-stream"
 	}
-	mediaHeaders := resp.Header.Values("Content-Type")
-	// The fixed SIWC route has returned successful streams without a media
-	// type. Codex owns SSE parsing and decides when its turn has completed.
-	if len(mediaHeaders) != 0 || req.URL.String() != subscriptionURL {
-		media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-		if len(mediaHeaders) != 1 || err != nil || media != "text/event-stream" {
-			g.failWith(execution.StreamMediaUnexpected, 0, errors.New("subscription provider response is not an event stream"))
-			w.WriteHeader(http.StatusBadGateway)
-			return
-		}
+	w.Header().Set("Content-Type", media)
+	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
 	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	n, err := streamResponse(w, resp.Body)
+	if err != nil && r.Context().Err() == nil && g.observe != nil {
+		execution.Detail(g.observe, "Inference stream", err.Error(), token, g.localToken)
+	}
 	switch {
 	case g.observe != nil && g.observe.Err() != nil:
 		g.failWith(execution.StreamInvalid, 0, context.Cause(g.observe))
@@ -237,6 +221,9 @@ func (g *inference) interrupt(reason execution.Reason, status int, cause error, 
 	g.interrupted++
 	g.streamed = g.streamed || streamed
 	g.lastInterruption = cause
+	if g.observe != nil {
+		execution.Detail(g.observe, "Inference", cause.Error())
+	}
 	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: reason, HTTPStatus: status}); err != nil {
 		g.failure = err
 	}
@@ -305,95 +292,214 @@ func (g *inference) failSubscriptionRenewal(reason execution.Reason, httpStatus 
 	}
 }
 
-func (g *inference) prepareRequest(body []byte) ([]byte, error) {
-	// Validate and send the same JSON object. This removes ambiguity from
-	// repeated keys and preserves positional values and numeric precision.
-	var request map[string]any
-	decoder := json.NewDecoder(bytes.NewReader(body))
-	decoder.UseNumber()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF ||
-		request["model"] != g.model || request["stream"] != true {
-		return nil, errors.New("subscription request must use the configured model and stream")
+func (g *inference) stageRequest(body io.Reader) (_ *os.File, size int64, err error) {
+	file, err := os.CreateTemp("", "basecamp-inference-")
+	if err != nil {
+		return nil, 0, fmt.Errorf("create private inference spool: %w", err)
 	}
-	// Use an allowlist for the SIWC preview. In particular there are no
-	// background, continuation, paid tier, or hosted-tool operations.
-	for field := range request {
-		switch field {
-		case "model", "stream", "store", "input", "tool_choice", "parallel_tool_calls", "reasoning", "include", "text":
-		case "client_metadata", "prompt_cache_key":
-			delete(request, field) // optional client telemetry and cache metadata
-		default:
-			return nil, errors.New("subscription request contains an unsupported field")
+	defer func() {
+		if err != nil {
+			file.Close()
 		}
+	}()
+	// Keep the file accessible only through this fd, including after a crash.
+	if err := os.Remove(file.Name()); err != nil {
+		return nil, 0, err
 	}
-	if request["store"] != false || request["tool_choice"] != "auto" || request["parallel_tool_calls"] != false {
-		return nil, errors.New("subscription requires stateless sequential tools")
+	if err := g.normalizeRequest(execution.WorkFile{File: file}, body); err != nil {
+		return nil, 0, err
 	}
-	if reasoning, ok := request["reasoning"].(map[string]any); !ok || reasoning["effort"] != "low" {
-		return nil, errors.New("subscription requires low reasoning effort")
+	size, err = file.Seek(0, io.SeekCurrent)
+	if err == nil {
+		_, err = file.Seek(0, io.SeekStart)
 	}
-	if err := validateWorkerToolInput(request["input"]); err != nil {
-		return nil, err
-	}
-	normalized, err := json.Marshal(request)
-	if err != nil || len(normalized) > maxInferenceInput {
-		return nil, errors.New("subscription request exceeded JSON size policy")
-	}
-	return normalized, nil
+	return file, size, err
 }
 
-func validateWorkerToolInput(value any) error {
-	input, ok := value.([]any)
-	if !ok {
-		return errors.New("subscription requires an input array")
+func (g *inference) normalizeRequest(out io.Writer, body io.Reader) error {
+	// Stage the validated request before sending the credential upstream.
+	// Decode and canonicalize one item at a time so duplicate keys cannot
+	// make the provider interpret a different request from the guard.
+	// The native decoder retains one value and may allocate additional
+	// objects for its nested members. Size the decode window from the
+	// memory the OS can reclaim, reserving room for that amplification.
+	window, err := requestDecodeWindow()
+	if err != nil {
+		return err
 	}
-	var command, patch bool
-	declarations := 0
-	for _, value := range input {
-		item, ok := value.(map[string]any)
-		if !ok || item["role"] == "system" {
-			return errors.New("subscription request contains unsupported input")
+	input := &io.LimitedReader{R: body, N: window}
+	decoder := json.NewDecoder(input)
+	decoder.UseNumber()
+	endOffset := window
+	reset := func() {
+		// The decoder can read ahead into the next value. Account for
+		// those bytes in the new read window as well.
+		nextEnd := decoder.InputOffset() + window
+		input.N += nextEnd - endOffset
+		endOffset = nextEnd
+	}
+	token := func() (json.Token, error) {
+		reset()
+		return decoder.Token()
+	}
+	encode := json.NewEncoder(out)
+	open, err := token()
+	if err != nil || open != json.Delim('{') {
+		return errors.New("subscription request must be a JSON object")
+	}
+	if _, err := io.WriteString(out, "{"); err != nil {
+		return err
+	}
+	fields := make(map[string]bool)
+	wroteField := false
+	for reset(); decoder.More(); reset() {
+		key, err := token()
+		field, ok := key.(string)
+		if err != nil || !ok || fields[field] {
+			return errors.New("subscription request contains an invalid or repeated field")
 		}
-		if item["type"] != "additional_tools" {
+		fields[field] = true
+		switch field {
+		case "model", "stream", "store", "input", "tool_choice", "parallel_tool_calls", "reasoning", "include", "text", "client_metadata", "prompt_cache_key":
+		default:
+			return errors.New("subscription request contains an unsupported field")
+		}
+		skip := field == "client_metadata" || field == "prompt_cache_key"
+		if !skip {
+			prefix := ""
+			if wroteField {
+				prefix = ","
+			}
+			if _, err := fmt.Fprintf(out, "%s%q:", prefix, field); err != nil {
+				return err
+			}
+			wroteField = true
+		}
+		if field == "input" {
+			if err := normalizeInput(out, decoder, reset); err != nil {
+				return err
+			}
 			continue
 		}
-		declarations++
-		namespaces, ok := item["tools"].([]any)
-		if !ok || len(namespaces) != 1 || item["role"] != "developer" || declarations != 1 {
-			return errors.New("subscription requires a single developer tool namespace")
+		var value any
+		reset()
+		if err := decoder.Decode(&value); err != nil {
+			return errors.New("subscription request has invalid JSON or exceeded the available request decoding memory")
 		}
-		namespace, ok := namespaces[0].(map[string]any)
-		if !ok || namespace["type"] != "namespace" || namespace["name"] != "functions" {
-			return errors.New("subscription request contains an unapproved tool namespace")
-		}
-		tools, _ := namespace["tools"].([]any)
-		for _, value := range tools {
-			tool, ok := value.(map[string]any)
-			if !ok {
-				return errors.New("subscription request contains malformed tools")
+		switch field {
+		case "model":
+			if value != g.model {
+				return errors.New("subscription request selected a different model")
 			}
-			switch {
-			case tool["type"] == "function" && tool["name"] == "exec_command":
-				command = true
-			case tool["type"] == "custom" && tool["name"] == "apply_patch":
-				patch = true
-			case tool["type"] == "function" && tool["name"] == "write_stdin":
-			default:
-				return errors.New("subscription request contains an unapproved tool")
+		case "stream", "store":
+			if value != (field == "stream") {
+				return errors.New("subscription requires a stateless stream")
+			}
+		case "tool_choice":
+			if value != "auto" {
+				return errors.New("subscription requires automatic tool choice")
+			}
+		case "parallel_tool_calls":
+			if value != false {
+				return errors.New("subscription requires sequential tool calls")
+			}
+		case "reasoning":
+			if reasoning, ok := value.(map[string]any); !ok || reasoning["effort"] != "low" {
+				return errors.New("subscription requires low reasoning effort")
+			}
+		}
+		if !skip {
+			if err := encode.Encode(value); err != nil {
+				return err
 			}
 		}
 	}
-	// Codex sends tool-free requests when it compacts the conversation.
-	if declarations != 0 && (!command || !patch) {
-		return errors.New("subscription requires the direct worker shell and patch tools in a tool declaration")
+	end, err := token()
+	_, trailing := token()
+	if err != nil || end != json.Delim('}') || trailing != io.EOF || input.N == 0 ||
+		!fields["model"] || !fields["stream"] || !fields["store"] || !fields["input"] || !fields["reasoning"] {
+		return errors.New("subscription request is incomplete or has trailing data")
 	}
-	return nil
+	_, err = io.WriteString(out, "}")
+	return err
+}
+
+func normalizeInput(out io.Writer, decoder *json.Decoder, reset func()) error {
+	reset()
+	open, err := decoder.Token()
+	if err != nil || open != json.Delim('[') {
+		return errors.New("subscription requires an input array")
+	}
+	if _, err := io.WriteString(out, "["); err != nil {
+		return err
+	}
+	encoder := json.NewEncoder(out)
+	first, declared := true, false
+	for reset(); decoder.More(); reset() {
+		var item map[string]any
+		if err := decoder.Decode(&item); err != nil || item == nil || item["role"] == "system" {
+			return errors.New("subscription input is unsupported or exceeded the available request decoding memory")
+		}
+		if item["type"] == "additional_tools" {
+			if declared || !workerTools(item) {
+				return errors.New("subscription request declares an unapproved tool")
+			}
+			declared = true
+		}
+		if !first {
+			if _, err := io.WriteString(out, ","); err != nil {
+				return err
+			}
+		}
+		first = false
+		if err := encoder.Encode(item); err != nil {
+			return err
+		}
+	}
+	reset()
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim(']') {
+		return errors.New("subscription request has an incomplete input array")
+	}
+	_, err = io.WriteString(out, "]")
+	return err
+}
+
+func workerTools(item map[string]any) bool {
+	namespaces, ok := item["tools"].([]any)
+	if !ok || len(namespaces) != 1 || item["role"] != "developer" {
+		return false
+	}
+	namespace, ok := namespaces[0].(map[string]any)
+	if !ok || namespace["type"] != "namespace" || namespace["name"] != "functions" {
+		return false
+	}
+	tools, ok := namespace["tools"].([]any)
+	if !ok {
+		return false
+	}
+	for _, value := range tools {
+		tool, ok := value.(map[string]any)
+		if !ok {
+			return false
+		}
+		switch {
+		case tool["type"] == "function" && (tool["name"] == "exec_command" || tool["name"] == "write_stdin"):
+		case tool["type"] == "custom" && tool["name"] == "apply_patch":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (g *inference) failWith(reason execution.Reason, status int, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.failure == nil {
+		if g.observe != nil {
+			execution.Detail(g.observe, "Inference", err.Error(), g.accessToken, g.localToken)
+		}
 		e := execution.Failure(execution.Provider, reason, err)
 		e.HTTPStatus = status
 		g.failure = errors.Join(err, g.record(e))

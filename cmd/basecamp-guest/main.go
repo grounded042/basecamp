@@ -44,7 +44,7 @@ func job(git string) ([]byte, int) {
 		return nil, 2
 	}
 	req, err := diskio.ReadRequest(in)
-	in.Close()
+	defer in.Close()
 	if err != nil {
 		return nil, 2
 	}

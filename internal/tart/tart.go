@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/job"
 )
 
@@ -26,9 +27,10 @@ const (
 )
 
 type Provisioner struct {
-	Tart   string
-	Image  string
-	SHA256 string
+	Tart            string
+	Image           string
+	SHA256          string
+	DeploymentImage bool // caller verified the immutable, root-controlled image
 }
 
 type worker struct {
@@ -45,7 +47,7 @@ func (p Provisioner) Provision(ctx context.Context) (job.Worker, error) {
 		return nil, errors.New("Tart jobs require an unprivileged Apple Silicon macOS host")
 	}
 	digest, err := hex.DecodeString(p.SHA256)
-	if err != nil || len(digest) != sha256.Size {
+	if !p.DeploymentImage && (err != nil || len(digest) != sha256.Size) {
 		return nil, errors.New("provide the job image's reviewed SHA-256")
 	}
 	info, err := os.Stat(p.Image)
@@ -152,12 +154,20 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 	}
 	version, err := cmd.Output()
 	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			execution.Detail(ctx, "Tart version stderr", string(exit.Stderr))
+		}
 		return fmt.Errorf("check Tart version: %w", err)
 	}
 	if strings.TrimSpace(string(version)) != Version {
+		execution.Detail(ctx, "Tart version", string(version))
 		return fmt.Errorf("offline attachment requires reviewed Tart %s", Version)
 	}
-	if err := w.checked(ctx, "create", "--linux", "--disk-format", "raw", "--disk-size", "40", vmName); err != nil {
+	create, stopCreate := context.WithTimeout(ctx, 45*time.Second)
+	err = w.checked(create, "create", "--linux", "--disk-format", "raw", "--disk-size", "40", vmName)
+	stopCreate()
+	if err != nil {
 		return err
 	}
 	if err := w.checked(ctx, "set", "--cpu", "4", "--memory", "4096", "--disk", image, vmName); err != nil {
@@ -175,8 +185,10 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 	if !copyInfo.Mode().IsRegular() || copyInfo.Size() != sourceInfo.Size() || os.SameFile(sourceInfo, copyInfo) {
 		return errors.New("Tart root disk is not a separate regular file")
 	}
-	if err := verify(ctx, path, digest); err != nil {
-		return err
+	if digest != "" {
+		if err := verify(ctx, path, digest); err != nil {
+			return err
+		}
 	}
 	return os.Chmod(path, 0o600)
 }
@@ -241,28 +253,16 @@ func (w *worker) checked(ctx context.Context, args ...string) error {
 }
 
 func run(ctx context.Context, cmd *exec.Cmd) error {
-	diag := tailBuffer{max: 4096}
-	cmd.Stdout, cmd.Stderr = &diag, &diag
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return fmt.Errorf("Tart %s: %w (%q)", cmd.Args[1], err, strings.TrimSpace(string(diag.data)))
+	source := "Tart " + cmd.Args[1]
+	diag := execution.DiagnosticWriter(ctx, source)
+	defer diag.Close()
+	cmd.Stdout, cmd.Stderr = diag, diag
+	err := cmd.Run()
+	if err != nil {
+		execution.Detail(ctx, source, err.Error())
+		return fmt.Errorf("%s: %w", source, errors.Join(err, context.Cause(ctx)))
 	}
 	return nil
-}
-
-type tailBuffer struct {
-	data []byte
-	max  int
-}
-
-func (b *tailBuffer) Write(p []byte) (int, error) {
-	b.data = append(b.data, p...)
-	if len(b.data) > b.max {
-		b.data = append(b.data[:0], b.data[len(b.data)-b.max:]...)
-	}
-	return len(p), nil
 }
 
 func verify(ctx context.Context, path, digest string) error {
@@ -302,9 +302,13 @@ func (w *worker) bootOffline(ctx context.Context, input, result string) error {
 }
 
 func (w *worker) bootCommand(ctx context.Context, input, result string) (*exec.Cmd, error) {
-	cmd, err := w.command(ctx, "run", "--no-graphics", "--no-audio", "--no-clipboard",
+	args := []string{"run", "--no-graphics", "--no-audio", "--no-clipboard",
 		"--no-pointer", "--no-keyboard", "--net-softnet",
-		"--disk="+input+":ro", "--disk="+result, "--", vmName)
+		"--disk=" + input + ":ro"}
+	if result != "" {
+		args = append(args, "--disk="+result)
+	}
+	cmd, err := w.command(ctx, append(args, "--", vmName)...)
 	if err != nil {
 		return nil, err
 	}

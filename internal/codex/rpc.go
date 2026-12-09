@@ -1,7 +1,6 @@
 package codex
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 type rpcMessage struct {
@@ -18,21 +20,27 @@ type rpcMessage struct {
 	Params json.RawMessage `json:"params,omitempty"`
 	Result json.RawMessage `json:"result,omitempty"`
 	Error  *struct {
-		Code int `json:"code"`
+		Code    int    `json:"code"`
+		Message string `json:"message"`
 	} `json:"error,omitempty"`
 }
 
 type rpc struct {
-	cmd        *exec.Cmd
-	input      *os.File
-	messages   chan rpcMessage
-	stop       chan struct{}
-	readerDone chan struct{}
-	counter    int
-	terminal   *rpcMessage
+	cmd         *exec.Cmd
+	input       *os.File
+	messages    chan rpcMessage
+	stop        chan struct{}
+	readerDone  chan struct{}
+	counter     int
+	terminal    *rpcMessage
+	readErr     error
+	stderr      io.WriteCloser
+	terminalLog io.WriteCloser
+	logCtx      context.Context
+	secrets     []string
 }
 
-func startRPC(cmd *exec.Cmd) (*rpc, error) {
+func startRPC(ctx context.Context, cmd *exec.Cmd, secrets ...string) (*rpc, error) {
 	child, input, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -40,17 +48,23 @@ func startRPC(cmd *exec.Cmd) (*rpc, error) {
 	defer child.Close()
 	cmd.Stdin = child
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = 3 * time.Second
 	output, err := cmd.StdoutPipe()
 	if err != nil {
 		input.Close()
 		return nil, err
 	}
+	r := &rpc{cmd: cmd, input: input, messages: make(chan rpcMessage), stop: make(chan struct{}), readerDone: make(chan struct{}),
+		logCtx: ctx, secrets: secrets}
+	r.stderr = execution.DiagnosticWriter(ctx, "Codex stderr", secrets...)
+	r.terminalLog = execution.DiagnosticWriter(ctx, "Worker terminal", secrets...)
+	cmd.Stderr = r.stderr
 	if err := cmd.Start(); err != nil {
 		input.Close()
 		output.Close()
+		r.stderr.Close()
 		return nil, err
 	}
-	r := &rpc{cmd: cmd, input: input, messages: make(chan rpcMessage, 16), stop: make(chan struct{}), readerDone: make(chan struct{})}
 	go r.read(output)
 	return r, nil
 }
@@ -58,12 +72,26 @@ func startRPC(cmd *exec.Cmd) (*rpc, error) {
 func (r *rpc) read(output io.Reader) {
 	defer close(r.readerDone)
 	defer close(r.messages)
-	scanner := bufio.NewScanner(output)
-	scanner.Buffer(make([]byte, 8192), 2<<20)
-	for scanner.Scan() {
+	decoder := json.NewDecoder(output)
+	for {
 		var m rpcMessage
-		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
+		if err := decoder.Decode(&m); err != nil {
+			r.readErr = fmt.Errorf("decode app-server message at byte %d: %w", decoder.InputOffset(), err)
 			return
+		}
+		switch m.Method {
+		case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+			if r.terminalLog != nil {
+				var delta struct {
+					Delta string `json:"delta"`
+				}
+				if json.Unmarshal(m.Params, &delta) == nil {
+					_, _ = io.WriteString(r.terminalLog, delta.Delta)
+				}
+			}
+			continue
+		case "item/agentMessage/delta":
+			continue
 		}
 		select {
 		case r.messages <- m:
@@ -78,8 +106,17 @@ func (r *rpc) close() {
 	r.input.Close()
 	// The dedicated process group contains the host wrapper and app-server.
 	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
-	_ = r.cmd.Wait()
+	err := r.cmd.Wait()
 	<-r.readerDone
+	r.stderr.Close()
+	r.terminalLog.Close()
+	if err != nil {
+		if status, ok := err.(*exec.ExitError); ok && status.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
+			execution.Detail(r.logCtx, "Codex app-server", fmt.Sprintf("process group stopped during teardown (%v)", err))
+		} else {
+			execution.Detail(r.logCtx, "Codex app-server", err.Error())
+		}
+	}
 }
 
 func (r *rpc) send(ctx context.Context, method string, id int, params any) error {
@@ -113,11 +150,13 @@ func (r *rpc) next(ctx context.Context) (rpcMessage, error) {
 			return rpcMessage{}, context.Cause(ctx)
 		}
 		if !ok {
-			return rpcMessage{}, errors.New("app-server stream closed")
+			return rpcMessage{}, errors.Join(errors.New("app-server stream closed"), r.readErr)
 		}
 		if m.Method != "" && len(m.ID) != 0 {
+			r.detail("Unsupported Codex server request", m.Method)
 			return rpcMessage{}, errors.New("unexpected app-server request")
 		}
+		r.observe(m)
 		return m, nil
 	case <-ctx.Done():
 		return rpcMessage{}, context.Cause(ctx)
@@ -136,19 +175,14 @@ func (r *rpc) call(ctx context.Context, method string, params, result any) error
 			return fmt.Errorf("app-server %s: %w", method, err)
 		}
 		if m.Method == "turn/completed" {
-			if r.terminal != nil {
-				return errors.New("multiple terminal turn events")
-			}
 			r.terminal = &m
 		}
 		if string(m.ID) != fmt.Sprint(id) {
 			continue
 		}
 		if m.Error != nil {
+			r.detail("Codex "+method, m.Error.Message)
 			return fmt.Errorf("app-server rejected %s (RPC code %d)", method, m.Error.Code)
-		}
-		if len(m.Result) == 0 {
-			return errors.New("app-server response has no result")
 		}
 		if result == nil {
 			return nil
@@ -160,6 +194,10 @@ func (r *rpc) call(ctx context.Context, method string, params, result any) error
 type turn struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
+	Error  *struct {
+		Message           string `json:"message"`
+		AdditionalDetails string `json:"additionalDetails"`
+	} `json:"error"`
 }
 
 func (r *rpc) waitTurn(ctx context.Context, threadID, turnID string) error {
@@ -189,8 +227,92 @@ func (r *rpc) waitTurn(ctx context.Context, threadID, turnID string) error {
 			return errors.New("received terminal event for a different thread or turn")
 		}
 		if completed.Turn.Status != "completed" {
-			return errors.New("Codex turn did not complete successfully")
+			if e := completed.Turn.Error; e != nil {
+				r.detail("Codex turn", e.Message+"\n"+e.AdditionalDetails)
+			}
+			return fmt.Errorf("Codex turn ended with status %q", completed.Turn.Status)
 		}
 		return context.Cause(ctx)
+	}
+}
+
+func (r *rpc) detail(source, message string) {
+	if r.logCtx != nil {
+		execution.Detail(r.logCtx, source, message, r.secrets...)
+	}
+}
+
+func (r *rpc) observe(m rpcMessage) {
+	if r.logCtx == nil {
+		return
+	}
+	switch m.Method {
+	case "error":
+		var notice struct {
+			Error struct {
+				Message           string `json:"message"`
+				AdditionalDetails string `json:"additionalDetails"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(m.Params, &notice) == nil {
+			r.detail("Codex notification", notice.Error.Message+"\n"+notice.Error.AdditionalDetails)
+		}
+	case "item/started", "item/completed":
+		var notice struct {
+			Item struct {
+				Type             string     `json:"type"`
+				Status           string     `json:"status"`
+				ExitCode         *int       `json:"exitCode"`
+				AggregatedOutput string     `json:"aggregatedOutput"`
+				Changes          []struct{} `json:"changes"`
+				CommandActions   []struct {
+					Type string `json:"type"`
+				} `json:"commandActions"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(m.Params, &notice) != nil {
+			return
+		}
+		start := m.Method == "item/started"
+		switch notice.Item.Type {
+		case "commandExecution":
+			action := "Worker command"
+			if len(notice.Item.CommandActions) == 1 {
+				switch notice.Item.CommandActions[0].Type {
+				case "read":
+					action = "Worker file read"
+				case "search":
+					action = "Worker search"
+				case "listFiles":
+					action = "Worker file listing"
+				}
+			}
+			if start {
+				execution.Progress(r.logCtx, action+" started.")
+			} else if notice.Item.ExitCode != nil {
+				execution.Progress(r.logCtx, fmt.Sprintf("%s exited with code %d.", action, *notice.Item.ExitCode))
+				if *notice.Item.ExitCode != 0 {
+					r.detail("Failed worker command output", notice.Item.AggregatedOutput)
+				}
+			} else {
+				execution.Progress(r.logCtx, action+" ended without an exit code.")
+			}
+		case "fileChange":
+			if !start {
+				if notice.Item.Status == "failed" || notice.Item.Status == "declined" {
+					execution.Progress(r.logCtx, "A Codex file change failed.")
+				} else {
+					execution.Progress(r.logCtx, fmt.Sprintf("Codex finished a change affecting %d file(s).", len(notice.Item.Changes)))
+				}
+			}
+		case "plan":
+			if !start {
+				execution.Progress(r.logCtx, "Codex updated its plan.")
+			}
+		case "contextCompaction":
+			if !start {
+				execution.Progress(r.logCtx, "Codex compacted its context.")
+			}
+		}
 	}
 }

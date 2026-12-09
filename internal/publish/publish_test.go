@@ -130,7 +130,8 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := patchDigest(textPatch)
-	prepared, err := preparePatch(context.Background(), git, source, base, []byte(textPatch), digest)
+	prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(textPatch), digest, nil)
+	defer prepared.close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +610,8 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	injDigest := patchDigest(injectionPatch)
-	injPrepared, err := preparePatch(t.Context(), git, source, base, []byte(injectionPatch), injDigest)
+	injPrepared, err := preparePatch(t.Context(), git, source, base, strings.NewReader(injectionPatch), injDigest, nil)
+	defer injPrepared.close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2076,6 +2078,20 @@ func TestDefaultBranchResolutionAndExplicitTargetSelection(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("verifyOnly failed on non-main default branch repo: %v", err)
 		}
+		st.mu.Lock()
+		st.refs["trunk"] = c1
+		st.mu.Unlock()
+		preflight := Request{
+			Repository: "owner/repo", RepositoryID: 7, Source: source, Base: b0,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true, RequireCurrentBase: true,
+		}
+		if _, err := api.publish(t.Context(), git, preflight); err == nil || !strings.Contains(err.Error(), "mirror is behind") {
+			t.Fatalf("preflight accepted an old mirror base: %v", err)
+		}
+		preflight.Base = c1
+		if _, err := api.publish(t.Context(), git, preflight); err != nil {
+			t.Fatalf("preflight refused the current branch head: %v", err)
+		}
 
 		// 3. Immutable task assignment established from resolved default branch publishes PRs targeting "trunk".
 		recPath := filepath.Join(privateTaskDir(t), "task-trunk.json")
@@ -2217,7 +2233,8 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 	if err := os.WriteFile(patchPath, []byte(repoWidePatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := preparePatch(context.Background(), git, source, base, []byte(repoWidePatch), digest)
+	prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(repoWidePatch), digest, nil)
+	defer prepared.close()
 	if err != nil {
 		t.Fatalf("preparePatch repo-wide: %v", err)
 	}

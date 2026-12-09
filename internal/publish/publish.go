@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 )
@@ -38,8 +37,9 @@ type Request struct {
 	InstallationID int64
 	KeyDir         string
 
-	VerifyOnly    bool
-	ReconcileOnly bool
+	VerifyOnly         bool
+	RequireCurrentBase bool
+	ReconcileOnly      bool
 }
 
 type Result struct {
@@ -129,9 +129,6 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 			}
 			parentCommit = rec.PendingIntent.ParentCommit
 		} else {
-			if len(rec.PublishedCommits) >= maxPublishedCommits {
-				return Result{}, errors.New("task reached the maximum published commit count")
-			}
 			parentCommit = rec.ExpectedParentCommit()
 		}
 		if err := execution.Mark(ctx, execution.PublisherPatch, execution.Started); err != nil {
@@ -140,11 +137,13 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		if !filepath.IsAbs(r.Source) || !filepath.IsAbs(r.PatchFile) {
 			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("expected absolute source and patch paths"))
 		}
-		patch, err := readRegular(r.PatchFile, diskio.MaxPatch, false)
+		patch, err := OpenPatch(r.PatchFile)
 		if err != nil {
-			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("could not read a bounded, regular patch artifact"))
+			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, err)
 		}
-		prepared, err = preparePatch(ctx, git, r.Source, parentCommit, patch, r.PatchSHA256)
+		prepared, err = preparePatch(ctx, git, r.Source, parentCommit, patch, r.PatchSHA256, nil)
+		patch.Close()
+		defer prepared.close()
 		if err == nil && rec.PendingIntent != nil && prepared.resultTree != rec.PendingIntent.TreeSHA {
 			err = errors.New("patch tree does not match the recorded pending publishing intent")
 		}
@@ -245,6 +244,15 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		PatchSHA256:  r.PatchSHA256,
 		UpdateRef:    isUpdate,
 	}
+	confirmed := rec
+	confirmed.LastPublishedCommit = commit
+	confirmed.PublishedCommits = append(slices.Clone(rec.PublishedCommits), commit)
+	draftIntent := *rec.PendingIntent
+	draftIntent.Phase = IntentDraftPR
+	confirmed.PendingIntent = &draftIntent
+	if _, err := marshalTaskRecord(confirmed); err != nil {
+		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+	}
 	if err := taskLock.save(rec); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
@@ -301,16 +309,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		}
 		result.Branch = a.PublishBranch
 		result.Commit = commit
-		rec.LastPublishedCommit = commit
-		rec.PublishedCommits = append(slices.Clone(rec.PublishedCommits), commit)
-		rec.PendingIntent = &PublishIntent{
-			Phase:        IntentDraftPR,
-			ParentCommit: parentCommit,
-			TreeSHA:      prepared.resultTree,
-			CommitSHA:    commit,
-			PatchSHA256:  r.PatchSHA256,
-			UpdateRef:    isUpdate,
-		}
+		rec = confirmed
 		return taskLock.save(rec)
 	}); err != nil {
 		return result, err
@@ -383,8 +382,12 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 			if err != nil || gitinput.ObjectFormat(baseTree) != "sha1" {
 				return errors.New("pinned local base tree is unavailable")
 			}
-			if err := g.verifyTargetBranchExists(ctx, repo, token, targetBranch); err != nil {
+			head, err := g.targetBranchHead(ctx, repo, token, targetBranch)
+			if err != nil {
 				return err
+			}
+			if r.RequireCurrentBase && head != r.Base {
+				return errors.New("approved local mirror is behind the GitHub target branch and the public fetch did not succeed")
 			}
 			return g.verifyCommit(ctx, repo, token, r.Base, baseTree, "")
 		}); err != nil {
@@ -757,14 +760,19 @@ type gitCommit struct {
 }
 
 func (g githubAPI) verifyTargetBranchExists(ctx context.Context, repo, token, targetBranch string) error {
+	_, err := g.targetBranchHead(ctx, repo, token, targetBranch)
+	return err
+}
+
+func (g githubAPI) targetBranchHead(ctx context.Context, repo, token, targetBranch string) (string, error) {
 	var head gitRef
 	if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+targetBranch, token, http.StatusOK, nil, &head); err != nil {
-		return err
+		return "", err
 	}
 	if head.Ref != "refs/heads/"+targetBranch || head.Object.Type != "commit" || gitinput.ObjectFormat(head.Object.SHA) != "sha1" {
-		return errors.New("GitHub target branch reference is invalid")
+		return "", errors.New("GitHub target branch reference is invalid")
 	}
-	return nil
+	return head.Object.SHA, nil
 }
 
 func (g githubAPI) verifyCommit(ctx context.Context, repo, token, sha, wantTree, wantParent string) error {
@@ -787,7 +795,7 @@ func (g githubAPI) verifyCommit(ctx context.Context, repo, token, sha, wantTree,
 }
 
 func (g githubAPI) verifyAncestry(ctx context.Context, repo, token, startCommit string, chain []string) error {
-	if len(chain) == 0 || len(chain) > maxPublishedCommits {
+	if len(chain) == 0 {
 		return errors.New("invalid task commit chain for ancestry verification")
 	}
 	expectedParent := startCommit
@@ -826,15 +834,9 @@ func (g githubAPI) checkRemoteBranchPrecondition(ctx context.Context, repo, toke
 }
 
 func (g githubAPI) createCommit(ctx context.Context, repo, token, taskID, parent string, p preparedPatch) (string, error) {
-	entries := make([]map[string]any, len(p.entries))
-	for i, entry := range p.entries {
-		entries[i] = entry.apiEntry()
-	}
-	var tree struct {
-		SHA string `json:"sha"`
-	}
+	var tree treeAck
 	if err := g.call(ctx, http.MethodPost, repo+"/git/trees", token, http.StatusCreated,
-		map[string]any{"base_tree": p.baseTree, "tree": entries}, &tree); err != nil {
+		p.tree, &tree); err != nil {
 		return "", err
 	}
 	if tree.SHA != p.resultTree {

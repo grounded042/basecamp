@@ -3,6 +3,7 @@ package job
 import (
 	"context"
 	"crypto/sha256"
+	"io"
 	"net"
 )
 
@@ -16,6 +17,6 @@ type RemoteWorker interface {
 type RemoteSession interface {
 	Dial(context.Context) (net.Conn, error)
 	Done() <-chan struct{}
-	Finish(context.Context) ([]byte, error)
+	Finish(context.Context, io.Writer) error
 	Close()
 }

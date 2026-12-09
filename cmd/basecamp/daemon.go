@@ -25,6 +25,7 @@ type daemonToolPins struct {
 	Tart      string `json:"tart"`
 	Codex     string `json:"codex"`
 	Publisher string `json:"publisher"`
+	Image     string `json:"image"`
 }
 
 func parseDaemonConfig(r io.Reader) (daemonConfig, error) {
@@ -39,15 +40,11 @@ func parseDaemonConfig(r io.Reader) (daemonConfig, error) {
 	if dec.Decode(&cfg) != nil || dec.Decode(new(any)) != io.EOF || cfg.AccountID < 502 || cfg.AccountID > 59999 {
 		return cfg, errors.New("invalid daemon configuration")
 	}
-	paths := []string{cfg.Tools.Tart}
-	for _, path := range []string{cfg.Tools.Codex, cfg.Tools.Publisher} {
-		if path != "" {
-			paths = append(paths, path)
-		}
-	}
-	for _, path := range paths {
-		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-			return cfg, errors.New("daemon tools require absolute pinned paths")
+	if cfg.AllowStanding {
+		for _, path := range []string{cfg.Tools.Tart, cfg.Tools.Codex, cfg.Tools.Publisher, cfg.Tools.Image} {
+			if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+				return cfg, errors.New("standing execution requires absolute deployment paths for Tart, Codex, publisher and worker image")
+			}
 		}
 	}
 	for name := range cfg.Storage {
@@ -60,6 +57,26 @@ func parseDaemonConfig(r io.Reader) (daemonConfig, error) {
 	return cfg, nil
 }
 
+func loadDaemonConfig(path string) (daemonConfig, error) {
+	if err := checkRootPath(path, false); err != nil {
+		return daemonConfig{}, fmt.Errorf("daemon configuration: %w", err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return daemonConfig{}, err
+	}
+	cfg, err := parseDaemonConfig(file)
+	if err := errors.Join(err, file.Close()); err != nil {
+		return daemonConfig{}, err
+	}
+	groups, err := os.Getgroups()
+	if err != nil {
+		return daemonConfig{}, err
+	}
+	ids := [4]int{os.Getuid(), os.Geteuid(), os.Getgid(), os.Getegid()}
+	return cfg, checkDaemonIdentity(cfg.AccountID, ids, groups)
+}
+
 // ids contains the real and effective UID, then the real and effective GID.
 func checkDaemonIdentity(id int, ids [4]int, groups []int) error {
 	if id < 502 || id > 59999 || ids != [4]int{id, id, id, id} ||
@@ -69,17 +86,22 @@ func checkDaemonIdentity(id int, ids [4]int, groups []int) error {
 	return nil
 }
 
-func (pins daemonToolPins) checkPolicy(p standingPolicy) error {
-	switch {
-	case p.Tart != pins.Tart:
-		return errors.New("standing Tart path differs from the deployment pin")
-	case pins.Codex != "" && p.Codex != pins.Codex:
-		return errors.New("standing Codex path differs from the deployment pin")
-	case pins.Publisher != "" && p.Publisher != pins.Publisher:
-		return errors.New("standing publisher path differs from the deployment pin")
-	default:
-		return nil
+func (pins daemonToolPins) check() error {
+	for _, executable := range []string{pins.Tart, pins.Codex, pins.Publisher} {
+		if err := checkRootPath(executable, true); err != nil {
+			return err
+		}
 	}
+	return checkRootPath(pins.Image, false)
+}
+
+// Apply only after checking the root-controlled deployment. Keep the parsed
+// grant and its digest intact so reload and rollback never rewrite approval.
+func (pins daemonToolPins) apply(p standingPolicy) standingPolicy {
+	p.Tart, p.Codex, p.Publisher, p.Image = pins.Tart, pins.Codex, pins.Publisher, pins.Image
+	p.PublisherSHA256, p.ImageSHA256 = "", ""
+	p.deployedTools = true
+	return p
 }
 
 // The deployed account must be unable to replace a pinned tool or the config

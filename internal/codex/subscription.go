@@ -196,36 +196,59 @@ type subscription struct {
 
 // Keep the approved model's Responses Lite wire format and expose direct worker tools.
 // Inference eligibility for this slug comes from the user's SIWC model list.
-func subscriptionCatalogJSON(model string) (string, error) {
+func subscriptionCatalogJSON(model string, native []byte) (string, error) {
 	if err := validateSubscriptionModel(model); err != nil {
 		return "", err
 	}
-	catalog := map[string]any{
-		"models": []map[string]any{{
-			"slug":                    model,
-			"display_name":            model,
-			"default_reasoning_level": "low",
-			"supported_reasoning_levels": []map[string]string{{
-				"effort":      "low",
-				"description": "Supervised test",
-			}},
-			"shell_type":                      "shell_command",
-			"visibility":                      "list",
-			"supported_in_api":                true,
-			"priority":                        1,
-			"support_verbosity":               false,
-			"tool_mode":                       "direct",
-			"use_responses_lite":              true,
-			"apply_patch_tool_type":           "freeform",
-			"truncation_policy":               map[string]any{"mode": "tokens", "limit": 2000},
-			"context_window":                  32000,
-			"experimental_supported_tools":    []string{},
-			"include_apps_usage_instructions": false,
-			"model_messages": map[string]string{
-				"instructions_template": "Complete the narrowly scoped task in the selected worker workspace using its direct tools. Keep the response brief.",
-			},
-		}},
+	var bundled struct {
+		Models []map[string]json.RawMessage `json:"models"`
 	}
+	if err := json.Unmarshal(native, &bundled); err != nil || len(bundled.Models) == 0 {
+		return "", errors.New("Codex returned no bundled model metadata")
+	}
+	entry := map[string]any{
+		"slug":                    model,
+		"display_name":            model,
+		"default_reasoning_level": "low",
+		"supported_reasoning_levels": []map[string]string{{
+			"effort":      "low",
+			"description": "Supervised test",
+		}},
+		"shell_type":                      "shell_command",
+		"visibility":                      "list",
+		"supported_in_api":                true,
+		"priority":                        1,
+		"support_verbosity":               false,
+		"tool_mode":                       "direct",
+		"use_responses_lite":              true,
+		"apply_patch_tool_type":           "freeform",
+		"experimental_supported_tools":    []string{},
+		"include_apps_usage_instructions": false,
+		"model_messages": map[string]string{
+			"instructions_template": "Complete the narrowly scoped task in the selected worker workspace using its direct tools. Keep the response brief.",
+		},
+	}
+	// The schema requires a tool-output policy even for SIWC models whose
+	// exact catalog entry is newer than the pinned binary. Use the bundled
+	// default policy in that case, without inventing a context window.
+	entry["truncation_policy"] = bundled.Models[0]["truncation_policy"]
+	for _, candidate := range bundled.Models {
+		var slug string
+		_ = json.Unmarshal(candidate["slug"], &slug)
+		if slug == model {
+			for _, key := range []string{"truncation_policy", "context_window", "max_context_window",
+				"auto_compact_token_limit", "effective_context_window_percent"} {
+				if value, ok := candidate[key]; ok {
+					entry[key] = value
+				}
+			}
+			break
+		}
+	}
+	if len(entry["truncation_policy"].(json.RawMessage)) == 0 {
+		return "", errors.New("bundled Codex catalog omitted its tool output policy")
+	}
+	catalog := map[string]any{"models": []map[string]any{entry}}
 	data, err := json.Marshal(catalog)
 	if err != nil {
 		return "", err
@@ -233,8 +256,8 @@ func subscriptionCatalogJSON(model string) (string, error) {
 	return string(data), nil
 }
 
-func (s *subscription) writeProfile(home, baseURL, execAddr, token string) error {
-	catalog, err := subscriptionCatalogJSON(s.model)
+func (s *subscription) writeProfile(home, baseURL, execAddr, token string, native []byte) error {
+	catalog, err := subscriptionCatalogJSON(s.model, native)
 	if err != nil {
 		return err
 	}
@@ -314,7 +337,6 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 		Handler:           gate,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
 	done := make(chan struct{})

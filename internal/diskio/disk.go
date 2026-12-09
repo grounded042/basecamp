@@ -4,6 +4,7 @@ package diskio
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -37,7 +38,7 @@ func WriteRequest(w io.Writer, req job.Request) error {
 	if err := ValidateTask(req.Task); err != nil {
 		return err
 	}
-	if gitinput.ObjectFormat(req.Source.Tree) == "" || len(req.Source.Pack) == 0 || len(req.Source.Pack) > gitinput.MaxPack {
+	if gitinput.ObjectFormat(req.Source.Tree) == "" || len(req.Source.Pack) == 0 || uint64(len(req.Source.Pack)) > uint64(^uint32(0)) {
 		return errors.New("invalid request source")
 	}
 	header := makeHeader("BASEIN01", len(req.Source.Tree), len(req.Task), len(req.Source.Pack))
@@ -55,13 +56,59 @@ func WriteRequest(w io.Writer, req job.Request) error {
 	return err
 }
 
+// WriteSource stages the header and streams Git's pack into a read-only
+// block device. Backfill its size so index-pack receives just the pack.
+func WriteSource(ctx context.Context, disk io.WriteSeeker, req job.Request, legacy bool) error {
+	if err := ValidateTask(req.Task); err != nil {
+		return err
+	}
+	if gitinput.ObjectFormat(req.Source.Tree) == "" {
+		return errors.New("invalid request source")
+	}
+	start, err := disk.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	magic := "BASEIN02"
+	if legacy {
+		magic = "BASEIN01"
+	}
+	if _, err := disk.Write(makeHeader(magic, len(req.Source.Tree), len(req.Task))); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(disk, req.Source.Tree+req.Task); err != nil {
+		return err
+	}
+	if err := req.Source.WritePack(ctx, disk); err != nil {
+		return err
+	}
+	end, err := disk.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if _, err := disk.Write(make([]byte, (sectorSize-end%sectorSize)%sectorSize)); err != nil {
+		return err
+	}
+	packSize := end - start - int64(headerBytes+len(req.Source.Tree)+len(req.Task))
+	if packSize <= 0 || (legacy && uint64(packSize) > uint64(^uint32(0))) {
+		return errors.New("invalid source pack size for request disk format")
+	}
+	if _, err := disk.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	_, err = disk.Write(makeHeader(magic, len(req.Source.Tree), len(req.Task), int(uint32(packSize)), int(packSize>>32)))
+	return err
+}
+
 func ReadRequest(r io.Reader) (job.Request, error) {
-	h, err := readHeader(r, "BASEIN01")
+	h, err := readHeader(r, "BASEIN01", "BASEIN02")
 	if err != nil {
 		return job.Request{}, err
 	}
-	treeLen, taskLen, packLen := field(h, 0), field(h, 1), field(h, 2)
-	if (treeLen != 40 && treeLen != 64) || taskLen > MaxTask || packLen == 0 || packLen > gitinput.MaxPack || field(h, 3) != 0 {
+	treeLen, taskLen := field(h, 0), field(h, 1)
+	legacy := string(h[:8]) == "BASEIN01"
+	packLen := int64(uint64(field(h, 2)) | uint64(field(h, 3))<<32)
+	if (treeLen != 40 && treeLen != 64) || taskLen > MaxTask || packLen <= 0 || (legacy && field(h, 3) != 0) {
 		return job.Request{}, errors.New("invalid request lengths")
 	}
 	text := make([]byte, int(treeLen+taskLen))
@@ -75,9 +122,7 @@ func ReadRequest(r io.Reader) (job.Request, error) {
 	if err := ValidateTask(task); err != nil {
 		return job.Request{}, err
 	}
-	pack := make([]byte, int(packLen))
-	_, err = io.ReadFull(r, pack)
-	return job.Request{Source: job.Source{Tree: tree, Pack: pack}, Task: task}, err
+	return job.Request{Source: job.SourceFromReader(tree, &io.LimitedReader{R: r, N: packLen}), Task: task}, nil
 }
 
 func WriteResult(w io.Writer, patch []byte, status int) error {
@@ -136,15 +181,17 @@ func makeHeader(magic string, fields ...int) []byte {
 	return header
 }
 
-func readHeader(r io.Reader, magic string) ([]byte, error) {
+func readHeader(r io.Reader, magic ...string) ([]byte, error) {
 	var header [headerBytes]byte
 	if _, err := io.ReadFull(r, header[:]); err != nil {
 		return nil, err
 	}
-	if string(header[:8]) != magic {
-		return nil, errors.New("missing disk record")
+	for _, allowed := range magic {
+		if string(header[:8]) == allowed {
+			return header[:], nil
+		}
 	}
-	return header[:], nil
+	return nil, errors.New("missing disk record")
 }
 
 func field(header []byte, index int) uint32 {
