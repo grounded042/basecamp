@@ -16,6 +16,7 @@ const (
 	githubAPIVersion = "2026-03-10"
 	maxResponse      = 2 << 20
 	tokenReposPath   = "/installation/repositories?per_page=2"
+	tokenRevokePath  = "/installation/token"
 )
 
 type githubAPI struct {
@@ -83,6 +84,30 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 		return fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)
 	}
 	return nil
+}
+
+func (g githubAPI) verifyTokenRevocation(ctx context.Context, token string) error {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, time.Second) {
+		err := g.call(ctx, http.MethodGet, tokenReposPath, token, http.StatusUnauthorized, nil, nil)
+		if err == nil {
+			return ctx.Err()
+		}
+		var status githubStatus
+		if !errors.As(err, &status) || status.code != http.StatusOK {
+			return err
+		}
+
+		// An HTTP 200 after DELETE means invalidation is still unconfirmed.
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+		if ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+	}
 }
 
 func appJWT(ctx context.Context, r Request, now time.Time) (string, error) {

@@ -85,6 +85,19 @@ Run the publisher in verification mode after enrolling the App key. This mode ch
   -app-key-dir /private/var/db/basecamp/secrets/github-app
 ```
 
+### Installation token cleanup
+
+App preflight, default-branch resolution, publishing, and reconciliation share the same cleanup for each installation token Basecamp receives. Cleanup continues after parent cancellation and gives the DELETE and its verification 10 seconds in total. After `DELETE /installation/token` returns HTTP `204`, Basecamp immediately probes `GET /installation/repositories` with the same token. HTTP `200` triggers another probe after a delay that doubles from 100 ms to a maximum of 1 second. Only HTTP `401` within the cleanup deadline confirms invalidation. Other responses and transport failures stop verification. [GitHub installation API](https://docs.github.com/en/rest/apps/installations?apiVersion=2026-03-10#revoke-an-installation-access-token)
+
+The `installation_token_cleanup` event reports `token_revocation_request_failed` if DELETE fails and `token_revocation_verification_failed` if Basecamp cannot confirm invalidation. Evidence includes the HTTP status when available. The token stays in memory and response bodies are excluded from diagnostics. Unconfirmed cleanup fails the operation. Preflight failure stops before attempt admission, and a confirmed branch or draft receipt from publishing remains available for reconciliation.
+
+#### Standing deployment
+
+1. Pause and drain affected projects using the [control procedure](control.md#state-and-authorization). Review the fixed revision and stage the fixed publisher at a protected absolute path. Compute SHA-256 over the final executable bytes after any signing or packaging.
+2. Stage the matching daemon revision so its evidence allowlist accepts both new cleanup reasons. If the host sets `services.basecamp.signedDaemon.tools.publisher`, update that path to match the staged publisher as part of the owner-managed nix-darwin upgrade. A daemon upgrade alone still selects the publisher pinned by the standing policy.
+3. Set `publisher` and `publisher_sha256` in each affected standing policy. Compute the updated policy SHA-256, set `standing_sha256` in the project profile, and re-register the paused project. Preserve the policy directory and its attempt ledger.
+4. Run the read-only App preflight above with the exact new publisher under the service identity, using the project's `-source`, `-base`, and `-target-branch` as applicable. With `-execution-events` it should report `installation_token_cleanup passed`. Resume after verification. For rollback, restore the matching daemon, publisher path and executable digest, and policy/profile pins before resuming.
+
 ## File-backed RSA signing key
 
 Basecamp manages the GitHub App RSA private key in a restricted owner-only directory inside the dedicated service account's secrets directory (for example `/private/var/db/basecamp/secrets/github-app`), reusing the same `internal/secretstore` file-handling guarantees as SIWC:

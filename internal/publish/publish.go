@@ -153,7 +153,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		}
 	}
 
-	token, revokeToken, err := g.authenticate(ctx, r, a.Repository, a.RepositoryID, false)
+	token, revokeToken, err := g.authenticate(ctx, r, a.Repository, a.RepositoryID)
 	if revokeToken != nil {
 		defer func() { err = errors.Join(err, revokeToken()) }()
 	}
@@ -330,7 +330,7 @@ func (g githubAPI) resolveDefaultBranch(ctx context.Context, r Request) (_ strin
 		r.PatchFile != "" || r.PatchSHA256 != "" || r.VerifyOnly || r.ReconcileOnly {
 		return "", errors.New("default branch resolution accepts only repository, App, installation, and key store arguments")
 	}
-	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID, false)
+	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID)
 	if revokeToken != nil {
 		defer func() { err = errors.Join(err, revokeToken()) }()
 	}
@@ -356,7 +356,7 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1")) {
 		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no task record, job, or patch")
 	}
-	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID, true)
+	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID)
 	if revokeToken != nil {
 		defer func() { err = errors.Join(err, revokeToken()) }()
 	}
@@ -394,7 +394,7 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 	return Result{}, nil
 }
 
-func (g githubAPI) authenticate(ctx context.Context, r Request, repository string, repositoryID int64, verifyRevocation bool) (string, func() error, error) {
+func (g githubAPI) authenticate(ctx context.Context, r Request, repository string, repositoryID int64) (string, func() error, error) {
 	var jwt string
 	if err := githubCheck(ctx, execution.AppSigning, execution.SigningFailed, func() error {
 		var err error
@@ -418,16 +418,17 @@ func (g githubAPI) authenticate(ctx context.Context, r Request, repository strin
 		revoke = func() error {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			_ = execution.Mark(cleanup, execution.TokenCleanup, execution.Started)
-			revokeErr := g.call(cleanup, http.MethodDelete, "/installation/token", token, http.StatusNoContent, nil, nil)
-			if revokeErr == nil && verifyRevocation {
-				revokeErr = g.call(cleanup, http.MethodGet, tokenReposPath, token, http.StatusUnauthorized, nil, nil)
-			}
-			if revokeErr != nil {
-				revokeErr = errors.Join(errors.New("could not confirm GitHub installation token revocation"), revokeErr)
-			}
 			// Always attempt revocation, even if the parent's evidence stream failed.
-			return githubFinish(cleanup, execution.TokenCleanup, execution.CleanupFailed, revokeErr)
+			_ = execution.Mark(cleanup, execution.TokenCleanup, execution.Started)
+			if err := g.call(cleanup, http.MethodDelete, tokenRevokePath, token, http.StatusNoContent, nil, nil); err != nil {
+				return githubFinish(cleanup, execution.TokenCleanup, execution.TokenRevocationFailed,
+					fmt.Errorf("GitHub installation token revocation request failed: %w", err))
+			}
+			err := g.verifyTokenRevocation(cleanup, token)
+			if err != nil {
+				err = fmt.Errorf("could not confirm GitHub installation token revocation: %w", err)
+			}
+			return githubFinish(cleanup, execution.TokenCleanup, execution.TokenVerificationFailed, err)
 		}
 	}
 	if err := githubFinish(ctx, execution.AppScope, execution.ScopeFailed, tokenErr); err != nil {
@@ -722,6 +723,10 @@ func githubFinish(ctx context.Context, stage execution.Stage, reason execution.R
 		return execution.Mark(ctx, stage, execution.Passed)
 	}
 	e := execution.Failure(stage, reason, err)
+	if stage == execution.TokenCleanup {
+		// Keep the cleanup phase visible even when its independent deadline expires.
+		e.Reason = reason
+	}
 	var status githubStatus
 	if errors.As(err, &status) {
 		e.HTTPStatus = status.code
