@@ -232,7 +232,7 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 		name                                                  string
 		model                                                 string
 		omitModel                                             bool
-		publisherFailure                                      bool
+		publisherFailure, revocationUnconfirmed               bool
 		sessionErr                                            error
 		invalidToken, expire, exhausted, changePolicy, cancel bool
 		wantStage                                             execution.Stage
@@ -245,6 +245,7 @@ func TestStandingPreflightGatesLedgerAndWorker(t *testing.T) {
 		{name: "missing model in policy", omitModel: true, wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "invalid model in policy", model: "bad model", wantStage: execution.Policy, wantReason: execution.PolicyUnavailable},
 		{name: "signing unavailable", publisherFailure: true, wantStage: execution.AppSigning, wantReason: execution.SigningFailed, wantPublisher: 1},
+		{name: "installation token still usable after revocation", revocationUnconfirmed: true, wantStage: execution.TokenCleanup, wantReason: execution.TokenVerificationFailed, wantHTTPStatus: 200, wantPublisher: 1},
 		{name: "missing subscription", sessionErr: siwc.ErrSessionMissing, wantStage: execution.Subscription, wantReason: execution.SessionMissing, wantPublisher: 1, wantSession: 1},
 		{name: "unsafe subscription store", sessionErr: siwc.ErrUnsafeStore, wantStage: execution.Subscription, wantReason: execution.SessionUnavailable, wantPublisher: 1, wantSession: 1},
 		{name: "renewal intent write refused before dispatch", sessionErr: siwc.ErrRotationStorage, wantStage: execution.Subscription, wantReason: execution.SessionStorage, wantPublisher: 1, wantSession: 1},
@@ -306,10 +307,18 @@ fi
 `
 			}
 			script += fmt.Sprintf("[ \"$mode\" = -verify-app ]\nprintf 'verify\\n' >> %q\n", seen)
-			script += `for stage in app_signing app_scope repository_base installation_token_cleanup publisher; do
+			script += `for stage in app_signing app_scope repository_base; do
   printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
 done
 `
+			if tc.revocationUnconfirmed {
+				script += `printf '%s\n' '{"stage":"installation_token_cleanup","outcome":"failed","reason":"token_revocation_verification_failed","http_status":200}' '{"stage":"publisher","outcome":"failed","reason":"deadline_exceeded"}'
+exit 1
+`
+			} else {
+				script += `printf '%s\n' '{"stage":"installation_token_cleanup","outcome":"passed"}' '{"stage":"publisher","outcome":"passed"}'
+`
+			}
 			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}

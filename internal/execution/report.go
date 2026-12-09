@@ -81,6 +81,8 @@ const (
 	ExportFailed              Reason = "worker_patch_export_failed"
 	PatchRejected             Reason = "patch_staging_or_validation_failed"
 	CleanupFailed             Reason = "verify_cleanup_before_retrying"
+	TokenRevocationFailed     Reason = "token_revocation_request_failed"
+	TokenVerificationFailed   Reason = "token_revocation_verification_failed"
 	SigningFailed             Reason = "check_app_key_and_signing_authorization"
 	ScopeFailed               Reason = "check_github_app_installation_scope"
 	legacyProtectionFailed    Reason = "check_required_github_protections_and_ruleset_access"
@@ -133,7 +135,8 @@ var stageReasons = map[Stage][]Reason{
 	Export: {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
 	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, legacyProtection: {legacyProtectionFailed}, Base: {BaseFailed, legacyBaseFailed},
-	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed}, TokenCleanup: {CleanupFailed},
+	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed},
+	TokenCleanup:   {CleanupFailed, TokenRevocationFailed, TokenVerificationFailed},
 	SIWCRevocation: {CleanupFailed},
 }
 

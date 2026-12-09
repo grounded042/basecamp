@@ -169,7 +169,6 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		{name: "verify app with pinned base and advanced target", targetBranch: "main", mint: 1, revoke: 1, wantOK: true},
 		{name: "verify app with missing target branch", targetBranch: "main", mint: 1, revoke: 1},
 		{name: "verify app with different tree", targetBranch: "main", mint: 1, revoke: 1},
-		{name: "verify app token remains usable", targetBranch: "main", mint: 1, revoke: 1},
 		{name: "extra app permission", targetBranch: "main"},
 		{name: "wrong token scope", targetBranch: "main", mint: 1, revoke: 1},
 		{name: "extra token permission", targetBranch: "main", mint: 1, revoke: 1},
@@ -184,6 +183,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		{name: "PR targets wrong base", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{Branch: branch, Commit: newCommit}},
 		{name: "PR not draft", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{Branch: branch, Commit: newCommit}},
 		{name: "token revocation failed", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}},
+		{name: "token verification failed after draft", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			taskDir := privateTaskDir(t)
@@ -207,7 +207,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				r.KeyDir = filepath.Join(files, "absent-github-app")
 			case "unsafe key dir":
 				r.KeyDir = "/nix/store/00000000000000000000000000000000-basecamp/github-app"
-			case "verify app only", "verify app token remains usable":
+			case "verify app only":
 				r = Request{
 					Repository: "owner/repo", RepositoryID: 7, TargetBranch: tc.targetBranch,
 					AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true,
@@ -273,9 +273,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "GET /installation/repositories":
 					if revoke > 0 {
 						revocationChecks++
-						if tc.name != "verify app token remains usable" {
-							return jsonReply(401, `{}`), nil
+						if tc.name == "token verification failed after draft" {
+							return jsonReply(503, `{}`), nil
 						}
+						return jsonReply(401, `{}`), nil
 					}
 					if tc.name == "wrong token scope" {
 						return jsonReply(200, `{"total_count":2,`+repositories+`}`), nil
@@ -408,8 +409,12 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 			if (err == nil) != tc.wantOK || (err != nil && strings.Contains(err.Error(), token)) {
 				t.Fatalf("unexpected result error (wantOK=%t): %v", tc.wantOK, err)
 			}
-			if r.VerifyOnly && revocationChecks != 1 {
-				t.Fatalf("app verification ran %d revocation checks", revocationChecks)
+			wantChecks := tc.revoke
+			if tc.name == "token revocation failed" {
+				wantChecks = 0
+			}
+			if revocationChecks != wantChecks {
+				t.Fatalf("ran %d revocation checks, want %d", revocationChecks, wantChecks)
 			}
 			branchPassed, draft, basePassed := false, int64(0), false
 			var failure execution.Event
@@ -456,7 +461,11 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					t.Fatalf("expected persisted IntentDraftPR after PR failure, got rec=%+v err=%v", rec, loadErr)
 				}
 			case "token revocation failed":
-				if failure.Stage != execution.TokenCleanup || failure.HTTPStatus != 503 {
+				if failure.Stage != execution.TokenCleanup || failure.Reason != execution.TokenRevocationFailed || failure.HTTPStatus != 503 {
+					t.Fatalf("missing cleanup failure evidence: %v", events)
+				}
+			case "token verification failed after draft":
+				if failure.Stage != execution.TokenCleanup || failure.Reason != execution.TokenVerificationFailed || failure.HTTPStatus != 503 {
 					t.Fatalf("missing cleanup failure evidence: %v", events)
 				}
 			}
@@ -605,6 +614,7 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gotRef, gotPRHead, gotPRBase string
+	var injectionTokenRevoked bool
 	var gotCommitParent string
 	key2 := enrollFixtureKey(t, filepath.Join(files, "github-app-inj"))
 	c1 := strings.Repeat("e", 40)
@@ -628,6 +638,9 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 		case "POST /app/installations/6/access_tokens":
 			return jsonReply(201, fmt.Sprintf(`{"token":"tok","expires_at":%q,"permissions":{"metadata":"read","contents":"write","pull_requests":"write"}}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))), nil
 		case "GET /installation/repositories":
+			if injectionTokenRevoked {
+				return jsonReply(401, `{}`), nil
+			}
 			return jsonReply(200, `{"total_count":1,"repositories":[{"id":7,"full_name":"owner/repo"}]}`), nil
 		case "GET /repos/owner/repo":
 			return jsonReply(200, `{"id":7,"full_name":"owner/repo","default_branch":"main"}`), nil
@@ -667,6 +680,7 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 			gotPRHead, gotPRBase = body.Head, body.Base
 			return jsonReply(201, fmt.Sprintf(`{"number":11,"state":"open","draft":true,"head":{"ref":"basecamp/task-1","sha":%q,"repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":"main","sha":%q,"repo":{"id":7,"full_name":"owner/repo"}}}`, c1, base)), nil
 		case "DELETE /installation/token":
+			injectionTokenRevoked = true
 			return jsonReply(204, ""), nil
 		default:
 			t.Fatalf("unexpected GitHub route %s %s", req.Method, req.URL.Path)
@@ -2262,6 +2276,9 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 				exp := time.Now().Add(30 * time.Minute).UTC().Format(time.RFC3339)
 				return jsonReply(201, `{"token":"`+token+`","expires_at":"`+exp+`","permissions":{`+permissions+`}}`), nil
 			case req.Method == http.MethodGet && req.URL.RequestURI() == tokenReposPath:
+				if revoked {
+					return jsonReply(401, `{}`), nil
+				}
 				return jsonReply(200, `{"total_count":1,`+repositories+`}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo:
 				return jsonReply(200, `{"id":7,"full_name":"owner/repo","default_branch":"main"}`), nil

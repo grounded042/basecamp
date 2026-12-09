@@ -162,6 +162,12 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### Installation token cleanup reliability · 2026-12-08
+
+- Production jobs `4a350ed553d8ea1949321609` and `2a663ad7477ed0f464349dd4` reported `installation_token_cleanup failed (verify_cleanup_before_retrying) HTTP 200`. The latest job passed policy, App signing, App scope, and repository base checks with zero attempts and zero inference dispatches. The old code used the same diagnostic for DELETE and the verification GET. The synthetic fixture reproduced the exact failure when DELETE returned `204` and the first GET returned `200`, and also reproduced it with a DELETE `200`. The available production evidence cannot distinguish the two sequences.
+- App preflight, default-branch resolution, publishing, and reconciliation now share bounded verification after DELETE. A `200` is retried within the existing 10-second cleanup deadline, and a `401` confirms invalidation. Separate request and verification reasons keep the failing phase visible in sanitized evidence.
+- The deterministic regressions passed for immediate and delayed invalidation, persistent `200`, unexpected statuses, a stalled probe, transport refusal, and parent cancellation. The standing-runner fixture accepted the new diagnostic and confirmed zero attempts, subscription calls, and inference at the preflight gate. The publisher fixture retained the confirmed draft receipt when verification failed. The full Go race suite and `go vet ./...` passed. Owner deployment, publisher and policy re-pinning, and live preflight verification remain open. [Deployment and verification](github-publishing.md#standing-deployment)
+
 ### Repository-wide standing engineering authorization · 2026-12-08
 
 Recorded the owner architectural decision to support **repository-wide draft-PR proposal authority** so Basecamp can participate in its own development while keeping permission to propose changes through draft PRs strictly distinct from permission to merge, deploy, or modify live trusted infrastructure, and retaining explicit file allowlists for constrained delegation. Implemented within existing trust boundaries (zero new Go dependencies, zero `state.json` schema changes, zero GitHub App permission expansion—no `Workflows` or `Administration` permissions, zero host activation, and zero modifications to live authorization or credentials):
