@@ -931,3 +931,150 @@ exit 99
 		t.Fatalf("expected valid JSON with -json on real PTY, got %q (err=%v)", ptyJSON, err)
 	}
 }
+
+func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
+	i64 := func(v int64) *int64 { return &v }
+	f64 := func(v float64) *float64 { return &v }
+	op := operatorCommands{routineCmd: "basecamp-ctl"}
+
+	// 1. job inspect with complete usage, cache hit rate, reasoning, context, and rate limits.
+	dur := 134.0
+	completeJob := control.Job{
+		ID:              "0123456789abcdef01234567",
+		Project:         "basecamp",
+		Status:          control.Succeeded,
+		Standing:        true,
+		Created:         time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC),
+		Started:         time.Date(2026, 12, 9, 10, 0, 1, 0, time.UTC),
+		Ended:           time.Date(2026, 12, 9, 10, 2, 15, 0, time.UTC),
+		DurationSeconds: &dur,
+		Inference: &execution.InferenceUsage{
+			Model:                     "gpt-6.2-sol",
+			ReasoningEffort:           "medium",
+			RequestsDispatched:        4,
+			ResponsesCompleted:        3,
+			ResponsesFailed:           0,
+			ResponsesInterrupted:      1,
+			Retries:                   1,
+			UsageStatus:               execution.UsageComplete,
+			ResponsesWithUsage:        3,
+			InputTokens:               i64(100000),
+			CachedInputTokens:         i64(80000),
+			UncachedInputTokens:       i64(20000),
+			OutputTokens:              i64(4500),
+			ReasoningTokens:           i64(1200),
+			TotalTokens:               i64(104500),
+			InputCacheHitRate:         f64(0.80),
+			ContextWindowTokens:       i64(272000),
+			CurrentContextTokens:      i64(42000),
+			PeakContextTokens:         i64(68000),
+			CurrentContextUtilization: f64(42000.0 / 272000.0),
+			PeakContextUtilization:    f64(68000.0 / 272000.0),
+			ContextCompactions:        1,
+			RateLimits: &execution.ProviderRateLimits{
+				Primary: &execution.RateLimitWindow{UsedPercent: f64(45.0), WindowMinutes: i64(300)},
+			},
+		},
+	}
+	var out bytes.Buffer
+	if err := formatJobInspectText(&out, completeJob, op); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	for _, want := range []string{
+		"duration:   2m14s",
+		"model:      gpt-6.2-sol (effort: medium)",
+		"inference:  4 dispatched, 3 completed, 0 failed, 1 interrupted, 1 retries",
+		"total 104,500",
+		"in 100,000 (80,000 cached / 20,000 uncached, 80.0% hit)",
+		"out 4,500 (reasoning 1,200)",
+		"[complete]",
+		"current 42,000/272,000 (15.4%), peak 68,000/272,000 (25.0%), 1 compaction(s)",
+		"primary: 45.0% used, 300m window",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("job inspect text missing %q:\n%s", want, text)
+		}
+	}
+
+	// 2. job inspect with unavailable usage & quota exhaustion must NOT show 0 tokens.
+	exhaustedJob := control.Job{
+		ID:       "abcdef0123456789abcdef01",
+		Project:  "basecamp",
+		Status:   control.Failed,
+		Standing: true,
+		Created:  time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC),
+		Failure:  &execution.Event{Stage: execution.Provider, Outcome: execution.Failed, Reason: execution.ProviderUsageExhausted, HTTPStatus: 200},
+		Inference: &execution.InferenceUsage{
+			Model:              "gpt-6.2-sol",
+			RequestsDispatched: 1,
+			ResponsesFailed:    1,
+			UsageStatus:        execution.UsageUnavailable,
+			QuotaErrorCode:     "subscription_sharing_usage_limit_exceeded",
+		},
+	}
+	out.Reset()
+	if err := formatJobInspectText(&out, exhaustedJob, op); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"tokens:     unavailable",
+		"quota:      exhausted (subscription_sharing_usage_limit_exceeded)",
+		"check ChatGPT Settings -> Usage",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("exhausted job inspect text missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "total 0") {
+		t.Fatalf("unavailable usage was misrepresented as zero:\n%s", text)
+	}
+
+	// 3. watch usage summary line stays concise and informative.
+	watchLine := formatWatchUsageLine(completeJob.Inference)
+	for _, want := range []string{"4 req (3 ok, 0 failed, 1 interrupted, 1 retries)", "100,000 in (80.0% cached)", "4,500 out (1,200 reasoning)", "ctx: 42,000/272,000 (15.4%)"} {
+		if !strings.Contains(watchLine, want) {
+			t.Errorf("watch usage line missing %q: %s", want, watchLine)
+		}
+	}
+
+	// 4. project inspect renders retained aggregate usage with partial status honestly.
+	pv := control.ProjectView{
+		Project: control.Project{ID: "basecamp"},
+		Profile: &control.Profile{Mode: "standing", Repository: "grounded042/basecamp", Model: "gpt-6.2-sol", Allowed: true, AttemptLimit: 5, AttemptsRemaining: 3, AttemptsUsed: 2},
+		Usage: &control.ProjectUsage{
+			JobsTotal:               2,
+			JobsWithInference:       2,
+			JobsWithTokenUsage:      1,
+			JobsWithIncompleteUsage: 1,
+			UsageStatus:             execution.UsagePartial,
+			RequestsDispatched:      6,
+			ResponsesCompleted:      5,
+			ResponsesFailed:         1,
+			InputTokens:             i64(100000),
+			CachedInputTokens:       i64(80000),
+			UncachedInputTokens:     i64(20000),
+			OutputTokens:            i64(4500),
+			TotalTokens:             i64(104500),
+			InputCacheHitRate:       f64(0.80),
+			PeakContextTokens:       i64(68000),
+			TotalDurationSeconds:    200,
+		},
+	}
+	out.Reset()
+	if err := formatProjectInspectText(&out, pv, time.Now().UTC(), op); err != nil {
+		t.Fatal(err)
+	}
+	text = out.String()
+	for _, want := range []string{
+		"usage:          2 job(s) (2 with inference, total duration 3m20s)",
+		"requests:     6 dispatched, 5 completed, 1 failed, 0 interrupted, 0 retries",
+		"partial: 1/2 jobs with token usage",
+		"peak context: 68,000 tokens",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("project inspect text missing %q:\n%s", want, text)
+		}
+	}
+}

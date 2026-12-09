@@ -75,7 +75,10 @@ func (s *server) routes() http.Handler {
 		j, err := s.submit(r.PathValue("project"), input.Task)
 		reply(w, j, err)
 	})
-	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}", s.jobRead(func(j Job) any { return j }))
+	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}", s.jobRead(func(j Job) any {
+		j.DurationSeconds = jobDurationSeconds(j)
+		return j
+	}))
 	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}/logs", s.jobLogs)
 	mux.HandleFunc("POST /v1/projects/{project}/jobs/{job}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		j, err := s.cancel(r.PathValue("project"), r.PathValue("job"))

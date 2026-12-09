@@ -24,11 +24,70 @@ Codex 0.172.0 was the latest stable release at review. Its GPT-6.2 Sol catalog s
 
 ## Current inference transport
 
-Basecamp relays successful SSE responses with a fixed 32 KiB copy buffer and flushes as data arrives. Go handles HTTP framing and gzip negotiation. The guard supplies the SSE media type when the SIWC Responses endpoint returns HTTP 200 without it. Codex interprets the headers and stream and determines whether the turn completed. Tool-free Responses Lite requests allow Codex to compact its own history through the same authorized route.
+Basecamp follows the principle **Basecamp controls authority; native Codex controls intelligence.**
 
-Codex uses its default HTTP and stream retries. A connection failure before a request could be sent, an explicit transient HTTP response (408, 500, 502, 503, or 504), or an interruption of an acknowledged stream can recover in the same engineering attempt. Each new request goes through the same checks and receives its own durable dispatch record. A lost response after a connection was assigned leaves the upstream POST outcome uncertain and blocks further dispatch. HTTP 429, credential rejection, and accounting failures also block further dispatch. The guard records fixed reasons and numeric statuses while keeping provider error bodies, headers, prompts, and credentials out of its diagnostics. [Pinned Codex retry defaults](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/model-provider-info/src/lib.rs) · [Responses streaming](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#3-wait-for-completed-inference)
+The host inference guard stages each `POST /v1/responses` request verbatim into an unlinked private spool file while streaming JSON validation across the request body. It does not reorder, reserialize, or strip native Codex fields (`prompt_cache_key`, `client_metadata`, `reasoning`, `parallel_tool_calls`, `tool_choice`, `include`, `text`, `instructions`, `stream_options`, `prompt_cache_options`). It preserves native Codex session and cache-routing headers (`Session-Id`, `Thread-Id`, `X-Client-Request-Id`, `X-Codex-Turn-State`, `X-Openai-Internal-Codex-Responses-Lite`, `Originator`, `User-Agent`, etc.) outbound and forwards OpenAI's sticky routing, reasoning-accounting, request correlation, and rate-limit headers (`X-Codex-Turn-State`, `X-Reasoning-Included`, `Openai-Model`, `X-Request-Id`, `Retry-After`, `X-Codex-*`, `X-Ratelimit-*`) back to Codex.
 
-One authenticated request at a time and bounded HTTP headers protect the broker. It sizes native JSON decoding from available host memory. Basecamp validates each input item into a private, unlinked spool and streams the resulting request upstream after validation. Staging checks actual filesystem space and preserves room for control accounting. The request history can grow across input items, and upload and download use backpressure with the job context controlling cancellation. Connection and TLS establishment retain their operational deadlines. Codex controls SSE idle recovery. Standing authorization expiry, explicit cancellation, and the existing owner-configured request limit still apply. [CLI execution restrictions](control.md#cli-execution-restrictions)
+Model metadata derives from the pinned Codex binary's bundled catalog (`codex debug models --bundled`), preserving native instructions, reasoning levels/defaults, verbosity, truncation policy, and (for bundled slugs) context/compaction metadata. Unlisted SIWC-entitled slugs reuse the bundled workhorse template without inventing a context window.
+
+Basecamp relays successful SSE responses with a fixed 32 KiB flushing copy buffer while observing terminal events (`response.completed`, `response.failed`, `response.incomplete`, `error`, `codex.rate_limits`) incrementally in O(1) memory for delta frames. Provider-observed token usage (deduplicated by `response.id`) is persisted durably per job without double-counting Codex's cumulative `thread/tokenUsage/updated` notifications, while Codex supplies `modelContextWindow`, current/peak context utilization across compaction, and model/reasoning metadata. Missing or partial usage is represented explicitly (`unavailable` / `partial`) and never reported as zero consumption.
+
+Codex owns native retry behavior for genuinely transient failures: pre-send connect failures, transient HTTP responses (`408`, `500`, `502`, `503`, `504`), mid-stream drops, and transient in-stream errors (`subscription_sharing_usage_unavailable`, `subscription_sharing_user_unavailable`, `server_is_overloaded`, `policy_capacity_unavailable`, `rate_limit_exceeded`, `slow_down`). Each dispatch is durably accounted for. Documented terminal provider quota refusals—whether HTTP `429` or inside an HTTP `200` SSE `response.failed`/`error` event (such as `subscription_sharing_usage_limit_exceeded`, `insufficient_quota`, `usage_not_included`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`)—immediately latch `provider_usage_limit_reached` and block all further upstream dispatches for that job without switching billing paths or accounts. [Pinned Codex retry defaults](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/model-provider-info/src/lib.rs) · [Responses streaming](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference#3-wait-for-completed-inference) · [SIWC errors](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery#structured-responses-errors)
+
+## Remaining inference restrictions
+
+| Restriction | What it enforces | Why it is necessary | Category |
+| --- | --- | --- | --- |
+| Fixed endpoint (`POST https://api.openai.com/v1/responses`), no redirects, no query/Upgrade | Only the exact public SIWC Responses route can receive the SIWC bearer. | Prevents bearer leakage, SSRF, or routing to unapproved endpoints/origins. | Security boundary + Provider requirement |
+| Loopback per-job proxy bearer; real SIWC OAuth token stays on trusted host | Host `codex app-server` never receives the real SIWC token; worker VMs have zero credentials or network. | Confines long-lived renewable credentials to the trusted host and enables durable mid-task renewal. | Security boundary |
+| Request/response header filtering | Strips `Authorization`, `Cookie`, `Proxy-Authorization`, `X-Forwarded-*`, `Chatgpt-Account-Id`, `Openai-Organization`, `Openai-Project`, `Location`, `Set-Cookie`, and unknown private headers; preserves documented Codex routing/caching/rate-limit headers. | Prevents credential/tenant override, redirect injection, and header smuggling while keeping prompt caching and rate-limit telemetry intact. | Security boundary |
+| Exact approved `model` match + duplicate JSON key rejection | Request `model` must equal `subscription.model`; duplicate keys in top-level request, `input` items, and tool specs are rejected. | Prevents unapproved/more-expensive model selection and JSON key-smuggling bypasses. | Owner policy + Security boundary |
+| `store: false`, `stream: true`, no `previous_response_id` / `conversation` | Stateless streaming HTTP requests only. | Mandated by SIWC preview for HTTP Responses requests and avoids persisting private repository context server-side. | Provider requirement + Security boundary |
+| No priority/alternate `service_tier` (`priority`, `fast`, `flex`); `fast_mode = false`; delete `default_service_tier` | Rejects fast/priority spending-multiplier tiers in both catalog and request guard. | Protects owner's included-usage budget against silent usage multipliers (e.g., models defaulting to `priority`). | Owner policy |
+| `background: false` (or omitted) | Rejects asynchronous background inference. | Unsupported in SIWC preview and prevents work outliving owner cancellation or job lifecycle. | Provider requirement + Security boundary |
+| Worker-only client tools; `tool_mode = "direct"`; `code_mode_host` disabled; no hosted tools | Allows only isolated client/worker tools (`exec_command`, `write_stdin`, `apply_patch`, `update_plan`, `current_time`) in `tools` or `additional_tools`; disables host Code Mode, `multi_agent_v2`, `web_search`, `image_generation`, `apps`, `plugins`, `hooks`, `tool_search`, and interactive user-input tools. | Prevents code execution on the trusted Mac (host Code Mode V8 runtime), blocks provider-hosted network/data tools that expand agent authority, enforces single-worker isolation, and avoids SIWC-unsupported `tool_search`. | Security boundary + Provider requirement |
+| Uncompressed loopback JSON (`Content-Encoding` empty, `enable_request_compression = false`), bounded header/decode memory, one in-flight request per job | Enables streaming validation over loopback without compression ambiguity or unbounded memory allocation, and serializes durable accounting. | Protects trusted host memory and guarantees exact per-dispatch accounting and cancellation ordering. | Security boundary |
+| `supports_websockets = false` | Selects HTTP/SSE transport between app-server and guard. | Documented SIWC `codex app-server` configuration and keeps per-request inspection and renewal simple and auditable. | Provider requirement |
+| Terminal failure latching (HTTP `401`/`403`/`429`, unknown POST outcome after connect, in-stream quota/credential/policy refusal, explicit owner request cap, standing expiry, owner cancel) | Stops further upstream dispatch for the job once a definitive refusal, limit, or unknown-consumption failure occurs. | Prevents runaway quota retry loops, silent billing fallback, or unaccounted requests while preserving native retries for transient failures. | Owner policy + Security boundary |
+
+## Native Codex vs. Basecamp inference comparison procedure
+
+**Do not execute live inference without explicit owner authorization.** Confirm included-plan settings in [ChatGPT Usage](https://chatgpt.com/settings/usage) before running any live comparison.
+
+To measure whether Basecamp's simplified inference integration matches native Codex in actual token consumption and prompt-cache effectiveness (rather than judging by request counts or elapsed time alone):
+
+1. **Fix identical test inputs:**
+   - Pin one exact repository commit SHA (e.g., a clean checkout of `grounded042/basecamp` at commit `<SHA>`).
+   - Select one exact model slug (e.g., `gpt-6.1-sol` or `gpt-6.2-sol`) and verify the exact reasoning effort reported by both runs.
+   - Choose one deterministic, bounded engineering task (for example, adding a targeted unit test and small refactor in one Go package where success is objectively checked by `go test -race ./...`).
+2. **Run native Codex baseline (isolated `CODEX_HOME` on a disposable copy of the pinned commit):**
+   ```sh
+   baseline_home=$(mktemp -d /tmp/codex-baseline-home.XXXXXX)
+   baseline_repo=$(mktemp -d /tmp/codex-baseline-repo.XXXXXX)
+   git clone --no-hardlinks /path/to/repo "$baseline_repo"
+   git -C "$baseline_repo" checkout --detach <SHA>
+   # Use the same pinned Codex binary, model, and default reasoning effort:
+   CODEX_HOME="$baseline_home" /path/to/pinned/codex exec \
+     -C "$baseline_repo" -m <MODEL> "<TASK>"
+   ```
+   Extract actual cumulative token usage, cached input tokens, reasoning tokens, and per-response cache progression from the session rollout JSONL under `"$baseline_home/sessions/"` (inspect `token_count` / `total_token_usage` / `last_token_usage` records and count model responses).
+3. **Run Basecamp on the exact same commit, model, and task:**
+   - Ensure the project's standing policy pins the same `<MODEL>` and targets the same `<SHA>` (with `scope: "repository"` or matching `allowed_paths`).
+   - Submit the exact same `<TASK>` via `basecamp-ctl job submit <project> '<TASK>'` and watch via `basecamp-ctl job watch <project> <job-id>`.
+   - Collect structured analytics via:
+     ```sh
+     basecamp-ctl job inspect <project> <job-id> -json
+     basecamp-ctl job logs <project> <job-id> -format text
+     ```
+4. **Compare objective metrics side by side:**
+   - `model` and `reasoning_effort` (confirm they match; note any difference).
+   - `requests_dispatched`, `responses_completed`, `responses_failed`, `responses_interrupted`, `retries`.
+   - `input_tokens`, `cached_input_tokens`, `uncached_input_tokens`, and `input_cache_hit_rate`.
+   - `output_tokens`, `reasoning_tokens` (if reported), and `total_tokens`.
+   - `peak_context_tokens` / `peak_context_utilization` and `context_compactions`.
+   - Per-response cache progression in `job logs` (verify cache hits rise across turns 2..N rather than resetting to 0% on every request).
+   - Provider-reported `rate_limits` delta and [ChatGPT Usage](https://chatgpt.com/settings/usage) delta before and after each run, plus engineering outcome (`git diff` quality and test pass).
+5. **Clean up** `"$baseline_home"` and `"$baseline_repo"`, and record measured results in the roadmap before claiming any efficiency change.
 
 ## Historical trial approval scope and usage controls
 

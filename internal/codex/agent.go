@@ -104,11 +104,13 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 	execAddr := link.listener.Addr().String()
 	var key, modelAddr, localSubToken string
 	var checkResult func() error
+	var tracker *usageTracker
 	if a.subscription != nil {
 		if err := validateSubscriptionModel(a.subscription.model); err != nil {
 			return err
 		}
-		gate, baseURL, closeGate, err := a.subscription.startInference(safeCtx)
+		tracker = newUsageTracker(a.subscription.model)
+		gate, baseURL, closeGate, err := a.subscription.startInference(safeCtx, tracker)
 		if err != nil {
 			return err
 		}
@@ -123,10 +125,15 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 		if err != nil {
 			return err
 		}
-		if err := a.subscription.writeProfile(home, baseURL, execAddr, token, bundle); err != nil {
+		contextWindow, err := a.subscription.writeProfile(home, baseURL, execAddr, token, bundle)
+		if err != nil {
 			return err
 		}
+		if contextWindow > 0 {
+			tracker.setContextWindow(ctx, contextWindow)
+		}
 	} else {
+		tracker = newUsageTracker(modelName)
 		key = "basecamp-synthetic-" + randomHex()
 		fixture := &fixture{key: key, workspace: remotewire.Workspace, canary: canary}
 		if a.onFirstInference != nil {
@@ -152,6 +159,7 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 	if err != nil {
 		return err
 	}
+	app.usage = tracker
 	err = runTurn(safeCtx, app, req.Task, a.turnTimeout, func() error {
 		if err := execution.Mark(ctx, execution.Executor, execution.Passed); err != nil {
 			return err
@@ -229,8 +237,10 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 		"environmentId": "worker", "cwd": workspace, "runtimeWorkspaceRoots": []string{workspace},
 	}}
 	var selected struct {
-		CWD string `json:"cwd"`
-		ID  struct {
+		CWD             string `json:"cwd"`
+		Model           string `json:"model"`
+		ReasoningEffort string `json:"reasoningEffort"`
+		ID              struct {
 			ID string `json:"id"`
 		} `json:"thread"`
 	}
@@ -241,6 +251,9 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	}
 	if selected.ID.ID == "" || selected.CWD != workspace {
 		return errors.New("app-server did not start a thread in the worker workspace")
+	}
+	if app.usage != nil {
+		app.usage.setModelAndEffort(app.logCtx, selected.Model, selected.ReasoningEffort)
 	}
 	var statuses struct {
 		Status string `json:"status"`

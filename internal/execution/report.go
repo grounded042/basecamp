@@ -77,6 +77,7 @@ const (
 	ProviderRejected          Reason = "provider_rejected_request"
 	ProviderConnectFailed     Reason = "provider_connection_failed_before_send"
 	ProviderTransient         Reason = "provider_returned_transient_http_status"
+	ProviderStreamTransient   Reason = "provider_stream_transient_error"
 	StreamInterrupted         Reason = "provider_stream_interrupted_after_http_200"
 	ProviderUsageExhausted    Reason = "provider_usage_limit_reached"
 	ProviderCredential        Reason = "provider_rejected_subscription_credentials"
@@ -167,6 +168,8 @@ func (e Event) Valid() bool {
 		switch e.Reason {
 		case ProviderConnectFailed, StreamInterrupted:
 			return e.HTTPStatus == 0
+		case ProviderStreamTransient:
+			return e.HTTPStatus == 0 || e.HTTPStatus == 200
 		case ProviderTransient:
 			switch e.HTTPStatus {
 			case 408, 500, 502, 503, 504:

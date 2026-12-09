@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -221,7 +222,183 @@ func (s *server) view(p Project) ProjectView {
 	if len(reasons) > 0 {
 		v.Hint = remediationHint(p.ID, reasons, customHint)
 	}
+	v.Usage = s.projectUsage(p.ID)
 	return v
+}
+
+func (s *server) projectUsage(projectID string) *ProjectUsage {
+	var (
+		agg                    ProjectUsage
+		hasInput, hasCached    bool
+		hasUncached, hasOutput bool
+		hasReasoning, hasTotal bool
+		inputSum, cachedSum    int64
+		uncachedSum, outputSum int64
+		reasoningSum, totalSum int64
+		cacheHitInputSum       int64
+		cacheHitCachedSum      int64
+		hasPeakCtx             bool
+		peakCtx                int64
+		latestRL               *execution.ProviderRateLimits
+		latestRLTime           time.Time
+		anyPartial             bool
+		anyComplete            bool
+	)
+	for _, j := range s.state.Jobs {
+		if j.Project != projectID {
+			continue
+		}
+		agg.JobsTotal++
+		if dur := jobDurationSeconds(j); dur != nil {
+			agg.TotalDurationSeconds += *dur
+		}
+		if j.Inference == nil {
+			if j.InferenceDispatched > 0 || j.InferenceForwarded > 0 {
+				agg.JobsWithInference++
+				agg.JobsWithIncompleteUsage++
+				agg.RequestsDispatched += j.InferenceDispatched
+				agg.ResponsesCompleted += j.InferenceForwarded
+				anyPartial = true
+			}
+			continue
+		}
+		inf := j.Inference
+		if inf.RequestsDispatched > 0 || inf.ResponsesCompleted > 0 || inf.ResponsesFailed > 0 ||
+			inf.ResponsesInterrupted > 0 || inf.TotalTokens != nil || inf.InputTokens != nil {
+			agg.JobsWithInference++
+		}
+		agg.RequestsDispatched += inf.RequestsDispatched
+		agg.ResponsesCompleted += inf.ResponsesCompleted
+		agg.ResponsesFailed += inf.ResponsesFailed
+		agg.ResponsesInterrupted += inf.ResponsesInterrupted
+		agg.Retries += inf.Retries
+
+		hasJobTokens := inf.InputTokens != nil || inf.OutputTokens != nil || inf.TotalTokens != nil
+		if hasJobTokens {
+			agg.JobsWithTokenUsage++
+		}
+		switch inf.UsageStatus {
+		case execution.UsageComplete:
+			anyComplete = true
+		case execution.UsagePartial:
+			agg.JobsWithIncompleteUsage++
+			anyPartial = true
+		case execution.UsageUnavailable:
+			if inf.RequestsDispatched > 0 {
+				agg.JobsWithIncompleteUsage++
+				anyPartial = true
+			}
+		}
+
+		if inf.InputTokens != nil {
+			hasInput = true
+			inputSum += *inf.InputTokens
+		}
+		if inf.CachedInputTokens != nil {
+			hasCached = true
+			cachedSum += *inf.CachedInputTokens
+		}
+		if inf.UncachedInputTokens != nil {
+			hasUncached = true
+			uncachedSum += *inf.UncachedInputTokens
+		}
+		if inf.InputTokens != nil && inf.CachedInputTokens != nil && inf.UncachedInputTokens != nil {
+			cacheHitInputSum += *inf.InputTokens
+			cacheHitCachedSum += *inf.CachedInputTokens
+		}
+		if inf.OutputTokens != nil {
+			hasOutput = true
+			outputSum += *inf.OutputTokens
+		}
+		if inf.ReasoningTokens != nil {
+			hasReasoning = true
+			reasoningSum += *inf.ReasoningTokens
+		}
+		if inf.TotalTokens != nil {
+			hasTotal = true
+			totalSum += *inf.TotalTokens
+		}
+		if inf.PeakContextTokens != nil && (!hasPeakCtx || *inf.PeakContextTokens > peakCtx) {
+			hasPeakCtx = true
+			peakCtx = *inf.PeakContextTokens
+		}
+		if inf.RateLimits != nil {
+			ts := inf.RateLimits.UpdatedAt
+			if ts.IsZero() {
+				ts = j.Ended
+				if ts.IsZero() {
+					ts = j.Started
+				}
+			}
+			if latestRL == nil || ts.After(latestRLTime) {
+				latestRL = inf.RateLimits.Clone()
+				latestRLTime = ts
+			}
+		}
+	}
+	if agg.JobsTotal == 0 {
+		return nil
+	}
+	switch {
+	case agg.JobsWithTokenUsage == 0:
+		agg.UsageStatus = execution.UsageUnavailable
+	case anyPartial || agg.JobsWithIncompleteUsage > 0:
+		agg.UsageStatus = execution.UsagePartial
+	case anyComplete:
+		agg.UsageStatus = execution.UsageComplete
+	default:
+		agg.UsageStatus = execution.UsageUnavailable
+	}
+	if hasInput {
+		v := inputSum
+		agg.InputTokens = &v
+	}
+	if hasCached {
+		v := cachedSum
+		agg.CachedInputTokens = &v
+	}
+	if hasUncached {
+		v := uncachedSum
+		agg.UncachedInputTokens = &v
+	}
+	if hasOutput {
+		v := outputSum
+		agg.OutputTokens = &v
+	}
+	if hasReasoning {
+		v := reasoningSum
+		agg.ReasoningTokens = &v
+	}
+	if hasTotal {
+		v := totalSum
+		agg.TotalTokens = &v
+	}
+	if cacheHitInputSum > 0 && agg.JobsWithTokenUsage > 0 {
+		rate := float64(cacheHitCachedSum) / float64(cacheHitInputSum)
+		agg.InputCacheHitRate = &rate
+	}
+	if hasPeakCtx {
+		v := peakCtx
+		agg.PeakContextTokens = &v
+	}
+	agg.LatestRateLimits = latestRL
+	return &agg
+}
+
+func jobDurationSeconds(j Job) *float64 {
+	if j.DurationSeconds != nil {
+		v := *j.DurationSeconds
+		return &v
+	}
+	if j.Started.IsZero() {
+		return nil
+	}
+	end := j.Ended
+	if end.IsZero() {
+		end = now()
+	}
+	d := max(0.0, end.Sub(j.Started).Seconds())
+	return &d
 }
 
 func (s *server) register(id string) (ProjectView, error) {
@@ -420,6 +597,7 @@ func (s *server) jobList(id string) []Job {
 	for _, job := range s.state.Jobs {
 		if id == "" || job.Project == id {
 			job.Task, job.Events = "", nil
+			job.DurationSeconds = jobDurationSeconds(job)
 			list = append(list, job)
 		}
 	}
@@ -523,6 +701,16 @@ func (s *server) runNext(ctx context.Context) bool {
 		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: report.String(), Execution: &report})
 		return s.setJob(current)
 	})
+	jobCtx = execution.WithUsageObserver(jobCtx, func(usage execution.InferenceUsage) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := s.state.Jobs[j.ID]
+		if current.Inference != nil && reflect.DeepEqual(*current.Inference, usage) {
+			return nil
+		}
+		current.Inference = usage.Clone()
+		return s.setJob(current)
+	})
 	jobCtx = execution.WithDiagnostics(jobCtx, func(message string) {
 		event := Event{Time: now(), Message: message, Progress: true}
 		_ = s.appendDiagnostic(j.ID, event)
@@ -561,6 +749,10 @@ func (s *server) runNext(ctx context.Context) bool {
 	s.active = nil
 	j = s.state.Jobs[j.ID]
 	j.Ended = now()
+	if !j.Started.IsZero() {
+		d := max(0.0, j.Ended.Sub(j.Started).Seconds())
+		j.DurationSeconds = &d
+	}
 	if j.Review == nil {
 		j.Review = review
 	}
@@ -577,6 +769,13 @@ func (s *server) runNext(ctx context.Context) bool {
 	default:
 		j.Status = Succeeded
 		addEvent(&j, "Execution completed.")
+	}
+	if j.Inference != nil && (j.Status == Canceled || j.Status == Interrupted) &&
+		j.Inference.UsageStatus == execution.UsageComplete &&
+		j.Inference.RequestsDispatched > j.Inference.ResponsesCompleted+j.Inference.ResponsesFailed+j.Inference.ResponsesInterrupted {
+		inf := j.Inference.Clone()
+		inf.UsageStatus = execution.UsagePartial
+		j.Inference = inf
 	}
 	if j.Status != Interrupted {
 		return s.setJob(j) == nil
