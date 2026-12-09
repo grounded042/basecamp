@@ -14,6 +14,18 @@ const (
 	testUUID     = "12345678-1234-ABCD-1234-123456789ABC"
 )
 
+func TestStorageNoticeDoesNotFailAJob(t *testing.T) {
+	logErr := errors.New("diagnostic storage unavailable")
+	ctx := WithStorageNotice(t.Context(), func(string) error { return logErr })
+	if err := storageNotice(ctx, "low free space", nil); err != nil {
+		t.Fatalf("a warning became a job failure: %v", err)
+	}
+	storageErr := errors.New("worker storage unavailable")
+	if err := storageNotice(ctx, "", storageErr); !errors.Is(err, storageErr) || errors.Is(err, logErr) {
+		t.Fatalf("unexpected storage error: %v", err)
+	}
+}
+
 func TestStorageConfig(t *testing.T) {
 	for _, name := range []string{"TART_HOME", volumeUUIDEnv, warnFreeEnv, minFreeEnv} {
 		t.Setenv(name, "")

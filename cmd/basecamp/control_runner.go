@@ -375,7 +375,11 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		}
 		policy = r.toolPins.apply(policy)
 	}
-	return nil, policy.executeJob(tart.WithStorageNotice(ctx, log), dir, j.Task, policy.Subscription.Action, nil,
+	storageNotice := func(message string) error {
+		execution.Progress(ctx, message)
+		return nil
+	}
+	return nil, policy.executeJob(tart.WithStorageNotice(ctx, storageNotice), dir, j.Task, policy.Subscription.Action, nil,
 		standingExecution{id: j.ID, recheck: func() error {
 			if _, _, err := r.grant(p.ID, p.Pin); err != nil {
 				return err
