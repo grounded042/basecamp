@@ -112,10 +112,11 @@ func (d draftOptions) resolveDefaultBranch(ctx context.Context) (string, error) 
 	}
 	stream := publisherEvents{ctx: ctx, preflight: true, resolveOnly: true}
 	cmd.Stdout = &stream
-	var stderr execution.Stderr
-	cmd.Stderr = &stderr
+	stderr := execution.DiagnosticWriter(ctx, "Publisher stderr")
+	defer stderr.Close()
+	cmd.Stderr = stderr
 	err := cmd.Run()
-	recordPublisherExit(ctx, cmd, stderr, err)
+	recordPublisherExit(ctx, cmd, err)
 	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
 		return "", err
 	}
@@ -167,10 +168,8 @@ func (d draftOptions) verifyPublisher() error {
 	return nil
 }
 
-func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, patch []byte) error {
-	return d.publishPatch(ctx, patch, func(req publish.Request) error {
-		review, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		defer cancel()
+func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, generate func(io.Writer) error) error {
+	return d.publishPatch(ctx, generate, func(req publish.Request) error {
 		a := d.assignment
 		if err := publish.ValidateTaskAssignment(a); err != nil {
 			return err
@@ -178,24 +177,15 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 		if _, err := fmt.Fprintf(terminal,
 			"Worker destroyed. Review the unapplied patch at %q in a separate terminal.\n"+
 				"Draft target %q (target branch %q), branch %q, base %s.\n"+
-				"Type publish %s to approve this patch within 5 minutes, or press Return to cancel: ",
+				"Type publish %s to approve this patch, or press Return to cancel: ",
 			req.PatchFile, a.Repository, a.TargetBranch, a.PublishBranch, a.StartCommit, req.PatchSHA256); err != nil {
 			return err
 		}
-		return readApproval(review, terminal, req.PatchSHA256)
+		return readApproval(ctx, terminal, req.PatchSHA256)
 	})
 }
 
-func (d draftOptions) publishPatch(ctx context.Context, patch []byte, authorize func(publish.Request) error) (err error) {
-	if err := execution.Mark(ctx, execution.Patch, execution.Started); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
-	}
-	if len(patch) == 0 {
-		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, errors.New("worker returned an empty patch"))
-	}
+func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer) error, authorize func(publish.Request) error) (err error) {
 	dir, err := os.MkdirTemp("", "basecamp-draft-")
 	if err != nil {
 		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
@@ -205,8 +195,12 @@ func (d draftOptions) publishPatch(ctx context.Context, patch []byte, authorize 
 	}()
 	req := d.request
 	req.PatchFile = filepath.Join(dir, "result.patch")
-	req.PatchSHA256 = fmt.Sprintf("%x", sha256.Sum256(patch))
-	if err := writePatch(req.PatchFile, patch); err != nil {
+	hash := sha256.New()
+	if err := generatePatch(req.PatchFile, hash, generate); err != nil {
+		return err
+	}
+	req.PatchSHA256 = hex.EncodeToString(hash.Sum(nil))
+	if err := execution.Mark(ctx, execution.Patch, execution.Started); err != nil {
 		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
 	}
 	if err := execution.Finish(ctx, execution.Patch, execution.PatchRejected, authorize(req)); err != nil {
@@ -289,10 +283,11 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 	}
 	stream := publisherEvents{ctx: ctx, preflight: preflight}
 	cmd.Stdout = &stream
-	var stderr execution.Stderr
-	cmd.Stderr = &stderr
+	stderr := execution.DiagnosticWriter(ctx, "Publisher stderr")
+	defer stderr.Close()
+	cmd.Stderr = stderr
 	err := cmd.Run()
-	recordPublisherExit(ctx, cmd, stderr, err)
+	recordPublisherExit(ctx, cmd, err)
 	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
 		// The child already reported the specific failure.
 		return err
@@ -306,8 +301,7 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 	return nil
 }
 
-func recordPublisherExit(ctx context.Context, cmd *exec.Cmd, stderr execution.Stderr, err error) {
-	execution.Detail(ctx, "Publisher stderr", stderr.String())
+func recordPublisherExit(ctx context.Context, cmd *exec.Cmd, err error) {
 	if err != nil {
 		execution.Detail(ctx, "Publisher", err.Error())
 	} else if cmd.ProcessState != nil {

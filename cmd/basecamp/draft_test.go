@@ -79,7 +79,7 @@ exit 1`, log, received)
 				io.Reader
 				io.Writer
 			}{strings.NewReader(tc.reply), &prompt}
-			err = draft.reviewAndPublish(context.Background(), terminal, patch)
+			err = draft.reviewAndPublish(context.Background(), terminal, func(w io.Writer) error { _, err := w.Write(patch); return err })
 			if (err == nil) != tc.approved {
 				t.Fatalf("review and publish: %v", err)
 			}
@@ -146,8 +146,8 @@ func TestStandingPatchRejectionRecordsCleanupBeforePublisher(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	draft := draftOptions{structured: true}
 	patch := []byte("synthetic invalid patch")
-	err := draft.publishPatch(ctx, patch, func(r publish.Request) error {
-		return publish.ValidateStandingPatch(ctx, r, patch, []string{"docs/control.md"})
+	err := draft.publishPatch(ctx, func(w io.Writer) error { _, err := w.Write(patch); return err }, func(r publish.Request) error {
+		return publish.ValidateStandingPatch(ctx, r, bytes.NewReader(patch), []string{"docs/control.md"})
 	})
 	if err == nil || len(events) != 3 || events[1].Stage != execution.Patch ||
 		events[1].Reason != execution.PatchRejected || events[2].Stage != execution.DraftCleanup ||

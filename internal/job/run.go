@@ -4,17 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const (
-	// DefaultProvisionTimeout bounds VM creation, root disk copy, and SHA-256
-	// verification so a hung Tart startup fails cleanly without consuming any
-	// agent execution time.
-	DefaultProvisionTimeout = 5 * time.Minute
-
 	// DefaultCleanupTimeout bounds post-job VM deletion after completion,
 	// failure, or cancellation.
 	DefaultCleanupTimeout = 45 * time.Second
@@ -26,6 +22,9 @@ type Options struct {
 	ProvisionTimeout time.Duration
 	CleanupTimeout   time.Duration
 	TaskTimeout      time.Duration
+	// Output receives streamed output when the agent supports it. Callers
+	// own the destination and discard partial output on failure.
+	Output io.Writer
 }
 
 func Run(ctx context.Context, provisioner Provisioner, agent Agent, request Request) ([]byte, error) {
@@ -33,10 +32,6 @@ func Run(ctx context.Context, provisioner Provisioner, agent Agent, request Requ
 }
 
 func RunWithOptions(ctx context.Context, provisioner Provisioner, agent Agent, request Request, opts Options) (patch []byte, err error) {
-	provTimeout := opts.ProvisionTimeout
-	if provTimeout <= 0 {
-		provTimeout = DefaultProvisionTimeout
-	}
 	cleanupTimeout := opts.CleanupTimeout
 	if cleanupTimeout <= 0 {
 		cleanupTimeout = DefaultCleanupTimeout
@@ -44,7 +39,10 @@ func RunWithOptions(ctx context.Context, provisioner Provisioner, agent Agent, r
 	if err := execution.Mark(ctx, execution.Provision, execution.Started); err != nil {
 		return nil, err
 	}
-	provCtx, stopProv := context.WithTimeout(ctx, provTimeout)
+	provCtx, stopProv := ctx, func() {}
+	if opts.ProvisionTimeout > 0 {
+		provCtx, stopProv = context.WithTimeout(ctx, opts.ProvisionTimeout)
+	}
 	worker, err := provisioner.Provision(provCtx)
 	provCause := context.Cause(provCtx)
 	stopProv()
@@ -83,7 +81,17 @@ func RunWithOptions(ctx context.Context, provisioner Provisioner, agent Agent, r
 		agentCtx, stopAgent = context.WithTimeoutCause(ctx, opts.TaskTimeout, execution.ErrTaskDurationLimit)
 		defer stopAgent()
 	}
-	patch, err = agent.Run(agentCtx, worker, request)
+	if streaming, ok := agent.(interface {
+		RunTo(context.Context, Worker, Request, io.Writer) error
+	}); ok && opts.Output != nil {
+		err = streaming.RunTo(agentCtx, worker, request, opts.Output)
+	} else {
+		patch, err = agent.Run(agentCtx, worker, request)
+		if err == nil && opts.Output != nil {
+			_, err = opts.Output.Write(patch)
+			patch = nil
+		}
+	}
 	if err == nil && agentCtx.Err() != nil {
 		err = context.Cause(agentCtx)
 	}

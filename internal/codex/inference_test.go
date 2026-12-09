@@ -210,7 +210,7 @@ func TestInferenceForwardsResponseForNativeCodexParsing(t *testing.T) {
 func TestLargeInferenceRequest(t *testing.T) {
 	message := `{"type":"message","role":"user","content":"` + strings.Repeat("x", 512<<10) + `"}`
 	large := strings.Replace(requestBody, `{"type":"message","role":"user","content":"fixture"}`,
-		strings.Repeat(message+",", 5)+message, 1)
+		strings.Repeat(message+",", 2)+strings.Replace(message, strings.Repeat("x", 512<<10), strings.Repeat("y", 3<<20), 1), 1)
 	gate := testInference(func(r *http.Request) (*http.Response, error) {
 		if r.ContentLength <= 2<<20 || r.GetBody != nil {
 			t.Errorf("incorrect upstream framing: length=%d rewindable=%t", r.ContentLength, r.GetBody != nil)

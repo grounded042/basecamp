@@ -20,7 +20,7 @@ const (
 	maxProjects = 64
 	maxJobs     = 1024
 	maxPending  = 32
-	maxState    = 64 << 20
+	maxState    = execution.StateReserve
 )
 
 const (

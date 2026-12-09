@@ -12,7 +12,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
@@ -20,10 +19,7 @@ import (
 )
 
 const (
-	// Bound memory for one JSON value from the sandboxed process. A request
-	// can contain any number of input items within available spool space.
-	maxInferenceValue = 2 << 20
-	inferencePath     = "/v1/responses"
+	inferencePath = "/v1/responses"
 )
 
 type inference struct {
@@ -310,14 +306,7 @@ func (g *inference) stageRequest(body io.Reader) (_ *os.File, size int64, err er
 	if err := os.Remove(file.Name()); err != nil {
 		return nil, 0, err
 	}
-	var fs syscall.Statfs_t
-	if err := syscall.Fstatfs(int(file.Fd()), &fs); err != nil {
-		return nil, 0, err
-	}
-	// This is the only active spool for the job. Leave at least half of
-	// the available space at admission for the OS and concurrent writers.
-	spool := inferenceSpool{file: file, remaining: int64(fs.Bavail) * int64(fs.Bsize) / 2}
-	if err := g.normalizeRequest(&spool, body); err != nil {
+	if err := g.normalizeRequest(execution.WorkFile{File: file}, body); err != nil {
 		return nil, 0, err
 	}
 	size, err = file.Seek(0, io.SeekCurrent)
@@ -327,32 +316,25 @@ func (g *inference) stageRequest(body io.Reader) (_ *os.File, size int64, err er
 	return file, size, err
 }
 
-type inferenceSpool struct {
-	file      *os.File
-	remaining int64
-}
-
-func (s *inferenceSpool) Write(p []byte) (int, error) {
-	if int64(len(p)) > s.remaining {
-		return 0, errors.New("insufficient free space for the inference request")
-	}
-	n, err := s.file.Write(p)
-	s.remaining -= int64(n)
-	return n, err
-}
-
 func (g *inference) normalizeRequest(out io.Writer, body io.Reader) error {
 	// Stage the validated request before sending the credential upstream.
 	// Decode and canonicalize one item at a time so duplicate keys cannot
 	// make the provider interpret a different request from the guard.
-	input := &io.LimitedReader{R: body, N: maxInferenceValue}
+	// The native decoder retains one value and may allocate additional
+	// objects for its nested members. Size the decode window from the
+	// memory the OS can reclaim, reserving room for that amplification.
+	window, err := requestDecodeWindow()
+	if err != nil {
+		return err
+	}
+	input := &io.LimitedReader{R: body, N: window}
 	decoder := json.NewDecoder(input)
 	decoder.UseNumber()
-	endOffset := int64(maxInferenceValue)
+	endOffset := window
 	reset := func() {
 		// The decoder can read ahead into the next value. Account for
 		// those bytes in the new read window as well.
-		nextEnd := decoder.InputOffset() + maxInferenceValue
+		nextEnd := decoder.InputOffset() + window
 		input.N += nextEnd - endOffset
 		endOffset = nextEnd
 	}
@@ -402,7 +384,7 @@ func (g *inference) normalizeRequest(out io.Writer, body io.Reader) error {
 		var value any
 		reset()
 		if err := decoder.Decode(&value); err != nil {
-			return errors.New("subscription request has invalid JSON or exceeded the per-value memory limit")
+			return errors.New("subscription request has invalid JSON or exceeded the available request decoding memory")
 		}
 		switch field {
 		case "model":
@@ -456,7 +438,7 @@ func normalizeInput(out io.Writer, decoder *json.Decoder, reset func()) error {
 	for reset(); decoder.More(); reset() {
 		var item map[string]any
 		if err := decoder.Decode(&item); err != nil || item == nil || item["role"] == "system" {
-			return errors.New("subscription input is unsupported or exceeded the per-item memory limit")
+			return errors.New("subscription input is unsupported or exceeded the available request decoding memory")
 		}
 		if item["type"] == "additional_tools" {
 			if declared || !workerTools(item) {

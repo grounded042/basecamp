@@ -35,7 +35,6 @@ const modelCatalog = `{
     "support_verbosity": false,
     "apply_patch_tool_type": "freeform",
     "truncation_policy": {"mode": "tokens", "limit": 10000},
-    "context_window": 32000,
     "experimental_supported_tools": [],
     "include_apps_usage_instructions": false,
     "model_messages": {"instructions_template": "Run the isolated Basecamp fixture."}

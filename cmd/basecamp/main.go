@@ -5,14 +5,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
-	"time"
 
 	"github.com/grounded042/basecamp/internal/codex"
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/publish"
@@ -139,14 +140,12 @@ func run(ctx context.Context, args []string) error {
 	default:
 		return errors.New("agent must be mock, codex-synthetic, or codex-subscription")
 	}
-	readCtx, cancelRead := context.WithTimeout(ctx, 60*time.Second)
 	var source job.Source
 	if draft != nil {
-		source, err = gitinput.ReadCommit(readCtx, git, draft.request.Source, draft.request.Base)
+		source, err = gitinput.ReadCommit(ctx, git, draft.request.Source, draft.request.Base)
 	} else {
-		source, err = gitinput.Read(readCtx, git, repo)
+		source, err = gitinput.Read(ctx, git, repo)
 	}
-	cancelRead()
 	if err != nil {
 		return err
 	}
@@ -176,30 +175,34 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer terminal.Close()
 	}
-	patch, err := job.RunWithOptions(ctx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent,
-		job.Request{Source: source, Task: *task}, job.Options{TaskTimeout: *timeout})
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
+	generate := func(w io.Writer) error {
+		_, err := job.RunWithOptions(ctx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent,
+			job.Request{Source: source, Task: *task}, job.Options{TaskTimeout: *timeout, Output: w})
 		return err
 	}
 	if draft != nil {
-		return draft.reviewAndPublish(ctx, terminal, patch)
+		return draft.reviewAndPublish(ctx, terminal, generate)
 	}
-	if err := writePatch(out, patch); err != nil {
+	if err := generatePatch(out, io.Discard, generate); err != nil {
 		return err
 	}
 	fmt.Printf("Worker destroyed. Unapplied patch written to %q.\n", out)
 	return nil
 }
 
-func writePatch(path string, patch []byte) error {
+func generatePatch(path string, hash io.Writer, generate func(io.Writer) error) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.Write(patch)
+	writeErr := generate(io.MultiWriter(execution.WorkFile{File: f}, hash))
+	if writeErr == nil {
+		if info, err := f.Stat(); err != nil {
+			writeErr = err
+		} else if info.Size() == 0 {
+			writeErr = errors.New("worker returned an empty patch")
+		}
+	}
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return errors.Join(err, os.Remove(path))
 	}

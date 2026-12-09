@@ -64,6 +64,9 @@ func TestPlanTokenPreflight(t *testing.T) {
 	}
 }
 
+const nativeModelFixture = `{"models":[{"slug":"gpt-6.2-sol","context_window":272000,
+"truncation_policy":{"mode":"tokens","limit":10000}}]}`
+
 func TestSubscriptionModelConsistency(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-sol", "custom-approved-model"} {
 		t.Run(model, func(t *testing.T) {
@@ -72,7 +75,7 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				t.Fatal(err)
 			}
 			home := t.TempDir()
-			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability"); err != nil {
+			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability", []byte(nativeModelFixture)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -104,12 +107,19 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 					ApplyPatchToolType    string `json:"apply_patch_tool_type"`
 					ShellType             string `json:"shell_type"`
 					DefaultReasoningLevel string `json:"default_reasoning_level"`
+					ContextWindow         int    `json:"context_window"`
+					Truncation            struct {
+						Limit int `json:"limit"`
+					} `json:"truncation_policy"`
 				} `json:"models"`
 			}
 			if err := json.Unmarshal(catalogBytes, &parsed); err != nil || len(parsed.Models) != 1 {
 				t.Fatalf("invalid models.json: err=%v raw=%s", err, catalogBytes)
 			}
 			entry := parsed.Models[0]
+			if (model == "gpt-6.2-sol") != (entry.ContextWindow == 272000) || entry.Truncation.Limit != 10000 {
+				t.Fatalf("unexpected native context metadata: %+v", entry)
+			}
 			if entry.Slug != model || entry.DisplayName != model || entry.ToolMode != "direct" ||
 				!entry.UseResponsesLite || entry.ApplyPatchToolType != "freeform" ||
 				entry.ShellType != "shell_command" || entry.DefaultReasoningLevel != "low" {
@@ -240,7 +250,11 @@ func TestLiveSubscriptionHost(t *testing.T) {
 	}
 	for _, wantModel := range []string{"gpt-6.2-sol", "basecamp-custom-sol"} {
 		modelHome := privateTemp(t)
-		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability"); err != nil {
+		bundle, err := bundledCatalog(ctx, binary, modelHome)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability", bundle); err != nil {
 			t.Fatal(err)
 		}
 		app, err := startRPC(ctx, hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),

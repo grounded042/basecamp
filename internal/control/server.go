@@ -295,11 +295,11 @@ func (s *server) pause(id string, paused bool) (ProjectView, error) {
 }
 
 func (s *server) submit(id, task string) (Job, error) {
-	if len(task) > 4096 || diskio.ValidateTask(task) != nil {
+	if err := diskio.ValidateTask(task); err != nil {
 		return Job{}, &APIError{
 			Status:  http.StatusBadRequest,
 			Code:    ErrCodeInvalidRequest,
-			Message: "invalid task text (expected non-empty UTF-8 up to 4096 bytes without control characters)",
+			Message: err.Error(),
 		}
 	}
 	s.mu.Lock()
@@ -524,23 +524,25 @@ func (s *server) runNext(ctx context.Context) bool {
 		return s.setJob(current)
 	})
 	jobCtx = execution.WithDiagnostics(jobCtx, func(message string) {
+		event := Event{Time: now(), Message: message, Progress: true}
+		_ = s.appendDiagnostic(j.ID, event)
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		current := s.state.Jobs[j.ID]
 		if len(current.Events) >= maxExecutionEvents {
 			current.Events = compactEvents(current.Events)
 		}
-		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: message, Progress: true})
-		_ = s.setJob(current)
+		current.Events = append(slices.Clone(current.Events), event)
+		s.state.Jobs[j.ID] = current
 	}, func(message string) {
-		if err := s.appendDiagnostic(j.ID, message); err != nil {
+		if err := s.appendDiagnostic(j.ID, Event{Time: now(), Message: message, Diagnostic: true}); err != nil {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			current := s.state.Jobs[j.ID]
 			const lost = "Job diagnostics could not be saved."
 			if !slices.ContainsFunc(current.Events, func(ev Event) bool { return ev.Message == lost }) {
 				addEvent(&current, lost)
-				_ = s.setJob(current)
+				s.state.Jobs[j.ID] = current
 			}
 		}
 	})

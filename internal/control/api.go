@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/diskio"
 )
 
 func (s *server) routes() http.Handler {
@@ -74,7 +76,7 @@ func (s *server) routes() http.Handler {
 		reply(w, j, err)
 	})
 	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}", s.jobRead(func(j Job) any { return j }))
-	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}/logs", s.jobRead(func(j Job) any { return s.jobLogs(j) }))
+	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}/logs", s.jobLogs)
 	mux.HandleFunc("POST /v1/projects/{project}/jobs/{job}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		j, err := s.cancel(r.PathValue("project"), r.PathValue("job"))
 		reply(w, j, err)
@@ -139,7 +141,10 @@ func (e *APIError) Error() string {
 }
 
 func readRequest(w http.ResponseWriter, r *http.Request, value any) bool {
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<10))
+	// The task envelope can escape each ASCII byte as a six-byte JSON
+	// sequence. Allow the full disk task record through the control API.
+	const requestEnvelope = int64(6*diskio.MaxTask + len(`{"task":""}`) + 2) // optional CRLF
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, requestEnvelope))
 	d.DisallowUnknownFields()
 	if d.Decode(value) != nil || d.Decode(new(any)) != io.EOF {
 		reply(w, nil, &APIError{
@@ -188,36 +193,64 @@ func reply(w http.ResponseWriter, value any, err error) {
 // Request uses a private Unix socket exclusively. Path is an API route built
 // from the client's validated identifiers.
 func Request(ctx context.Context, dir, method, path string, input any) (json.RawMessage, error) {
-	if err := SafeSocket(dir); err != nil {
+	response, cleanup, err := openRequest(ctx, dir, method, path, input, 10*time.Second)
+	if err != nil {
 		return nil, err
+	}
+	defer cleanup()
+	return controlResponse(response)
+}
+
+// StreamLogs reads diagnostics without imposing the small control-response envelope.
+func StreamLogs(ctx context.Context, dir, path string, consume func(io.Reader) error) error {
+	response, cleanup, err := openRequest(ctx, dir, "GET", path, nil, 0)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if response.StatusCode != http.StatusOK {
+		_, err := controlResponse(response)
+		return err
+	}
+	return consume(response.Body)
+}
+
+func openRequest(ctx context.Context, dir, method, path string, input any, timeout time.Duration) (*http.Response, func(), error) {
+	if err := SafeSocket(dir); err != nil {
+		return nil, nil, err
 	}
 	var body io.Reader
 	if input != nil {
 		b, err := json.Marshal(input)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		body = bytes.NewReader(b)
 	}
 	t := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", Socket(dir))
 	}}
-	defer t.CloseIdleConnections()
-	c := &http.Client{Transport: t, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+	c := &http.Client{Transport: t, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	r, err := http.NewRequestWithContext(ctx, method, "http://basecamp/v1"+path, body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if input != nil {
 		r.Header.Set("Content-Type", "application/json")
 	}
 	response, err := c.Do(r)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	defer response.Body.Close()
+	return response, func() {
+		response.Body.Close()
+		t.CloseIdleConnections()
+	}, nil
+}
+
+func controlResponse(response *http.Response) (json.RawMessage, error) {
 	b, err := io.ReadAll(io.LimitReader(response.Body, maxState+1))
 	if err != nil || len(b) > maxState || !json.Valid(b) {
 		return nil, errors.New("invalid control response")

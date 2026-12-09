@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 )
@@ -130,9 +129,6 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 			}
 			parentCommit = rec.PendingIntent.ParentCommit
 		} else {
-			if len(rec.PublishedCommits) >= maxPublishedCommits {
-				return Result{}, errors.New("task reached the maximum published commit count")
-			}
 			parentCommit = rec.ExpectedParentCommit()
 		}
 		if err := execution.Mark(ctx, execution.PublisherPatch, execution.Started); err != nil {
@@ -141,11 +137,13 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		if !filepath.IsAbs(r.Source) || !filepath.IsAbs(r.PatchFile) {
 			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("expected absolute source and patch paths"))
 		}
-		patch, err := readRegular(r.PatchFile, diskio.MaxPatch, false)
+		patch, err := OpenPatch(r.PatchFile)
 		if err != nil {
-			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, errors.New("could not read a bounded, regular patch artifact"))
+			return Result{}, execution.Finish(ctx, execution.PublisherPatch, execution.PatchRejected, err)
 		}
-		prepared, err = preparePatch(ctx, git, r.Source, parentCommit, patch, r.PatchSHA256)
+		prepared, err = preparePatch(ctx, git, r.Source, parentCommit, patch, r.PatchSHA256, nil)
+		patch.Close()
+		defer prepared.close()
 		if err == nil && rec.PendingIntent != nil && prepared.resultTree != rec.PendingIntent.TreeSHA {
 			err = errors.New("patch tree does not match the recorded pending publishing intent")
 		}
@@ -246,6 +244,15 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		PatchSHA256:  r.PatchSHA256,
 		UpdateRef:    isUpdate,
 	}
+	confirmed := rec
+	confirmed.LastPublishedCommit = commit
+	confirmed.PublishedCommits = append(slices.Clone(rec.PublishedCommits), commit)
+	draftIntent := *rec.PendingIntent
+	draftIntent.Phase = IntentDraftPR
+	confirmed.PendingIntent = &draftIntent
+	if _, err := marshalTaskRecord(confirmed); err != nil {
+		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+	}
 	if err := taskLock.save(rec); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
@@ -302,16 +309,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		}
 		result.Branch = a.PublishBranch
 		result.Commit = commit
-		rec.LastPublishedCommit = commit
-		rec.PublishedCommits = append(slices.Clone(rec.PublishedCommits), commit)
-		rec.PendingIntent = &PublishIntent{
-			Phase:        IntentDraftPR,
-			ParentCommit: parentCommit,
-			TreeSHA:      prepared.resultTree,
-			CommitSHA:    commit,
-			PatchSHA256:  r.PatchSHA256,
-			UpdateRef:    isUpdate,
-		}
+		rec = confirmed
 		return taskLock.save(rec)
 	}); err != nil {
 		return result, err
@@ -797,7 +795,7 @@ func (g githubAPI) verifyCommit(ctx context.Context, repo, token, sha, wantTree,
 }
 
 func (g githubAPI) verifyAncestry(ctx context.Context, repo, token, startCommit string, chain []string) error {
-	if len(chain) == 0 || len(chain) > maxPublishedCommits {
+	if len(chain) == 0 {
 		return errors.New("invalid task commit chain for ancestry verification")
 	}
 	expectedParent := startCommit
@@ -836,15 +834,9 @@ func (g githubAPI) checkRemoteBranchPrecondition(ctx context.Context, repo, toke
 }
 
 func (g githubAPI) createCommit(ctx context.Context, repo, token, taskID, parent string, p preparedPatch) (string, error) {
-	entries := make([]map[string]any, len(p.entries))
-	for i, entry := range p.entries {
-		entries[i] = entry.apiEntry()
-	}
-	var tree struct {
-		SHA string `json:"sha"`
-	}
+	var tree treeAck
 	if err := g.call(ctx, http.MethodPost, repo+"/git/trees", token, http.StatusCreated,
-		map[string]any{"base_tree": p.baseTree, "tree": entries}, &tree); err != nil {
+		p.tree, &tree); err != nil {
 		return "", err
 	}
 	if tree.SHA != p.resultTree {

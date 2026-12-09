@@ -278,6 +278,19 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 	if watch {
 		return watchJob(ctx, dir, source, path, !textMode && opts.format == "json", op)
 	}
+	if kind == "job" && pos[0] == "logs" {
+		err := control.StreamLogs(ctx, dir, path, func(log io.Reader) error {
+			if textMode {
+				return printJobLogStream(os.Stdout, log)
+			}
+			_, err := io.Copy(os.Stdout, log)
+			return err
+		})
+		if err != nil {
+			return describeControlError(dir, source, err, op)
+		}
+		return nil
+	}
 	raw, err := control.Request(ctx, dir, method, path, input)
 	if err != nil {
 		return describeControlError(dir, source, err, op)
@@ -816,6 +829,27 @@ func formatJobLogsText(w io.Writer, events []control.Event) error {
 		fmt.Fprintf(w, "%s  %s\n", e.Time.UTC().Format(time.RFC3339), e.Message)
 	}
 	return nil
+}
+
+func printJobLogStream(w io.Writer, in io.Reader) error {
+	decoder := json.NewDecoder(in)
+	if open, err := decoder.Token(); err != nil || open != json.Delim('[') {
+		return errors.New("invalid log stream")
+	}
+	if !decoder.More() {
+		return formatJobLogsText(w, nil)
+	}
+	for decoder.More() {
+		var event control.Event
+		if err := decoder.Decode(&event); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "%s  %s\n", event.Time.UTC().Format(time.RFC3339), event.Message); err != nil {
+			return err
+		}
+	}
+	_, err := decoder.Token()
+	return err
 }
 
 func formatJobActionText(w io.Writer, action string, j control.Job) error {

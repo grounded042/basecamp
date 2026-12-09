@@ -1,90 +1,165 @@
 package control
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"syscall"
+	"time"
 
 	"github.com/grounded042/basecamp/internal/secretstore"
 )
-
-// Diagnostics are best-effort, owner-private and limited to 64 KiB per job.
-// They never consume the durable state or inference accounting budget.
-const diagnosticBytes = 64 << 10
 
 func (s *server) diagnosticPath(id string) string {
 	return filepath.Join(s.dir, "job-"+id+".log")
 }
 
-func (s *server) readDiagnostics(id string) ([]byte, error) {
+func (s *server) appendDiagnostic(id string, event Event) error {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	if filepath.Base(id) != id {
-		return nil, errors.New("invalid job log name")
+		return errors.New("invalid job log name")
 	}
-	f, err := openPrivate(s.diagnosticPath(id), os.O_RDONLY)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
+	record, err := json.Marshal(event)
 	if err != nil {
-		return nil, err
+		return err
+	}
+	record = append(record, '\n')
+	if err := s.makeLogSpace(id, int64(len(record))); err != nil {
+		return err
+	}
+	f, err := openPrivate(s.diagnosticPath(id), os.O_WRONLY|os.O_CREATE|os.O_APPEND)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
 	if err := secretstore.CheckNoACLFD(f.Fd()); err != nil {
-		return nil, err
+		return err
 	}
-	return io.ReadAll(io.LimitReader(f, diagnosticBytes))
+	_, err = f.Write(record)
+	return err
 }
 
-func (s *server) appendDiagnostic(id, message string) error {
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	data, err := s.readDiagnostics(id)
-	if err != nil {
-		return err
-	}
-	const maxDetail = 8 << 10
-	if len(message) > maxDetail {
-		message = message[:maxDetail/4] + "\n[diagnostic shortened]\n" + message[len(message)-3*maxDetail/4:]
-	}
-	record, err := json.Marshal(Event{Time: now(), Message: message, Diagnostic: true})
-	if err != nil {
-		return err
-	}
-	for len(data)+len(record)+1 > diagnosticBytes {
-		_, data, _ = bytes.Cut(data, []byte{'\n'})
-	}
-	f, err := os.CreateTemp(s.dir, ".job-log-")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if err := secretstore.CheckNoACLFD(f.Fd()); err != nil {
-		return errors.Join(err, f.Close())
-	}
-	_, err = f.Write(append(append(data, record...), '\n'))
-	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), s.diagnosticPath(id))
-}
-
-func (s *server) jobLogs(j Job) []Event {
-	data, err := s.readDiagnostics(j.ID)
-	events := slices.Clone(j.Events)
-	if err != nil {
-		return append(events, Event{Time: now(), Message: "Saved diagnostics could not be read.", Diagnostic: true})
-	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	for {
-		var e Event
-		if err := decoder.Decode(&e); err != nil {
-			break
+// Keep logs while there is room for an atomic control snapshot. Under
+// pressure, evict the oldest completed job logs before rotating this log.
+func (s *server) makeLogSpace(id string, next int64) error {
+	var fs syscall.Statfs_t
+	free := func() (bool, error) {
+		if err := syscall.Statfs(s.dir, &fs); err != nil {
+			return false, err
 		}
-		events = append(events, e)
+		return int64(fs.Bavail)*int64(fs.Bsize) >= maxState+next, nil
+	}
+	if enough, err := free(); enough || err != nil {
+		return err
+	}
+	files, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	var logs []os.FileInfo
+	current := filepath.Base(s.diagnosticPath(id))
+	for _, file := range files {
+		if file.Name() != current && strings.HasPrefix(file.Name(), "job-") && strings.HasSuffix(file.Name(), ".log") &&
+			file.Type().IsRegular() {
+			if info, err := file.Info(); err == nil {
+				logs = append(logs, info)
+			}
+		}
+	}
+	slices.SortFunc(logs, func(a, b os.FileInfo) int { return a.ModTime().Compare(b.ModTime()) })
+	for _, log := range logs {
+		_ = os.Remove(filepath.Join(s.dir, log.Name()))
+		if enough, err := free(); enough || err != nil {
+			return err
+		}
+	}
+	_ = os.Remove(s.diagnosticPath(id))
+	if enough, err := free(); enough || err != nil {
+		return err
+	}
+	return errors.New("job log storage is needed for control state")
+}
+
+func (s *server) jobLogs(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	jobID := r.PathValue("job")
+	job, exists := s.state.Jobs[jobID]
+	s.mu.Unlock()
+	if !exists || job.Project != r.PathValue("project") {
+		reply(w, nil, jobNotFoundError(r.PathValue("project"), jobID))
+		return
+	}
+	// The log is a potentially large response on the private socket.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "application/json")
+	_ = s.writeJobLogs(r.Context(), w, job)
+}
+
+func (s *server) writeJobLogs(ctx context.Context, out io.Writer, job Job) error {
+	path := s.diagnosticPath(job.ID)
+	file, err := openPrivate(path, os.O_RDONLY)
+	events := slices.Clone(job.Events)
+	var decoder *json.Decoder
+	switch {
+	case err == nil:
+		defer file.Close()
+		if err = secretstore.CheckNoACLFD(file.Fd()); err == nil {
+			decoder = json.NewDecoder(file)
+		}
+	case errors.Is(err, os.ErrNotExist):
+		err = nil
+	}
+	if err != nil {
+		events = append(events, Event{Time: now(), Message: "Saved diagnostics could not be read.", Diagnostic: true})
 	}
 	slices.SortStableFunc(events, func(a, b Event) int { return a.Time.Compare(b.Time) })
-	return events
+	if _, err := io.WriteString(out, "["); err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	first := true
+	emit := func(e Event) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !first {
+			if _, err := io.WriteString(out, ","); err != nil {
+				return err
+			}
+		}
+		first = false
+		return enc.Encode(e)
+	}
+	for decoder != nil {
+		var log Event
+		if err := decoder.Decode(&log); err != nil {
+			break
+		}
+		for len(events) > 0 && events[0].Time.Before(log.Time) {
+			if err := emit(events[0]); err != nil {
+				return err
+			}
+			events = events[1:]
+		}
+		if len(events) != 0 && events[0].Time.Equal(log.Time) && events[0].Message == log.Message {
+			events = events[1:]
+		}
+		if err := emit(log); err != nil {
+			return err
+		}
+	}
+	for _, event := range events {
+		if err := emit(event); err != nil {
+			return err
+		}
+	}
+	_, err = io.WriteString(out, "]\n")
+	return err
 }

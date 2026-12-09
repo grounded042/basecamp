@@ -23,7 +23,6 @@ import (
 const (
 	TaskRecordVersion   = 1
 	maxTaskRecordSize   = 64 << 10
-	maxPublishedCommits = 64
 	publishBranchPrefix = "basecamp/"
 )
 
@@ -167,7 +166,7 @@ func ValidateTaskRecord(rec TaskRecord) error {
 		if gitinput.ObjectFormat(rec.LastPublishedCommit) != "sha1" || rec.LastPublishedCommit == rec.Assignment.StartCommit {
 			return errors.New("invalid last published commit in task record")
 		}
-		if len(rec.PublishedCommits) == 0 || len(rec.PublishedCommits) > maxPublishedCommits {
+		if len(rec.PublishedCommits) == 0 {
 			return errors.New("invalid published commit chain length in task record")
 		}
 		if rec.PublishedCommits[len(rec.PublishedCommits)-1] != rec.LastPublishedCommit {
@@ -470,6 +469,9 @@ func marshalTaskRecord(rec TaskRecord) ([]byte, error) {
 	data, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
 		return nil, err
+	}
+	if len(data)+1 > maxTaskRecordSize {
+		return nil, errors.New("trusted task record exceeds its storage format")
 	}
 	return append(data, '\n'), nil
 }

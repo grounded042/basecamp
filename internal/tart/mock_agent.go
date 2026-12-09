@@ -21,7 +21,7 @@ func (MockAgent) Run(ctx context.Context, instance job.Worker, req job.Request) 
 
 	input := filepath.Join(w.dir, "request.raw")
 	result := filepath.Join(w.dir, "result.raw")
-	if err := createDisk(input, func(f *os.File) error { return diskio.WriteRequest(f, req) }); err != nil {
+	if err := createDisk(input, func(f *os.File) error { return diskio.WriteSource(ctx, f, req, true) }); err != nil {
 		return nil, fmt.Errorf("stage source disk: %w", err)
 	}
 	if err := createDisk(result, func(f *os.File) error { return f.Truncate(diskio.ResultSize) }); err != nil {

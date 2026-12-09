@@ -364,14 +364,16 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if provisioner == nil {
 		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256, DeploymentImage: p.deployedTools}
 	}
-	patch, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
-	if err != nil {
+	return d.publishPatch(ctx, func(out io.Writer) error {
+		runOpts.Output = out
+		_, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
 		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return context.Cause(ctx)
-	}
-	return d.publishPatch(ctx, patch, func(r publish.Request) error {
+	}, func(r publish.Request) error {
+		patch, err := publish.OpenPatch(r.PatchFile)
+		if err != nil {
+			return err
+		}
+		defer patch.Close()
 		return publish.ValidateStandingPatchForScope(ctx, r, patch, p.Scope, p.AllowedPaths)
 	})
 }
@@ -383,14 +385,15 @@ func fetchStandingSource(ctx context.Context, dir, repository, branch string) er
 		return fmt.Errorf("initialize disposable source repository: %w", err)
 	}
 	cmd := gitinput.Command(ctx, "/usr/bin/git", dir, "-c", "http.followRedirects=false", "-c", "credential.helper=",
-		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30", "-c", "fetch.fsckObjects=true",
+		"-c", "fetch.fsckObjects=true",
 		"fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
 		"https://github.com/"+repository+".git", "refs/heads/"+branch)
 	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=https")
-	var stderr execution.Stderr
-	cmd.Stderr = &stderr
+	stderr := execution.DiagnosticWriter(ctx, "GitHub source fetch")
+	defer stderr.Close()
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("fetch approved GitHub branch: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return fmt.Errorf("fetch approved GitHub branch: %w", err)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/grounded042/basecamp/internal/gitinput"
@@ -31,7 +32,7 @@ func Restore(ctx context.Context, git, workspace string, source job.Source) (Rep
 	if _, err := repo.Git(ctx, 4096, nil, "init", "--quiet", "--template=", "--object-format="+format); err != nil {
 		return Repo{}, err
 	}
-	if _, err := repo.Git(ctx, 4096, source.Pack, "index-pack", "--stdin", "--strict"); err != nil {
+	if err := gitinput.ImportPack(ctx, git, workspace, source); err != nil {
 		return Repo{}, err
 	}
 	if _, err := repo.Git(ctx, 4096, nil, "read-tree", "--reset", "-u", source.Tree); err != nil {
@@ -39,6 +40,14 @@ func Restore(ctx context.Context, git, workspace string, source job.Source) (Rep
 	}
 
 	return repo, nil
+}
+
+func (r Repo) Export(ctx context.Context, out io.Writer) error {
+	cmd := gitinput.Command(ctx, r.GitPath, r.Workspace, "-c", "core.hooksPath=/dev/null",
+		"diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+		"--no-renames", "--src-prefix=a/", "--dst-prefix=b/", r.Tree, "--")
+	cmd.Stdout = out
+	return cmd.Run()
 }
 
 func (r Repo) Git(ctx context.Context, limit int, input []byte, args ...string) ([]byte, error) {

@@ -26,17 +26,18 @@ type rpcMessage struct {
 }
 
 type rpc struct {
-	cmd        *exec.Cmd
-	input      *os.File
-	messages   chan rpcMessage
-	stop       chan struct{}
-	readerDone chan struct{}
-	counter    int
-	terminal   *rpcMessage
-	readErr    error
-	stderr     execution.Stderr
-	logCtx     context.Context
-	secrets    []string
+	cmd         *exec.Cmd
+	input       *os.File
+	messages    chan rpcMessage
+	stop        chan struct{}
+	readerDone  chan struct{}
+	counter     int
+	terminal    *rpcMessage
+	readErr     error
+	stderr      io.WriteCloser
+	terminalLog io.WriteCloser
+	logCtx      context.Context
+	secrets     []string
 }
 
 func startRPC(ctx context.Context, cmd *exec.Cmd, secrets ...string) (*rpc, error) {
@@ -55,10 +56,13 @@ func startRPC(ctx context.Context, cmd *exec.Cmd, secrets ...string) (*rpc, erro
 	}
 	r := &rpc{cmd: cmd, input: input, messages: make(chan rpcMessage), stop: make(chan struct{}), readerDone: make(chan struct{}),
 		logCtx: ctx, secrets: secrets}
-	cmd.Stderr = &r.stderr
+	r.stderr = execution.DiagnosticWriter(ctx, "Codex stderr", secrets...)
+	r.terminalLog = execution.DiagnosticWriter(ctx, "Worker terminal", secrets...)
+	cmd.Stderr = r.stderr
 	if err := cmd.Start(); err != nil {
 		input.Close()
 		output.Close()
+		r.stderr.Close()
 		return nil, err
 	}
 	go r.read(output)
@@ -75,10 +79,18 @@ func (r *rpc) read(output io.Reader) {
 			r.readErr = fmt.Errorf("decode app-server message at byte %d: %w", decoder.InputOffset(), err)
 			return
 		}
-		// These notifications carry arbitrary terminal output. Completion
-		// notifications below retain the command status and exit code.
-		if m.Method == "item/commandExecution/outputDelta" || m.Method == "item/agentMessage/delta" ||
-			m.Method == "item/fileChange/outputDelta" {
+		switch m.Method {
+		case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+			if r.terminalLog != nil {
+				var delta struct {
+					Delta string `json:"delta"`
+				}
+				if json.Unmarshal(m.Params, &delta) == nil {
+					_, _ = io.WriteString(r.terminalLog, delta.Delta)
+				}
+			}
+			continue
+		case "item/agentMessage/delta":
 			continue
 		}
 		select {
@@ -96,7 +108,8 @@ func (r *rpc) close() {
 	_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGKILL)
 	err := r.cmd.Wait()
 	<-r.readerDone
-	execution.Detail(r.logCtx, "Codex stderr", r.stderr.String(), r.secrets...)
+	r.stderr.Close()
+	r.terminalLog.Close()
 	if err != nil {
 		if status, ok := err.(*exec.ExitError); ok && status.ProcessState.Sys().(syscall.WaitStatus).Signal() == syscall.SIGKILL {
 			execution.Detail(r.logCtx, "Codex app-server", fmt.Sprintf("process group stopped during teardown (%v)", err))

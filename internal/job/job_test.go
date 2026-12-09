@@ -177,8 +177,8 @@ func TestJobRunWithoutTaskTimeoutHasNoArbitraryDeadline(t *testing.T) {
 	if _, err := Run(context.Background(), provisioner, agent, Request{Task: "unbounded"}); err != nil {
 		t.Fatal(err)
 	}
-	if !provHasDeadline || agentHasDeadline {
-		t.Fatalf("provHasDeadline=%t (want true), agentHasDeadline=%t (want false)", provHasDeadline, agentHasDeadline)
+	if provHasDeadline || agentHasDeadline {
+		t.Fatalf("unexpected deadline: provision=%t agent=%t", provHasDeadline, agentHasDeadline)
 	}
 }
 

@@ -164,7 +164,10 @@ func (w *worker) prepare(ctx context.Context, image, digest string) error {
 		execution.Detail(ctx, "Tart version", string(version))
 		return fmt.Errorf("offline attachment requires reviewed Tart %s", Version)
 	}
-	if err := w.checked(ctx, "create", "--linux", "--disk-format", "raw", "--disk-size", "40", vmName); err != nil {
+	create, stopCreate := context.WithTimeout(ctx, 45*time.Second)
+	err = w.checked(create, "create", "--linux", "--disk-format", "raw", "--disk-size", "40", vmName)
+	stopCreate()
+	if err != nil {
 		return err
 	}
 	if err := w.checked(ctx, "set", "--cpu", "4", "--memory", "4096", "--disk", image, vmName); err != nil {
@@ -250,11 +253,11 @@ func (w *worker) checked(ctx context.Context, args ...string) error {
 }
 
 func run(ctx context.Context, cmd *exec.Cmd) error {
-	var diag execution.Stderr
-	cmd.Stdout, cmd.Stderr = &diag, &diag
-	err := cmd.Run()
 	source := "Tart " + cmd.Args[1]
-	execution.Detail(ctx, source, diag.String())
+	diag := execution.DiagnosticWriter(ctx, source)
+	defer diag.Close()
+	cmd.Stdout, cmd.Stderr = diag, diag
+	err := cmd.Run()
 	if err != nil {
 		execution.Detail(ctx, source, err.Error())
 		return fmt.Errorf("%s: %w", source, errors.Join(err, context.Cause(ctx)))
@@ -299,9 +302,13 @@ func (w *worker) bootOffline(ctx context.Context, input, result string) error {
 }
 
 func (w *worker) bootCommand(ctx context.Context, input, result string) (*exec.Cmd, error) {
-	cmd, err := w.command(ctx, "run", "--no-graphics", "--no-audio", "--no-clipboard",
+	args := []string{"run", "--no-graphics", "--no-audio", "--no-clipboard",
 		"--no-pointer", "--no-keyboard", "--net-softnet",
-		"--disk="+input+":ro", "--disk="+result, "--", vmName)
+		"--disk=" + input + ":ro"}
+	if result != "" {
+		args = append(args, "--disk="+result)
+	}
+	cmd, err := w.command(ctx, append(args, "--", vmName)...)
 	if err != nil {
 		return nil, err
 	}

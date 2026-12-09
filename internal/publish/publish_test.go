@@ -130,7 +130,8 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := patchDigest(textPatch)
-	prepared, err := preparePatch(context.Background(), git, source, base, []byte(textPatch), digest)
+	prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(textPatch), digest, nil)
+	defer prepared.close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -609,7 +610,8 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	injDigest := patchDigest(injectionPatch)
-	injPrepared, err := preparePatch(t.Context(), git, source, base, []byte(injectionPatch), injDigest)
+	injPrepared, err := preparePatch(t.Context(), git, source, base, strings.NewReader(injectionPatch), injDigest, nil)
+	defer injPrepared.close()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2231,7 +2233,8 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 	if err := os.WriteFile(patchPath, []byte(repoWidePatch), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := preparePatch(context.Background(), git, source, base, []byte(repoWidePatch), digest)
+	prepared, err := preparePatch(context.Background(), git, source, base, strings.NewReader(repoWidePatch), digest, nil)
+	defer prepared.close()
 	if err != nil {
 		t.Fatalf("preparePatch repo-wide: %v", err)
 	}

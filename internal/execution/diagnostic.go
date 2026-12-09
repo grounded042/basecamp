@@ -2,9 +2,11 @@ package execution
 
 import (
 	"context"
+	"io"
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type diagnosticKey struct{}
@@ -50,36 +52,108 @@ func redact(message string, secrets []string) string {
 		}
 		return r
 	}, message)
-	return strings.TrimSpace(message)
+	return message
 }
 
-// Stderr retains the end of a subprocess's diagnostic output while continuing
-// to drain its pipe. Report it after Wait, outside the subprocess's sandbox.
-type Stderr struct {
-	data []byte
+// DiagnosticWriter drains complete diagnostic streams through the existing
+// redaction sink. Chunk sizes govern working memory, not retention.
+func DiagnosticWriter(ctx context.Context, source string, secrets ...string) io.WriteCloser {
+	if inherited, ok := ctx.Value(diagnosticSecretsKey{}).([]string); ok {
+		secrets = append(append([]string(nil), secrets...), inherited...)
+	}
+	d := &diagnosticWriter{ctx: ctx, source: source, secrets: secrets, overlap: 256}
+	for _, secret := range secrets {
+		d.overlap = max(d.overlap, len(secret))
+	}
+	return d
 }
 
-func (s *Stderr) Write(p []byte) (int, error) {
-	const retained = 16 << 10
-	if len(p) >= retained {
-		// Omit the partial first line, which may include a truncated secret.
-		s.data = append(s.data[:0], p[len(p)-retained:]...)
-		if _, rest, ok := strings.Cut(string(s.data), "\n"); ok {
-			s.data = append(s.data[:0], rest...)
-		} else {
-			s.data = s.data[:0]
+type diagnosticWriter struct {
+	ctx                  context.Context
+	source, pending      string
+	secrets              []string
+	overlap              int
+	skipLine, privateKey bool
+}
+
+func (d *diagnosticWriter) Write(data []byte) (int, error) {
+	const block = 32 << 10
+	written := len(data)
+	for len(data) > 0 {
+		n := min(len(data), block)
+		d.pending += string(data[:n])
+		data = data[n:]
+		d.flush(false)
+	}
+	return written, nil
+}
+
+func (d *diagnosticWriter) Close() error {
+	d.flush(true)
+	return nil
+}
+
+func (d *diagnosticWriter) flush(last bool) {
+	const pemEnd = "PRIVATE KEY-----"
+	if d.privateKey {
+		end := strings.Index(d.pending, "-----END ")
+		if end >= 0 {
+			endSuffix := strings.Index(d.pending[end:], pemEnd)
+			if endSuffix >= 0 {
+				d.pending = d.pending[end+endSuffix+len(pemEnd):]
+				d.privateKey = false
+			}
 		}
-	} else {
-		s.data = append(s.data, p...)
-		if len(s.data) > retained {
-			if _, rest, ok := strings.Cut(string(s.data[len(s.data)-retained:]), "\n"); ok {
-				s.data = append(s.data[:0], rest...)
-			} else {
-				s.data = s.data[:0]
+		if d.privateKey {
+			d.pending = d.pending[max(0, len(d.pending)-d.overlap):]
+			return
+		}
+	}
+	if d.skipLine {
+		newline := strings.IndexByte(d.pending, '\n')
+		if newline < 0 {
+			d.pending = ""
+			return
+		}
+		d.pending = d.pending[newline+1:]
+		d.skipLine = false
+	}
+
+	cut := len(d.pending)
+	if !last {
+		if newline := strings.LastIndexByte(d.pending, '\n'); newline >= 0 {
+			cut = newline + 1
+		} else if cut < 2*d.overlap+32<<10 {
+			return
+		} else {
+			cut -= d.overlap
+			for cut > 0 && !utf8.RuneStart(d.pending[cut]) {
+				cut--
 			}
 		}
 	}
-	return len(p), nil
+	for _, secret := range d.secrets {
+		if secret == "" {
+			continue
+		}
+		start := max(0, cut-len(secret))
+		if found := strings.Index(d.pending[start:], secret); found >= 0 && start+found < cut {
+			cut = max(cut, start+found+len(secret))
+		}
+	}
+	for _, span := range credentialText.FindAllStringIndex(d.pending, -1) {
+		if span[0] >= cut {
+			break
+		}
+		cut = max(cut, span[1])
+		if !last && span[1] == len(d.pending) {
+			match := d.pending[span[0]:span[1]]
+			d.privateKey = strings.HasPrefix(match, "-----BEGIN ") && !strings.Contains(match, "-----END ")
+			d.skipLine = !d.privateKey && !strings.HasSuffix(match, "\n")
+		}
+	}
+	if cut > 0 {
+		Detail(d.ctx, d.source, d.pending[:cut], d.secrets...)
+		d.pending = d.pending[cut:]
+	}
 }
-
-func (s *Stderr) String() string { return string(s.data) }

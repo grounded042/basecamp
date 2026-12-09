@@ -2,19 +2,15 @@
 package gitinput
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 
 	"github.com/grounded042/basecamp/internal/job"
-)
-
-const (
-	MaxPack = 64 << 20
-	maxList = 8 << 20
 )
 
 // Command uses an explicit environment on both sides of the transfer.
@@ -31,16 +27,21 @@ func Command(ctx context.Context, git, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-type limitedBuffer struct {
-	buf   bytes.Buffer
-	limit int
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) > b.limit-b.buf.Len() {
-		return 0, errors.New("Git output exceeds transfer limit")
+func ImportPack(ctx context.Context, git, dir string, source job.Source) error {
+	cmd := Command(ctx, git, dir, "index-pack", "--stdin", "--strict")
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
 	}
-	return b.buf.Write(p)
+	defer in.Close()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	stop := context.AfterFunc(ctx, func() { in.Close() })
+	defer stop()
+	err = source.WritePack(ctx, in)
+	in.Close()
+	return errors.Join(err, gitError(ctx, "index committed Git objects", cmd.Wait()))
 }
 
 func Read(ctx context.Context, git, dir string) (job.Source, error) {
@@ -70,39 +71,67 @@ func readTree(ctx context.Context, git, dir, revision string) (job.Source, error
 		return result, errors.New("invalid Git tree object ID")
 	}
 
-	list := limitedBuffer{limit: maxList}
-	cmd := Command(ctx, git, dir, "ls-tree", "-rtz", "--full-tree", "--format=%(objectmode) %(objectname)", result.Tree)
-	cmd.Stdout = &list
-	if err := cmd.Run(); err != nil {
-		return result, gitError(ctx, "list committed Git objects", err)
+	result.Stream = func(ctx context.Context, out io.Writer) error {
+		return streamTree(ctx, git, dir, result.Tree, out)
 	}
-	var ids strings.Builder
-	fmt.Fprintln(&ids, result.Tree)
-	for list.buf.Len() != 0 {
-		entry, err := list.buf.ReadString(0)
-		if err != nil {
-			return result, errors.New("unterminated Git tree entry")
-		}
-		mode, id, ok := strings.Cut(entry[:len(entry)-1], " ")
-		if mode == "160000" {
-			return result, errors.New("Git submodules are outside this workflow")
-		}
-		if !ok || ObjectFormat(id) != ObjectFormat(result.Tree) {
-			return result, errors.New("invalid Git tree entry")
-		}
-		fmt.Fprintln(&ids, id)
-	}
-	// No revision walk. Commits, refs, reflogs, local config and index entries
-	// are outside the object list sent to pack-objects.
-	cmd = Command(ctx, git, dir, "pack-objects", "--stdout", "--threads=1", "--window=0", "--no-reuse-delta")
-	cmd.Stdin = strings.NewReader(ids.String())
-	pack := limitedBuffer{limit: MaxPack}
-	cmd.Stdout = &pack
-	if err := cmd.Run(); err != nil {
-		return result, gitError(ctx, "pack committed source", err)
-	}
-	result.Pack = pack.buf.Bytes()
 	return result, nil
+}
+
+func streamTree(ctx context.Context, git, dir, tree string, out io.Writer) error {
+	list := Command(ctx, git, dir, "ls-tree", "-rtz", "--full-tree", "--format=%(objectmode) %(objectname)", tree)
+	entries, err := list.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	defer entries.Close()
+	if err := list.Start(); err != nil {
+		return err
+	}
+	// Feed only the selected tree objects to pack-objects. Git walks no
+	// history and the pipe applies backpressure to the tree listing.
+	ids, feed := io.Pipe()
+	defer ids.Close()
+	listed := make(chan error, 1)
+	go func() {
+		err := listTreeIDs(feed, entries, tree)
+		feed.CloseWithError(err)
+		if err != nil {
+			entries.Close()
+		}
+		listed <- errors.Join(err, list.Wait())
+	}()
+	cmd := Command(ctx, git, dir, "pack-objects", "--stdout", "--threads=1", "--window=0", "--no-reuse-delta")
+	cmd.Stdin, cmd.Stdout = ids, out
+	packErr := cmd.Run()
+	ids.Close()
+	entries.Close()
+	return errors.Join(gitError(ctx, "list committed Git objects", <-listed), gitError(ctx, "pack committed source", packErr))
+}
+
+func listTreeIDs(out io.Writer, listing io.Reader, tree string) error {
+	if _, err := fmt.Fprintln(out, tree); err != nil {
+		return err
+	}
+	reader := bufio.NewReaderSize(listing, 128)
+	for {
+		entry, err := reader.ReadSlice(0)
+		if err == io.EOF && len(entry) == 0 {
+			return nil
+		}
+		if err != nil {
+			return errors.New("invalid Git tree record")
+		}
+		mode, id, ok := strings.Cut(string(entry[:len(entry)-1]), " ")
+		if mode == "160000" {
+			return errors.New("Git submodules are outside this workflow")
+		}
+		if !ok || len(id) != len(tree) || ObjectFormat(id) == "" {
+			return errors.New("invalid Git tree entry")
+		}
+		if _, err := fmt.Fprintln(out, id); err != nil {
+			return err
+		}
+	}
 }
 
 func ObjectFormat(id string) string {
@@ -122,6 +151,9 @@ func ObjectFormat(id string) string {
 }
 
 func gitError(ctx context.Context, operation string, err error) error {
+	if err == nil {
+		return nil
+	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
 	}
