@@ -1,5 +1,6 @@
 {
   basecamp,
+  basecampDaemon,
   tartOffline,
   rexServer,
 }: {
@@ -21,6 +22,9 @@
     BASECAMP_TART_WARN_FREE_GB = toString storage.warnFreeGB;
     BASECAMP_TART_MIN_FREE_GB = toString storage.minFreeGB;
   };
+  signed = lib.optionalAttrs (cfg.signedDaemon != null) (import ./signed-daemon.nix {
+    inherit basecampDaemon cfg lib pkgs tartEnvironment;
+  });
 
   requiredDirs =
     [
@@ -143,6 +147,33 @@ in {
     };
 
     allowStanding = lib.mkEnableOption "standing job execution using explicitly registered, SHA-256-pinned standing policies";
+
+    signedDaemon = lib.mkOption {
+      default = if storage == null then null else {};
+      defaultText = lib.literalExpression "if services.basecamp.tartStorage == null then null else {}";
+      description = "Locally signed daemon bundle installed for one-time Full Disk Access. Enabled by default for external Tart storage.";
+      type = lib.types.nullOr (lib.types.submodule {
+        options = {
+          tools = {
+            tart = lib.mkOption {
+              type = lib.types.strMatching "/.+";
+              default = lib.getExe tartOffline;
+              description = "Exact root-owned Tart executable path approved in the standing policy.";
+            };
+            codex = lib.mkOption {
+              type = lib.types.strMatching "(/.+)?";
+              default = "";
+              description = "Optional host-wide Codex pin. Otherwise use the root-owned path in the pinned standing policy.";
+            };
+            publisher = lib.mkOption {
+              type = lib.types.strMatching "(/.+)?";
+              default = "";
+              description = "Optional host-wide publisher pin. Otherwise use the root-owned path and executable digest in the pinned standing policy.";
+            };
+          };
+        };
+      });
+    };
 
     tartStorage = lib.mkOption {
       default = null;
@@ -310,23 +341,30 @@ in {
           fi
         done
       )
+      ${lib.optionalString (cfg.signedDaemon != null) signed.stage}
     '';
 
     launchd.daemons.basecamp-daemon.serviceConfig =
       service
       // {
         Label = "org.basecamp.daemon";
-        ProgramArguments = [
-          "/bin/sh"
-          "-c"
-          controlExec
-        ];
+        ProgramArguments =
+          if cfg.signedDaemon != null
+          then [signed.program]
+          else [
+            "/bin/sh"
+            "-c"
+            controlExec
+          ];
         EnvironmentVariables =
-          service.EnvironmentVariables
-          // {
-            PATH = "${lib.makeBinPath [tartOffline]}:/usr/bin:/bin:/usr/sbin:/sbin";
-          }
-          // tartEnvironment;
+          if cfg.signedDaemon != null
+          then {BASECAMP_DAEMON_GENERATION = signed.generation;}
+          else
+            service.EnvironmentVariables
+            // {
+              PATH = "${lib.makeBinPath [tartOffline]}:/usr/bin:/bin:/usr/sbin:/sbin";
+            }
+            // tartEnvironment;
       };
 
     launchd.daemons.basecamp-rex = lib.mkIf cfg.rex.enable {

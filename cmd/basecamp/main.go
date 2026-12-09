@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -20,24 +19,6 @@ import (
 	"github.com/grounded042/basecamp/internal/siwc"
 	"github.com/grounded042/basecamp/internal/tart"
 )
-
-func main() {
-	if filepath.Base(os.Args[0]) == "softnet" {
-		if err := tart.RunPacketSink(os.Args[1:]); err != nil {
-			os.Exit(1)
-		}
-		return
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, os.Args[1:]); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		fmt.Fprintln(os.Stderr, "basecamp:", err)
-		os.Exit(1)
-	}
-}
 
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 {

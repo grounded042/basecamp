@@ -1,0 +1,99 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+if [[ $# != 4 ]]; then
+  echo 'usage: prepare REVIEWED_IMAGE SHA256 PINNED_TART PINNED_GIT' >&2
+  exit 2
+fi
+image=$1 digest=$2 tart=$3 git=$4
+[[ $image == /nix/store/*/basecamp-worker-job.raw && $tart == /nix/store/*/bin/tart && $git == /nix/store/*/bin/git ]]
+[[ $digest =~ ^[0-9a-f]{64}$ && -r $image && -x $tart && -x $git ]]
+printf '%s  %s\n' "$digest" "$image" | /usr/bin/shasum -a 256 -c - >&2
+
+volume=/Volumes/BasecampFDALab
+uuid=$(/usr/sbin/diskutil info -plist "$volume" | /usr/bin/plutil -extract VolumeUUID raw -)
+[[ $uuid =~ ^[0-9A-Fa-f-]{36}$ ]]
+[[ $(/usr/bin/id -u _bcfdalab) == 5501 && $(/usr/bin/id -g _bcfdalab) == 5501 ]]
+stage=$(/usr/bin/mktemp -d "$HOME/basecamp-fda-lab.XXXXXX")
+signing=$(/usr/bin/mktemp -d /private/tmp/basecamp-fda-signing.XXXXXX)
+keychain="$signing/signing.keychain-db"
+cleanup() {
+  /bin/rm -f "$signing/cert.pem" "$signing/private.pem" "$signing/signing.p12" "$signing/openssl.cnf"
+  if [[ -f $keychain ]]; then /usr/bin/security delete-keychain "$keychain"; fi
+  /bin/rmdir "$signing"
+}
+trap cleanup EXIT
+password=$(/usr/bin/openssl rand -hex 24)
+/usr/bin/security create-keychain -p "$password" "$keychain"
+/usr/bin/security unlock-keychain -p "$password" "$keychain"
+cat >"$signing/openssl.cnf" <<'EOF'
+[req]
+distinguished_name=dn
+prompt=no
+x509_extensions=extensions
+[dn]
+CN=Basecamp FDA Lab
+[extensions]
+keyUsage=critical,digitalSignature
+extendedKeyUsage=codeSigning
+basicConstraints=critical,CA:FALSE
+EOF
+
+signer() {
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 30 \
+    -config "$signing/openssl.cnf" -out "$signing/cert.pem" -keyout "$signing/private.pem" >&2
+  BASECAMP_LAB_KEY_PASSWORD=$password /usr/bin/openssl pkcs12 -export \
+    -inkey "$signing/private.pem" -in "$signing/cert.pem" -out "$signing/signing.p12" \
+    -passout env:BASECAMP_LAB_KEY_PASSWORD
+  /usr/bin/security import "$signing/signing.p12" -k "$keychain" -P "$password" -T /usr/bin/codesign >&2
+  /usr/bin/openssl x509 -in "$signing/cert.pem" -noout -fingerprint -sha1 | /usr/bin/cut -d= -f2 | /usr/bin/tr -d ':'
+}
+
+build() {
+  local name=$1 version=$2 certificate=$3 config bundle
+  bundle="$stage/$name/BasecampFDALab.app"
+  /bin/mkdir -p "$bundle/Contents/MacOS"
+  cat >"$bundle/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.basecamp.fda-lab</string>
+<key>CFBundleName</key><string>Basecamp FDA Lab</string>
+<key>CFBundleExecutable</key><string>fda-probe</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>LSBackgroundOnly</key><true/>
+</dict></plist>
+EOF
+  config=$(printf '{"UID":5501,"GID":5501,"Home":"/private/var/db/bc-fda/home","TmpDir":"/private/var/db/bc-fda/tmp","TartHome":"%s/tart","VolumeUUID":"%s","Git":"%s","Repo":"/private/var/db/bc-fda/repo","Tart":"%s","Image":"%s","SHA256":"%s","Task":"FDA lab %s"}' \
+    "$volume" "$uuid" "$git" "$tart" "$image" "$digest" "$name" | /usr/bin/base64 | /usr/bin/tr -d '\n')
+  CGO_ENABLED=0 go build -buildvcs=false -ldflags "-X main.probeConfig=$config" \
+    -o "$bundle/Contents/MacOS/fda-probe" ./tests/tart/fda-probe
+  /usr/bin/plutil -lint "$bundle/Contents/Info.plist" >&2
+  /usr/bin/codesign --force --sign "$certificate" --keychain "$keychain" \
+    --options runtime --timestamp=none "$bundle"
+  /usr/bin/codesign --verify --strict "$bundle"
+}
+
+original=$(signer)
+build v1 1 "$original"
+build v2 2 "$original"
+build other 3 "$(signer)"
+req=$(/usr/bin/codesign --display -r- "$stage/v1/BasecampFDALab.app" 2>/dev/null | /usr/bin/sed -n 's/^designated => //p')
+[[ -n $req ]]
+printf '%s\n' "$req" > "$stage/requirement"
+/usr/bin/codesign --verify --strict -R "=$req" "$stage/v2/BasecampFDALab.app"
+cdhash() {
+  /usr/bin/codesign --display --verbose=4 "$1" 2>&1 | /usr/bin/sed -n 's/^CDHash=//p'
+}
+v1_hash=$(cdhash "$stage/v1/BasecampFDALab.app")
+v2_hash=$(cdhash "$stage/v2/BasecampFDALab.app")
+[[ -n $v1_hash && -n $v2_hash && $v1_hash != "$v2_hash" ]]
+if /usr/bin/codesign --verify --strict -R "=$req" "$stage/other/BasecampFDALab.app" 2>"$stage/other-rejection"; then
+  echo 'different certificate unexpectedly satisfied the original requirement' >&2
+  exit 1
+fi
+/usr/bin/grep -F 'failed to satisfy' "$stage/other-rejection" >&2
+/bin/bash "$(dirname "$0")/archive-builds" "$stage"
+printf '%s\n' "$stage"

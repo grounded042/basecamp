@@ -136,7 +136,9 @@ func sampleStandingPolicy(expires time.Time, maxAttempts int) standingPolicy {
 }
 
 func TestStandingInspectAndRenewWithDaemon(t *testing.T) {
-	now := time.Date(2026, 12, 7, 19, 0, 0, 0, time.UTC)
+	// This fixture also talks to the real control daemon, whose readiness
+	// check compares the renewed expiry against the wall clock.
+	now := time.Now().UTC().Truncate(time.Second)
 	orig := sampleStandingPolicy(now.Add(-3*time.Hour), 2)
 	env := newStandingFixture(t, "demo", orig, 2)
 

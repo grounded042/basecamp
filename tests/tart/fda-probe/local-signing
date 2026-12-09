@@ -1,0 +1,166 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ $EUID == 0 && ( $# == 0 || ( $# == 1 && $1 == --fda ) ) ]] ||
+  fail 'Usage: sudo /bin/bash tests/tart/fda-probe/local-signing [--fda]'
+cd "$(dirname "$0")/../../.."
+lab=$(/usr/bin/mktemp -d /Library/BasecampSigningLab.XXXXXX)
+suffix=$(/usr/bin/tr '[:upper:]' '[:lower:]' <<<"${lab##*.}")
+name=BasecampSigningLab
+identifier="org.basecamp.signing-lab.$suffix"
+app="$lab/$name.app"
+identity="$lab/.daemon-signing"
+job="system/$identifier"
+disk_uuid=
+
+cleanup() {
+  local disk device
+  if /bin/launchctl print "$job" >/dev/null 2>&1; then
+    /bin/launchctl bootout "$job" || return
+  fi
+  if [[ -n $disk_uuid ]]; then
+    disk=$(/usr/sbin/diskutil info -plist "$disk_uuid") || return
+    [[ $(/usr/bin/plutil -extract VolumeName raw - <<<"$disk") == "$volume" ]] || return 1
+    device=$(/usr/bin/plutil -extract DeviceIdentifier raw - <<<"$disk") || return
+    /usr/sbin/diskutil apfs deleteVolume "$device" || return
+  fi
+  /bin/rm -rfx "$lab"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+/bin/chmod 0755 "$lab"
+/bin/mkdir -p "$lab"/fixtures/{v1,v2,broken}
+cat >"$lab/fixtures/probe.c" <<'EOF'
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    if (argc != 2 || getuid() != (uid_t)-2)
+        return 10;
+    int fd = open(argv[1], O_RDWR | O_NOFOLLOW);
+    if (fd < 0)
+        return errno == EPERM || errno == EACCES ? 77 : 11;
+    char before, version = VERSION;
+    return pread(fd, &before, 1, 0) != 1 || pwrite(fd, &version, 1, 0) != 1 || close(fd) != 0;
+}
+EOF
+for version in 1 2; do
+  input="$lab/fixtures/v$version"
+  /usr/bin/clang -Wall -Wextra -Werror "-DVERSION=$version+48" -o "$input/probe" "$lab/fixtures/probe.c"
+  printf '{"version":%s}\n' "$version" >"$input/config.json"
+done
+printf '\317\372\355\376' >"$lab/fixtures/broken/probe" # Truncated Mach-O
+/bin/chmod 0500 "$lab/fixtures/broken/probe"
+/bin/cp "$lab/fixtures/v2/config.json" "$lab/fixtures/broken/config.json"
+
+activate() {
+  /bin/bash scripts/install-signed-daemon.sh "$lab" "$name" "$identifier" \
+    "$lab/fixtures/$1/probe" "$lab/fixtures/$1/config.json"
+}
+
+snapshot() {
+  /usr/bin/stat -f %i "$app" "$app/Contents/MacOS/probe" "$lab/daemon.json"
+  /usr/bin/shasum -a 256 "$app/Contents/MacOS/probe" "$lab/daemon.json"
+}
+
+expect_failure() {
+  local before
+  before=$(snapshot)
+  if activate "$1" >"$lab/refused.log" 2>&1; then
+    fail "invalid activation unexpectedly succeeded ($1)"
+  fi
+  /bin/cat "$lab/refused.log"
+  [[ $(snapshot) == "$before" ]] || fail 'the installed app or configuration changed after failure'
+}
+
+activate v1
+fingerprint=$(<"$lab/.daemon-signer")
+requirement="=identifier \"$identifier\" and certificate leaf = H\"$fingerprint\""
+[[ $(/usr/bin/stat -f %u:%Lp "$identity") == 0:700 &&
+   $(/usr/bin/stat -f %u:%Lp "$identity/key.pem") == 0:400 ]]
+[[ $(/usr/bin/sudo -u nobody /usr/bin/id -un) == nobody ]]
+if /usr/bin/sudo -u nobody /usr/bin/test -r "$identity/key.pem"; then
+  fail 'an unprivileged account can read the signing key'
+fi
+before=$(snapshot)
+activate v1
+[[ $(snapshot) == "$before" ]] || fail 'an unchanged activation replaced the installed bundle'
+printf 'First activation created a private identity. An unchanged activation kept the installed files.\n'
+
+activate v2
+/usr/bin/cmp "$lab/daemon.json" "$lab/fixtures/v2/config.json"
+/usr/bin/codesign --verify --strict -R "$requirement" "$app"
+expect_failure broken
+/bin/mv "$identity" "$lab/saved-identity"
+expect_failure v1
+[[ ! -e $identity ]] || fail 'activation regenerated a missing identity'
+/bin/mv "$lab/saved-identity" "$identity"
+/bin/mv "$identity/key.pem" "$lab/saved-key"
+/usr/bin/install -m 0400 /dev/null "$identity/key.pem"
+expect_failure v1
+/bin/mv -f "$lab/saved-key" "$identity/key.pem"
+activate v1
+/usr/bin/cmp "$lab/daemon.json" "$lab/fixtures/v1/config.json"
+/usr/bin/codesign --verify --strict -R "$requirement" "$app"
+[[ $(<"$lab/.daemon-signer") == "$fingerprint" ]]
+printf 'Upgrade, rollback, invalid signer and failed signing recovery passed.\n'
+
+[[ $# == 1 ]] || exit 0
+
+# Give the synthetic probe a small separate volume on the external SSD.
+volume="BasecampSigningLab-$suffix"
+mount="/Volumes/$volume"
+external=$(/usr/sbin/diskutil info -plist /Volumes/Basecamp)
+[[ $(/usr/bin/plutil -extract MountPoint raw - <<<"$external") == /Volumes/Basecamp &&
+   $(/usr/bin/plutil -extract Internal raw - <<<"$external") == false && ! -e $mount ]] ||
+  fail 'the external SSD or disposable mount point is not available'
+container=$(/usr/bin/plutil -extract APFSContainerReference raw - <<<"$external")
+/usr/sbin/diskutil apfs addVolume "$container" APFS "$volume" -quota 128m
+disk=$(/usr/sbin/diskutil info -plist "$mount")
+[[ $(/usr/bin/plutil -extract MountPoint raw - <<<"$disk") == "$mount" &&
+   $(/usr/bin/plutil -extract APFSContainerReference raw - <<<"$disk") == "$container" ]]
+test_uuid=$(/usr/bin/plutil -extract VolumeUUID raw - <<<"$disk")
+[[ $test_uuid != "$(/usr/bin/plutil -extract VolumeUUID raw - <<<"$external")" ]]
+disk_uuid=$test_uuid
+/usr/sbin/diskutil enableOwnership "$mount"
+printf 0 >"$lab/initial"
+/usr/bin/install -m 0666 "$lab/initial" "$mount/check"
+
+plist="$lab/$identifier.plist"
+/usr/bin/plutil -create xml1 "$plist"
+/usr/bin/plutil -insert Label -string "$identifier" "$plist"
+/usr/bin/plutil -insert UserName -string nobody "$plist"
+/usr/bin/plutil -insert RunAtLoad -bool true "$plist"
+/usr/bin/plutil -insert ProgramArguments -array "$plist"
+/usr/bin/plutil -insert ProgramArguments.0 -string "$app/Contents/MacOS/probe" "$plist"
+/usr/bin/plutil -insert ProgramArguments.1 -string "$mount/check" "$plist"
+
+probe() {
+  local expected=$1 attempt info code
+  /bin/launchctl bootstrap system "$plist"
+  for ((attempt = 0; attempt < 30; attempt++)); do
+    info=$(/bin/launchctl print "$job")
+    code=$(/usr/bin/awk -F ' = ' '/last exit code = / {print $2; exit}' <<<"$info")
+    if [[ $code =~ ^[0-9]+$ ]]; then break; fi
+    /bin/sleep 1
+  done
+  /bin/launchctl bootout "$job"
+  [[ $code == "$expected" ]] || fail "expected launchd probe exit $expected, got ${code:-no exit}"
+}
+
+probe 77
+printf '\nAdd only this disposable app in System Settings → Privacy & Security → Full Disk Access:\n  %s\n' "$app"
+read -r -p 'Press Return after enabling the lab entry. ' _
+probe 0
+[[ $(<"$mount/check") == 1 ]]
+activate v2
+probe 0
+[[ $(<"$mount/check") == 2 ]]
+activate v1
+probe 0
+[[ $(<"$mount/check") == 1 ]]
+printf 'One lab grant passed launchd SSD read/write on both builds and rollback.\n'
+read -r -p 'Remove the BasecampSigningLab FDA entry, then press Return to clean up the lab. ' _

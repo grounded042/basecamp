@@ -1,0 +1,21 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+stage=$1
+verify_dir=$(/usr/bin/mktemp -d /private/tmp/basecamp-fda-archive.XXXXXX)
+trap '/bin/rm -rf "$verify_dir"' EXIT
+for version in v1 v2 other; do
+  bundle="$stage/$version/BasecampFDALab.app"
+  archive="$stage/$version.zip"
+  if [[ -d $bundle && ! -L $bundle ]]; then
+    /usr/bin/ditto -c -k --keepParent "$bundle" "$archive.new"
+    /usr/bin/ditto -x -k "$archive.new" "$verify_dir/$version"
+    /usr/bin/diff -qr "$bundle" "$verify_dir/$version/BasecampFDALab.app"
+    /bin/mv "$archive.new" "$archive"
+    # System Settings must resolve only the installed .app. The verified
+    # archive preserves the complete signed bundle for reinstalling.
+    /bin/rm -r "$bundle"
+  fi
+  [[ -f $archive && ! -L $archive ]] || { printf 'Missing signed lab archive %s\n' "$archive" >&2; exit 1; }
+done

@@ -41,6 +41,9 @@
             # standing policy are enrolled and explicitly authorized.
             allowStanding = false;
 
+            # A locally signed daemon is enabled automatically for tartStorage.
+            # See docs/signed-daemon.md for the one-time Full Disk Access grant.
+
             # Optional dedicated APFS storage, provisioned before activation.
             # tartStorage = {
             #   mountPoint = "/Volumes/Basecamp";

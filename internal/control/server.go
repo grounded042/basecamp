@@ -144,7 +144,6 @@ func (s *server) schedule() {
 
 func (s *server) status() Status {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	activeJobs := 0
 	pending := 0
 	for _, job := range s.state.Jobs {
@@ -163,11 +162,13 @@ func (s *server) status() Status {
 		ActiveJobs:     activeJobs,
 		PendingReviews: pending,
 	}
+	s.mu.Unlock()
 	if dp, ok := s.runner.(DiagnosticsProvider); ok {
 		d := dp.Diagnostics()
 		st.AllowStanding = d.AllowStanding
 		st.SecretsDir = d.SecretsDir
 		st.Credentials = d.Credentials
+		st.TartStorage = d.TartStorage
 	}
 	if !st.AllowStanding {
 		st.StandingBlockedReasons = append(st.StandingBlockedReasons, "standing_execution_disabled")
@@ -181,6 +182,9 @@ func (s *server) status() Status {
 		}
 	} else if st.SecretsDir == "" {
 		st.StandingBlockedReasons = append(st.StandingBlockedReasons, "secrets_dir_unconfigured")
+	}
+	if st.TartStorage != nil && st.TartStorage.State == "blocked" {
+		st.StandingBlockedReasons = append(st.StandingBlockedReasons, ReasonTartStorageUnavailable)
 	}
 	st.StandingReady = len(st.StandingBlockedReasons) == 0
 	return st

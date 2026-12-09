@@ -92,15 +92,22 @@ func storageNotice(ctx context.Context, warning string, err error) error {
 // CheckStorage refuses unavailable external storage before standing admission.
 // Provision checks again immediately before creating its private job inventory.
 func CheckStorage(ctx context.Context) error {
+	_, _, err := InspectStorage()
+	return storageNotice(ctx, "", err)
+}
+
+// InspectStorage runs the read-only admission check in the caller's security
+// context. An empty home and nil error indicate temporary job storage.
+func InspectStorage() (home, warning string, err error) {
 	cfg, err := storageFromEnv()
 	if err != nil || cfg == nil {
-		return storageNotice(ctx, "", err)
+		return "", "", err
 	}
-	root, _, err := cfg.open()
+	root, warning, err := cfg.open()
 	if err != nil {
-		return storageNotice(ctx, "", err)
+		return cfg.home, "", err
 	}
-	return root.Close()
+	return cfg.home, warning, root.Close()
 }
 
 func (c storageConfig) open() (*os.Root, string, error) {

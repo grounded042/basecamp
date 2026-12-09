@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/control"
@@ -28,12 +29,15 @@ type projectRunner struct {
 	dir           string
 	secretsDir    string
 	allowStanding bool
+	toolPins      *daemonToolPins
 }
 
 func (r projectRunner) Diagnostics() control.Diagnostics {
+	storage := tartStorageStatus(tart.InspectStorage())
 	d := control.Diagnostics{
 		AllowStanding: r.allowStanding,
 		SecretsDir:    r.secretsDir,
+		TartStorage:   &storage,
 	}
 	if r.secretsDir != "" {
 		d.Credentials = &control.CredentialStatus{
@@ -42,6 +46,31 @@ func (r projectRunner) Diagnostics() control.Diagnostics {
 		}
 	}
 	return d
+}
+
+func tartStorageStatus(home, warning string, err error) control.StorageStatus {
+	status := control.StorageStatus{Path: home}
+	switch {
+	case err != nil:
+		status.State = "blocked"
+		status.Detail = err.Error()
+		switch {
+		case errors.Is(err, syscall.EPERM):
+			status.Hint = "Check the macOS TCC log for a Removable Volumes denial attributed to the Basecamp LaunchDaemon."
+		case errors.Is(err, syscall.EACCES):
+			status.Hint = "Check path permissions and ACLs for the Basecamp service account."
+		case errors.Is(err, os.ErrNotExist):
+			status.Hint = "Check that the configured APFS volume is mounted and its private tart directory exists."
+		}
+	case home == "":
+		status.State = "temporary"
+	case warning != "":
+		status.State = "warning"
+		status.Detail = warning
+	default:
+		status.State = "ready"
+	}
+	return status
 }
 
 // inspectCredentialMetadata performs a strictly read-only metadata check on a
@@ -280,6 +309,15 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	if err != nil {
 		return profile, err
 	}
+	if r.toolPins != nil {
+		if err := r.toolPins.checkPolicy(p); err != nil {
+			return profile, &control.ProfileError{
+				Reason:  control.ReasonStandingToolsUnapproved,
+				Message: err.Error(),
+				Hint:    "Match the signed daemon's nix-darwin tool pins to the owner-reviewed standing policy.",
+			}
+		}
+	}
 	used, err := countAttempts(dir)
 	if err != nil {
 		return profile, &control.ProfileError{
@@ -331,6 +369,16 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 		return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 	}
 	defer lock.Close()
+	if r.toolPins != nil {
+		if err := r.toolPins.checkPolicy(policy); err != nil {
+			return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
+		}
+		for _, executable := range []string{policy.Tart, policy.Codex, policy.Publisher} {
+			if err := checkRootPath(executable, true); err != nil {
+				return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
+			}
+		}
+	}
 	return nil, policy.executeJob(tart.WithStorageNotice(ctx, log), dir, j.Task, policy.Subscription.Action, nil,
 		standingExecution{id: j.ID, recheck: func() error {
 			if _, _, err := r.grant(p.ID, p.Pin); err != nil {
