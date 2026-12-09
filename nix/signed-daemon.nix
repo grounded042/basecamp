@@ -77,6 +77,8 @@ in {
 
       scratch=$(/usr/bin/mktemp -d "$directory/.daemon-install.XXXXXX")
       installed=false
+      # Invoked by the EXIT trap in this subshell.
+      # shellcheck disable=SC2329
       cleanup() {
         if [[ $installed == true || ! -d "$scratch/previous" ]]; then
           /bin/rm -rf "$scratch"

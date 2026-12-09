@@ -38,7 +38,11 @@ cat >"$bundle/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist"
-/usr/bin/codesign --force --sign "$fingerprint" --options runtime --timestamp=none "$bundle"
+signing_args=(--force --sign "$fingerprint" --options runtime --timestamp=none)
+if [[ -n ${BASECAMP_SIGNING_KEYCHAIN:-} ]]; then
+  signing_args+=(--keychain "$BASECAMP_SIGNING_KEYCHAIN")
+fi
+/usr/bin/codesign "${signing_args[@]}" "$bundle"
 requirement="=identifier \"org.basecamp.service\" and certificate leaf = H\"$fingerprint\""
 /usr/bin/codesign --verify --strict -R "$requirement" "$bundle"
 

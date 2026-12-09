@@ -171,12 +171,12 @@ in {
               description = "Exact root-owned Tart executable path approved in the standing policy.";
             };
             codex = lib.mkOption {
-              type = lib.types.strMatching "(|/.+)";
+              type = lib.types.strMatching "(/.+)?";
               default = "";
               description = "Exact root-owned Codex executable path approved in the standing policy.";
             };
             publisher = lib.mkOption {
-              type = lib.types.strMatching "(|/.+)";
+              type = lib.types.strMatching "(/.+)?";
               default = "";
               description = "Exact root-owned publisher executable path approved in the standing policy.";
             };
