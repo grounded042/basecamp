@@ -64,3 +64,45 @@ func TestStreamPackAndLargeTreeListing(t *testing.T) {
 		t.Fatalf("received tree = %q", got)
 	}
 }
+
+func TestReviewTreePackExcludesCommitHistory(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(input io.Reader, dir string, args ...string) string {
+		t.Helper()
+		cmd := Command(t.Context(), git, dir, args...)
+		cmd.Stdin = input
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v: %s", args[0], err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	src, dst := t.TempDir(), t.TempDir()
+	for _, dir := range []string{src, dst} {
+		run(nil, dir, "init", "--bare", "--quiet", "--template=", "--object-format=sha1")
+	}
+	commit := func(contents string) (string, string) {
+		blob := run(strings.NewReader(contents+"\n"), src, "hash-object", "-w", "--stdin")
+		tree := run(strings.NewReader("100644 blob "+blob+"\tfile.txt\n"), src, "mktree")
+		return run(nil, src, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+			"commit-tree", tree, "-m", contents), tree
+	}
+	head, headTree := commit("head")
+	base, baseTree := commit("base")
+	source, trees, err := ReadReviewTrees(t.Context(), git, src, head, base, base)
+	if err != nil || source.Tree != headTree || len(trees) != 2 || trees[0] != baseTree || trees[1] != baseTree {
+		t.Fatalf("review trees = %v, %v, %v", source.Tree, trees, err)
+	}
+	if err := ImportPack(t.Context(), git, dst, source); err != nil {
+		t.Fatal(err)
+	}
+	if diff := run(nil, dst, "diff", "--no-ext-diff", "--no-textconv", baseTree, headTree); !strings.Contains(diff, "\n-base\n+head") {
+		t.Fatalf("comparison unavailable: %s", diff)
+	}
+	if err := Command(t.Context(), git, dst, "cat-file", "-e", head).Run(); err == nil {
+		t.Fatal("review pack unexpectedly transferred commit objects")
+	}
+}

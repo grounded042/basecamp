@@ -24,12 +24,19 @@ var ErrDisconnect = errors.New("worker executor transport disconnected")
 type Agent struct {
 	Binary       string
 	subscription *subscription
+	reviewOnly   bool
 
 	// The live suite can interrupt the first authenticated inference request
 	// and use a shorter turn deadline. CLI jobs use the default behavior.
 	onFirstInference func(context.Context, func())
 	turnTimeout      time.Duration
 	onExecutor       func(string, job.RemoteSession)
+}
+
+// ForReview selects read-only worker tools and returns only the final message.
+func (a Agent) ForReview() Agent {
+	a.reviewOnly = true
+	return a
 }
 
 func (a Agent) Run(ctx context.Context, worker job.Worker, req job.Request) ([]byte, error) {
@@ -123,10 +130,13 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 		if err != nil {
 			return err
 		}
-		if err := a.subscription.writeProfile(home, baseURL, execAddr, token, bundle); err != nil {
+		if err := a.subscription.writeProfile(home, baseURL, execAddr, token, bundle, a.reviewOnly); err != nil {
 			return err
 		}
 	} else {
+		if a.reviewOnly {
+			return errors.New("review requires the standing subscription adapter")
+		}
 		key = "basecamp-synthetic-" + randomHex()
 		fixture := &fixture{key: key, workspace: remotewire.Workspace, canary: canary}
 		if a.onFirstInference != nil {
@@ -151,6 +161,9 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 	app, err := startRPC(ctx, cmd, token, localSubToken, key)
 	if err != nil {
 		return err
+	}
+	if a.reviewOnly {
+		app.review = &reviewMessage{}
 	}
 	err = runTurn(safeCtx, app, req.Task, a.turnTimeout, func() error {
 		if err := execution.Mark(ctx, execution.Executor, execution.Passed); err != nil {
@@ -181,6 +194,10 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 		return err
 	}
 	if err := execution.Mark(ctx, stage, execution.Passed); err != nil {
+		return err
+	}
+	if a.reviewOnly {
+		_, err := io.WriteString(out, app.review.text)
 		return err
 	}
 	stage, reason = execution.Export, execution.ExportFailed
@@ -229,18 +246,30 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 		"environmentId": "worker", "cwd": workspace, "runtimeWorkspaceRoots": []string{workspace},
 	}}
 	var selected struct {
-		CWD string `json:"cwd"`
-		ID  struct {
+		CWD            string `json:"cwd"`
+		ApprovalPolicy string `json:"approvalPolicy"`
+		Sandbox        struct {
+			Type string `json:"type"`
+		} `json:"sandbox"`
+		ID struct {
 			ID string `json:"id"`
 		} `json:"thread"`
 	}
-	if err := app.call(setup, "thread/start", map[string]any{
+	threadParams := map[string]any{
 		"cwd": workspace, "runtimeWorkspaceRoots": []string{workspace}, "environments": selection,
-	}, &selected); err != nil {
+	}
+	if app.review != nil {
+		threadParams["sandbox"] = "read-only"
+		threadParams["approvalPolicy"] = "never"
+	}
+	if err := app.call(setup, "thread/start", threadParams, &selected); err != nil {
 		return err
 	}
 	if selected.ID.ID == "" || selected.CWD != workspace {
 		return errors.New("app-server did not start a thread in the worker workspace")
+	}
+	if app.review != nil && (selected.Sandbox.Type != "readOnly" || selected.ApprovalPolicy != "never") {
+		return errors.New("app-server did not confirm a read-only reviewer thread with approvals disabled")
 	}
 	var statuses struct {
 		Status string `json:"status"`
@@ -274,6 +303,9 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	var started struct {
 		Turn turn `json:"turn"`
 	}
+	if app.review != nil {
+		app.review.thread = selected.ID.ID
+	}
 	startCtx, cancelStart := context.WithTimeout(running, 20*time.Second)
 	err := app.call(startCtx, "turn/start", params, &started)
 	cancelStart()
@@ -283,12 +315,18 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	if started.Turn.ID == "" {
 		return errors.New("app-server returned no turn ID")
 	}
+	if app.review != nil {
+		app.review.expectedTurn = started.Turn.ID
+	}
 	if err := app.waitTurn(running, selected.ID.ID, started.Turn.ID); err != nil {
 		interrupt, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
 		_ = app.call(interrupt, "turn/interrupt",
 			map[string]string{"threadId": selected.ID.ID, "turnId": started.Turn.ID}, nil)
 		return err
+	}
+	if app.review != nil {
+		return app.review.validate(app.secrets)
 	}
 	return nil
 }

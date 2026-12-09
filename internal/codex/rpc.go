@@ -26,6 +26,7 @@ type rpcMessage struct {
 }
 
 type rpc struct {
+	review *reviewMessage
 	cmd         *exec.Cmd
 	input       *os.File
 	messages    chan rpcMessage
@@ -155,6 +156,9 @@ func (r *rpc) next(ctx context.Context) (rpcMessage, error) {
 		if m.Method != "" && len(m.ID) != 0 {
 			r.detail("Unsupported Codex server request", m.Method)
 			return rpcMessage{}, errors.New("unexpected app-server request")
+		}
+		if r.review != nil {
+			r.review.observe(m)
 		}
 		r.observe(m)
 		return m, nil

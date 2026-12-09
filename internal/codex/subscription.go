@@ -256,13 +256,17 @@ func subscriptionCatalogJSON(model string, native []byte) (string, error) {
 	return string(data), nil
 }
 
-func (s *subscription) writeProfile(home, baseURL, execAddr, token string, native []byte) error {
+func (s *subscription) writeProfile(home, baseURL, execAddr, token string, native []byte, reviewOnly bool) error {
 	catalog, err := subscriptionCatalogJSON(s.model, native)
 	if err != nil {
 		return err
 	}
+	profile := profileConfig(s.model, subscriptionProvider)
+	if reviewOnly {
+		profile = strings.Replace(profile, `sandbox_mode = "workspace-write"`, `sandbox_mode = "read-only"`, 1)
+	}
 	config := "model_reasoning_effort = \"low\"\n" +
-		profileConfig(s.model, subscriptionProvider) + fmt.Sprintf(`
+		profile + fmt.Sprintf(`
 use_agent_identity = false
 code_mode_only = false
 image_generation = false

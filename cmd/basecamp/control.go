@@ -110,7 +110,7 @@ func parseControlClientArgs(kind string, args []string) (controlClientOptions, [
 	}
 	// Allow natural flag placement after the subcommand action (for example
 	// `basecamp project inspect basecamp -json` or `basecamp job submit -json basecamp '...'`).
-	// Never parse the task text argument of `job submit` as flags.
+	// Never parse the task or acceptance criteria as flags.
 	var positional []string
 	if len(rest) > 0 && (kind == "project" || kind == "job") {
 		action := rest[0]
@@ -119,7 +119,7 @@ func parseControlClientArgs(kind string, args []string) (controlClientOptions, [
 		if err != nil {
 			return opts, nil, err
 		}
-		if kind == "job" && action == "submit" {
+		if kind == "job" && (action == "submit" || action == "review") {
 			positional = append(positional, afterAction...)
 		} else {
 			for i := 0; i < len(afterAction); i++ {
@@ -340,7 +340,7 @@ func describeControlError(dir, source string, err error, op operatorCommands) er
 }
 
 func controlRoute(kind string, args []string) (method, path string, body any, watch bool, err error) {
-	usage := errors.New("use status, project list|register|inspect|pause|resume|jobs|reviews, job submit|inspect|logs|watch|cancel|ack, or reviews (flags: -state, -json, -format)")
+	usage := errors.New("use status, project list|register|inspect|pause|resume|jobs|reviews, job submit|review|inspect|logs|watch|cancel|ack, or reviews (flags: -state, -json, -format)")
 	if kind == "status" && len(args) == 0 {
 		return "GET", "/status", nil, false, nil
 	}
@@ -365,6 +365,9 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 		case "jobs", "reviews":
 			return "GET", project + "/" + action, nil, false, nil
 		}
+	}
+	if kind == "job" && len(args) == 4 && args[0] == "review" && hexDigest(args[2], 24) {
+		return "POST", project + "/jobs/" + args[2] + "/review", map[string]string{"criteria": args[3]}, false, nil
 	}
 	if kind != "job" || len(args) != 3 {
 		return "", "", nil, false, usage
@@ -499,7 +502,7 @@ func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args 
 		}
 	case "job":
 		switch args[0] {
-		case "submit":
+		case "submit", "review":
 			var j control.Job
 			if err := json.Unmarshal(raw, &j); err != nil {
 				return err
@@ -815,6 +818,20 @@ func formatJobInspectText(w io.Writer, j control.Job, op operatorCommands) error
 			ack = "acknowledged " + j.Review.Acknowledged.UTC().Format(time.RFC3339)
 		}
 		fmt.Fprintf(w, "  review:     %s %s (%s)\n", j.Review.Kind, url, ack)
+	}
+	if j.ReviewRequest != nil {
+		fmt.Fprintf(w, "  original:   %s\n", j.ReviewRequest.OriginalJob)
+	}
+	if j.Review != nil && j.Review.Report != nil {
+		r := j.Review.Report
+		fmt.Fprintf(w, "  revision:   %s (PR #%d to %s, base %s, start %s, head %s)\n",
+			r.Freshness, r.PullRequest, r.TargetBranch, r.BaseCommit, r.StartCommit, r.HeadCommit)
+		for _, f := range r.Findings {
+			fmt.Fprintf(w, "  %s %s:%+q:%d: %+q\n    correction: %+q\n", f.Severity, f.Side, f.File, f.Line, f.Explanation, f.Correction)
+		}
+		if len(r.Findings) == 0 {
+			fmt.Fprintln(w, "  No findings reported (not an approval).")
+		}
 	}
 	fmt.Fprintf(w, "  events:     %d (view with '%s')\n", len(j.Events), op.routine("job", "logs", j.Project, j.ID))
 	return nil
