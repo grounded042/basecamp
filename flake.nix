@@ -68,7 +68,7 @@
     };
 
     darwinModules.default = import ./nix/darwin-basecamp.nix {
-      inherit basecamp tartOffline rexServer;
+      inherit basecamp basecampDaemon tartOffline rexServer;
     };
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;

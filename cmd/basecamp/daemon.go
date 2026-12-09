@@ -40,8 +40,10 @@ func parseDaemonConfig(r io.Reader) (daemonConfig, error) {
 		return cfg, errors.New("invalid daemon configuration")
 	}
 	paths := []string{cfg.Tools.Tart}
-	if cfg.AllowStanding || cfg.Tools.Codex != "" || cfg.Tools.Publisher != "" {
-		paths = append(paths, cfg.Tools.Codex, cfg.Tools.Publisher)
+	for _, path := range []string{cfg.Tools.Codex, cfg.Tools.Publisher} {
+		if path != "" {
+			paths = append(paths, path)
+		}
 	}
 	for _, path := range paths {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
@@ -71,9 +73,9 @@ func (pins daemonToolPins) checkPolicy(p standingPolicy) error {
 	switch {
 	case p.Tart != pins.Tart:
 		return errors.New("standing Tart path differs from the deployment pin")
-	case p.Codex != pins.Codex:
+	case pins.Codex != "" && p.Codex != pins.Codex:
 		return errors.New("standing Codex path differs from the deployment pin")
-	case p.Publisher != pins.Publisher:
+	case pins.Publisher != "" && p.Publisher != pins.Publisher:
 		return errors.New("standing publisher path differs from the deployment pin")
 	default:
 		return nil

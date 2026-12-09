@@ -39,12 +39,16 @@ func TestDaemonConfig(t *testing.T) {
 	if _, err := parseDaemonConfig(strings.NewReader(valid)); err != nil {
 		t.Fatal(err)
 	}
+	usePolicyTools := `{"accountId":5500,"allowStanding":true,"tools":{"tart":"/nix/store/tart/bin/tart"}}`
+	if _, err := parseDaemonConfig(strings.NewReader(usePolicyTools)); err != nil {
+		t.Fatal(err)
+	}
 	for _, invalid := range []string{
 		strings.Replace(valid, `"accountId":5500`, `"accountId":0`, 1),
 		strings.Replace(valid, `"TART_HOME"`, `"DYLD_INSERT_LIBRARIES"`, 1),
 		strings.Replace(valid, `"TART_HOME"`, `"PATH"`, 1),
 		strings.Replace(valid, `/Library/Basecamp/codex`, `./codex`, 1),
-		strings.Replace(valid, `/Library/Basecamp/codex`, ``, 1),
+		strings.Replace(valid, `/nix/store/tart/bin/tart`, ``, 1),
 		valid + `{}`,
 	} {
 		if _, err := parseDaemonConfig(strings.NewReader(invalid)); err == nil {
@@ -58,6 +62,9 @@ func TestDaemonPolicyToolPins(t *testing.T) {
 	p := standingPolicy{Tart: pins.Tart, Codex: pins.Codex, Publisher: pins.Publisher}
 	if err := pins.checkPolicy(p); err != nil {
 		t.Fatal(err)
+	}
+	if err := (daemonToolPins{Tart: pins.Tart}).checkPolicy(p); err != nil {
+		t.Fatalf("refused tool paths from the approved policy: %v", err)
 	}
 	for _, field := range []*string{&p.Tart, &p.Codex, &p.Publisher} {
 		original := *field

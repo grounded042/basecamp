@@ -1,5 +1,6 @@
 {
   basecamp,
+  basecampDaemon,
   tartOffline,
   rexServer,
 }: {
@@ -22,7 +23,7 @@
     BASECAMP_TART_MIN_FREE_GB = toString storage.minFreeGB;
   };
   signed = lib.optionalAttrs (cfg.signedDaemon != null) (import ./signed-daemon.nix {
-    inherit cfg lib pkgs tartEnvironment;
+    inherit basecampDaemon cfg lib pkgs tartEnvironment;
   });
 
   requiredDirs =
@@ -148,22 +149,11 @@ in {
     allowStanding = lib.mkEnableOption "standing job execution using explicitly registered, SHA-256-pinned standing policies";
 
     signedDaemon = lib.mkOption {
-      default = null;
-      description = "Owner-signed daemon bundle installed at a stable path for one-time Full Disk Access.";
+      default = if storage == null then null else {};
+      defaultText = lib.literalExpression "if services.basecamp.tartStorage == null then null else {}";
+      description = "Locally signed daemon bundle installed for one-time Full Disk Access. Enabled by default for external Tart storage.";
       type = lib.types.nullOr (lib.types.submodule {
         options = {
-          archive = lib.mkOption {
-            type = lib.types.path;
-            description = "Reviewed signed archive from scripts/sign-daemon.sh.";
-          };
-          sha256 = lib.mkOption {
-            type = lib.types.strMatching "[0-9a-f]{64}";
-            description = "Reviewed lowercase SHA-256 of the signed archive.";
-          };
-          signerFingerprint = lib.mkOption {
-            type = lib.types.strMatching "[0-9A-Fa-f]{40}";
-            description = "Pinned signing certificate fingerprint used in the designated requirement.";
-          };
           tools = {
             tart = lib.mkOption {
               type = lib.types.strMatching "/.+";
@@ -173,12 +163,12 @@ in {
             codex = lib.mkOption {
               type = lib.types.strMatching "(/.+)?";
               default = "";
-              description = "Exact root-owned Codex executable path approved in the standing policy.";
+              description = "Optional host-wide Codex pin. Otherwise use the root-owned path in the pinned standing policy.";
             };
             publisher = lib.mkOption {
               type = lib.types.strMatching "(/.+)?";
               default = "";
-              description = "Exact root-owned publisher executable path approved in the standing policy.";
+              description = "Optional host-wide publisher pin. Otherwise use the root-owned path and executable digest in the pinned standing policy.";
             };
           };
         };
@@ -241,10 +231,6 @@ in {
       {
         assertion = storage == null || storage.minFreeGB <= storage.warnFreeGB;
         message = "Basecamp tartStorage.minFreeGB must not exceed tartStorage.warnFreeGB.";
-      }
-      {
-        assertion = cfg.signedDaemon == null || !cfg.allowStanding || (cfg.signedDaemon.tools.codex != "" && cfg.signedDaemon.tools.publisher != "");
-        message = "Signed Basecamp standing execution requires explicit Codex and publisher paths.";
       }
     ];
 
