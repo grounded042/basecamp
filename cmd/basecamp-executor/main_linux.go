@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/guestrepo"
 	"github.com/grounded042/basecamp/internal/remotewire"
 	"github.com/grounded042/basecamp/internal/vsock"
@@ -33,10 +34,10 @@ func main() {
 	}
 }
 
-func run(git, executor, shell string) error {
+func run(git, executor, shell string) (resultErr error) {
 	// The trusted host owns task duration, cancellation, and VM teardown.
-	// Keep startup restore, executor readiness, and patch export bounded without
-	// imposing an arbitrary total execution deadline inside the guest.
+	// The host also owns restore and export deadlines because it can tear
+	// down the VM if either operation gets stuck.
 	ctx := context.Background()
 	ifaces, err := os.ReadDir("/sys/class/net")
 	if err != nil || len(ifaces) != 1 || ifaces[0].Name() != "lo" {
@@ -57,9 +58,17 @@ func run(git, executor, shell string) error {
 		return err
 	}
 	defer result.Close()
-	restoreCtx, stopRestore := context.WithTimeout(ctx, 60*time.Second)
-	repo, err := guestrepo.Restore(restoreCtx, git, remotewire.Workspace, req.Source)
-	stopRestore()
+	var stderr execution.Stderr
+	defer func() {
+		message := stderr.String()
+		if resultErr != nil {
+			message = resultErr.Error() + "\n" + message
+		}
+		if message != "" && diskio.WriteDiagnostic(result, message) == nil {
+			_ = result.Sync()
+		}
+	}()
+	repo, err := guestrepo.Restore(ctx, git, remotewire.Workspace, req.Source)
 	if err != nil {
 		return err
 	}
@@ -77,12 +86,14 @@ func run(git, executor, shell string) error {
 		"PATH=/run/current-system/sw/bin:/usr/bin:/bin",
 	}
 	cmd.Dir = repo.Workspace
+	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	exited := make(chan struct{})
+	var exitErr error
 	go func() {
-		cmd.Wait()
+		exitErr = cmd.Wait()
 		close(exited)
 	}()
 	defer func() {
@@ -91,6 +102,9 @@ func run(git, executor, shell string) error {
 	}()
 
 	if err := ready(ctx, exited); err != nil {
+		if errors.Is(err, errStartupExit) {
+			return errors.Join(err, exitErr)
+		}
 		return err
 	}
 	listener, err := vsock.Listen()
@@ -109,7 +123,7 @@ func run(git, executor, shell string) error {
 			return err
 		}
 	case <-exited:
-		return errors.New("executor exited before export")
+		return errors.Join(errors.New("executor exited before export"), exitErr)
 	case err := <-serverDone:
 		return err
 	case <-ctx.Done():
@@ -118,20 +132,23 @@ func run(git, executor, shell string) error {
 	stop()
 	<-exited
 
-	export, stopExport := context.WithTimeout(ctx, 15*time.Second)
-	defer stopExport()
-	if _, err := repo.Git(export, 4096, nil, "add", "--all", "--", "."); err != nil {
+	if _, err := repo.Git(ctx, 4096, nil, "add", "--all", "--", "."); err != nil {
 		return err
 	}
-	patch, err := repo.Diff(export, diskio.MaxPatch)
+	patch, err := repo.Diff(ctx, diskio.MaxPatch)
 	if err != nil {
 		return err
+	}
+	if len(patch) == 0 {
+		return errors.New("worker finished without a staged change")
 	}
 	if err := diskio.WriteResult(result, patch, 0); err != nil {
 		return err
 	}
 	return result.Sync()
 }
+
+var errStartupExit = errors.New("executor exited during startup")
 
 func ready(ctx context.Context, exited <-chan struct{}) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -144,7 +161,7 @@ func ready(ctx context.Context, exited <-chan struct{}) error {
 		}
 		select {
 		case <-exited:
-			return errors.New("executor exited during startup")
+			return errStartupExit
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):

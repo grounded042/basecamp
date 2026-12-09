@@ -314,7 +314,6 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 		Handler:           gate,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 	}
 	done := make(chan struct{})

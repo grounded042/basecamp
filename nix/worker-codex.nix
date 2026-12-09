@@ -1,9 +1,10 @@
 {
   lib,
   pkgs,
+  codexVersion,
   ...
 }: let
-  version = "0.169.0";
+  version = codexVersion;
   target = "aarch64-unknown-linux-musl";
   asset = name: hash:
     pkgs.fetchurl {
@@ -28,6 +29,7 @@
         ../cmd/basecamp-executor/main_linux.go
         ../internal/vsock/vsock_linux.go
         ../internal/diskio/disk.go
+        ../internal/execution/diagnostic.go
         ../internal/gitinput/source.go
         ../internal/guestrepo/repo.go
         ../internal/job/job.go

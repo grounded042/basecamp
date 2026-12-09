@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 const (
@@ -67,6 +69,7 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
+		execution.Detail(ctx, "GitHub "+method+" "+path, err.Error(), token)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -74,6 +77,12 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != expected {
+		var failure struct {
+			Message string `json:"message"`
+		}
+		if json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&failure) == nil {
+			execution.Detail(ctx, "GitHub "+method+" "+path, failure.Message, token)
+		}
 		return githubStatus{method, path, resp.StatusCode}
 	}
 	if output == nil {

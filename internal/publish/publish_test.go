@@ -2076,6 +2076,20 @@ func TestDefaultBranchResolutionAndExplicitTargetSelection(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("verifyOnly failed on non-main default branch repo: %v", err)
 		}
+		st.mu.Lock()
+		st.refs["trunk"] = c1
+		st.mu.Unlock()
+		preflight := Request{
+			Repository: "owner/repo", RepositoryID: 7, Source: source, Base: b0,
+			AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true, RequireCurrentBase: true,
+		}
+		if _, err := api.publish(t.Context(), git, preflight); err == nil || !strings.Contains(err.Error(), "mirror is behind") {
+			t.Fatalf("preflight accepted an old mirror base: %v", err)
+		}
+		preflight.Base = c1
+		if _, err := api.publish(t.Context(), git, preflight); err != nil {
+			t.Fatalf("preflight refused the current branch head: %v", err)
+		}
 
 		// 3. Immutable task assignment established from resolved default branch publishes PRs targeting "trunk".
 		recPath := filepath.Join(privateTaskDir(t), "task-trunk.json")

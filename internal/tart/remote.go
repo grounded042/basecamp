@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/remotewire"
 )
@@ -30,7 +31,7 @@ func (w *worker) StartRemote(ctx context.Context, req job.Request, verifier [sha
 	if err := createDisk(input, func(f *os.File) error { return remotewire.WriteRequest(f, req, verifier) }); err != nil {
 		return nil, fmt.Errorf("stage remote source disk: %w", err)
 	}
-	if err := createDisk(result, func(f *os.File) error { return f.Truncate(diskio.ResultSize) }); err != nil {
+	if err := createDisk(result, func(f *os.File) error { return f.Truncate(diskio.ResultSize + diskio.DiagnosticSize) }); err != nil {
 		return nil, fmt.Errorf("stage result disk: %w", err)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -47,6 +48,10 @@ func (w *worker) StartRemote(ctx context.Context, req job.Request, verifier [sha
 	}
 	go func() {
 		s.runErr = run(runCtx, cmd)
+		if f, err := os.Open(s.result); err == nil {
+			execution.Detail(ctx, "Worker executor", diskio.ReadDiagnostic(f))
+			f.Close()
+		}
 		close(s.done)
 	}()
 	if err := s.waitReady(ctx); err != nil {

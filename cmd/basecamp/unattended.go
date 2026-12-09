@@ -38,6 +38,7 @@ type standingExecution struct {
 
 type standingPolicy struct {
 	policyDigest         string
+	deployedTools        bool
 	ExpiresAt            time.Time   `json:"expires_at"`
 	MaxAttempts          int         `json:"max_attempts"`
 	MaxTaskSeconds       *int        `json:"max_task_seconds,omitempty"`
@@ -176,7 +177,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		}
 	}
 	digest, err := hex.DecodeString(p.ImageSHA256)
-	if err != nil || len(digest) != 32 {
+	if !p.deployedTools && (err != nil || len(digest) != 32) {
 		return failPolicy(errors.New("standing policy requires the reviewed image SHA-256"))
 	}
 	effectiveScope, err := publish.ResolveStandingScope(p.Scope, p.AllowedPaths)
@@ -197,7 +198,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		options.id = hex.EncodeToString(nonce[:])
 	}
 	d := draftOptions{
-		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true,
+		publisher: p.Publisher, publisherDigest: p.PublisherSHA256, structured: true, deployed: p.deployedTools,
 		request: publish.Request{
 			Repository: p.Repository, RepositoryID: p.RepositoryID,
 			TargetBranch: p.TargetBranch, Source: p.Source,
@@ -214,8 +215,25 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 
 	var assignment publish.TaskAssignment
 	var source job.Source
+	var freshSource string
+	if p.deployedTools {
+		freshSource, err = os.MkdirTemp("", "basecamp-source-")
+		if err != nil {
+			return failPolicy(err)
+		}
+		defer os.RemoveAll(freshSource)
+	}
 	pinTarget := func(targetBranch string) error {
-		base, err := gitinput.Command(ctx, "/usr/bin/git", p.Source, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
+		sourceDir, ref := p.Source, "refs/heads/"+targetBranch
+		if freshSource != "" {
+			if err := fetchStandingSource(ctx, freshSource, p.Repository, targetBranch); err == nil {
+				sourceDir, ref = freshSource, "FETCH_HEAD"
+			} else {
+				execution.Detail(ctx, "Source fetch", err.Error())
+				d.request.RequireCurrentBase = true
+			}
+		}
+		base, err := gitinput.Command(ctx, "/usr/bin/git", sourceDir, "rev-parse", "--verify", ref+"^{commit}").Output()
 		if err != nil {
 			return fmt.Errorf("approved source has no committed %s ref", targetBranch)
 		}
@@ -224,7 +242,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		if err != nil {
 			return err
 		}
-		src, err := gitinput.ReadCommit(ctx, "/usr/bin/git", p.Source, a.StartCommit)
+		src, err := gitinput.ReadCommit(ctx, "/usr/bin/git", sourceDir, a.StartCommit)
 		if err != nil {
 			return err
 		}
@@ -232,6 +250,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		source = src
 		d.assignment = a
 		d.request.TargetBranch = a.TargetBranch
+		d.request.Source = sourceDir
 		d.request.Base = a.StartCommit
 		return nil
 	}
@@ -244,10 +263,8 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		return err
 	}
 
-	preflight, stopPreflight := context.WithTimeout(ctx, 90*time.Second)
-	defer stopPreflight()
 	if p.TargetBranch == "" {
-		resolvedBranch, err := d.resolveDefaultBranch(preflight)
+		resolvedBranch, err := d.resolveDefaultBranch(ctx)
 		if err != nil {
 			return err
 		}
@@ -261,8 +278,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 			return err
 		}
 	}
-	err = d.runPublisher(preflight, d.request, true)
-	stopPreflight()
+	err = d.runPublisher(ctx, d.request, true)
 	if err != nil {
 		return err
 	}
@@ -346,7 +362,7 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	}
 	provisioner := options.provisioner
 	if provisioner == nil {
-		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256}
+		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256, DeploymentImage: p.deployedTools}
 	}
 	patch, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
 	if err != nil {
@@ -358,6 +374,25 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	return d.publishPatch(ctx, patch, func(r publish.Request) error {
 		return publish.ValidateStandingPatchForScope(ctx, r, patch, p.Scope, p.AllowedPaths)
 	})
+}
+
+func fetchStandingSource(ctx context.Context, dir, repository, branch string) error {
+	// The caller validated the repository and branch against the registered
+	// grant. A fresh bare repository has no operator or repository Git config.
+	if err := gitinput.Command(ctx, "/usr/bin/git", dir, "init", "--bare", "--quiet", "--template=").Run(); err != nil {
+		return fmt.Errorf("initialize disposable source repository: %w", err)
+	}
+	cmd := gitinput.Command(ctx, "/usr/bin/git", dir, "-c", "http.followRedirects=false", "-c", "credential.helper=",
+		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=30", "-c", "fetch.fsckObjects=true",
+		"fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+		"https://github.com/"+repository+".git", "refs/heads/"+branch)
+	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=https")
+	var stderr execution.Stderr
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("fetch approved GitHub branch: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 func runSubscription(ctx context.Context, args []string) error {

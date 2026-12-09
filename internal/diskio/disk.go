@@ -22,7 +22,29 @@ const (
 	sectorSize  = 512
 	headerBytes = 24
 	ResultSize  = sectorSize + MaxPatch
+	// The optional executor diagnostic occupies fixed space after the patch.
+	DiagnosticSize = 16 << 10
 )
+
+func WriteDiagnostic(w io.WriterAt, text string) error {
+	data := make([]byte, DiagnosticSize)
+	// Leave a zero terminator in the fixed record.
+	if len(text) >= len(data) {
+		text = text[:len(data)-1]
+	}
+	copy(data, text)
+	_, err := w.WriteAt(data, ResultSize)
+	return err
+}
+
+func ReadDiagnostic(r io.ReaderAt) string {
+	data := make([]byte, DiagnosticSize)
+	if _, err := r.ReadAt(data, ResultSize); err != nil {
+		return "" // Older result disks have no diagnostic record.
+	}
+	text, _, _ := bytes.Cut(data, []byte{0})
+	return string(text)
+}
 
 func ValidateTask(task string) error {
 	if len(task) > MaxTask || !utf8.ValidString(task) || strings.TrimSpace(task) == "" || strings.ContainsRune(task, 0) {

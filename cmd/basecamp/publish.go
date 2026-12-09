@@ -25,6 +25,7 @@ func runPublish(ctx context.Context, args []string) error {
 	flags.StringVar(&req.PatchFile, "patch", "", "absolute path to the reviewed patch artifact")
 	flags.StringVar(&req.PatchSHA256, "patch-sha256", "", "approved SHA-256 of the patch artifact")
 	flags.BoolVar(&req.VerifyOnly, "verify-app", false, "verify App installation, repository identity, and token revocation before publishing")
+	flags.BoolVar(&req.RequireCurrentBase, "require-current-base", false, "require the pinned base to match the current GitHub target branch")
 	resolveDefault := flags.Bool("resolve-default-branch", false, "resolve the repository's current default branch via GitHub metadata without writing")
 	outPath := flags.String("out", "", "optional absolute file path in an owner-only directory to write the resolved default branch")
 	flags.BoolVar(&req.ReconcileOnly, "reconcile", false, "reconcile remote GitHub state against a trusted task record's pending publishing intent")
@@ -45,11 +46,15 @@ func runPublish(ctx context.Context, args []string) error {
 	if *outPath != "" && !*resolveDefault {
 		return errors.New("-out is only supported with -resolve-default-branch")
 	}
+	if req.RequireCurrentBase && (!req.VerifyOnly || req.Base == "") {
+		return errors.New("-require-current-base requires -verify-app with a pinned base")
+	}
 	if *resolveDefault && *events && *outPath == "" {
 		return errors.New("-resolve-default-branch with -execution-events requires -out")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
+	if *events {
+		ctx = execution.WithDiagnostics(ctx, nil, func(message string) { fmt.Fprintln(os.Stderr, message) })
+	}
 	if *resolveDefault {
 		if *events {
 			encoder := json.NewEncoder(os.Stdout)

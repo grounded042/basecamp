@@ -309,12 +309,12 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	if err != nil {
 		return profile, err
 	}
-	if r.toolPins != nil {
-		if err := r.toolPins.checkPolicy(p); err != nil {
+	if r.toolPins != nil && r.allowStanding {
+		if err := r.toolPins.check(); err != nil {
 			return profile, &control.ProfileError{
 				Reason:  control.ReasonStandingToolsUnapproved,
 				Message: err.Error(),
-				Hint:    "Match the signed daemon's nix-darwin tool pins to the owner-reviewed standing policy.",
+				Hint:    "Check the root-controlled tools and worker image in the current nix-darwin deployment.",
 			}
 		}
 	}
@@ -370,14 +370,10 @@ func (r projectRunner) Run(ctx context.Context, p control.Project, j control.Job
 	}
 	defer lock.Close()
 	if r.toolPins != nil {
-		if err := r.toolPins.checkPolicy(policy); err != nil {
+		if err := r.toolPins.check(); err != nil {
 			return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
 		}
-		for _, executable := range []string{policy.Tart, policy.Codex, policy.Publisher} {
-			if err := checkRootPath(executable, true); err != nil {
-				return nil, execution.Finish(ctx, execution.Policy, execution.PolicyUnavailable, err)
-			}
-		}
+		policy = r.toolPins.apply(policy)
 	}
 	return nil, policy.executeJob(tart.WithStorageNotice(ctx, log), dir, j.Task, policy.Subscription.Action, nil,
 		standingExecution{id: j.ID, recheck: func() error {

@@ -21,7 +21,9 @@
     workerJob = nixpkgs.lib.nixosSystem {
       modules = [./nix/worker-job.nix];
     };
+    codexVersion = "0.169.0";
     workerCodex = nixpkgs.lib.nixosSystem {
+      specialArgs = {inherit codexVersion;};
       modules = [./nix/worker-codex.nix];
     };
     workerResearch = nixpkgs.lib.nixosSystem {
@@ -54,6 +56,17 @@
         hash = "sha256-Nj4nARVKgVXLwbtthFQwybQml9KhhrxJV0Rxyih320Y=";
       };
     });
+    codexHost =
+      pkgs.runCommand "basecamp-codex-${codexVersion}" {
+        src = pkgs.fetchurl {
+          url = "https://github.com/openai/codex/releases/download/rust-v${codexVersion}/codex-aarch64-apple-darwin.tar.gz";
+          hash = "sha256-f0xJyAuuHQtONHrPzfEfqjR12Hrl5lpesSYdPDWBRe4=";
+        };
+      } ''
+        mkdir -p "$out/bin"
+        tar -xzOf "$src" codex-aarch64-apple-darwin > "$out/bin/codex"
+        chmod 0555 "$out/bin/codex"
+      '';
     softnetIsolation = pkgs.softnet.overrideAttrs (final: _: {
       version = "0.26.0";
       src = pkgs.fetchurl {
@@ -68,7 +81,8 @@
     };
 
     darwinModules.default = import ./nix/darwin-basecamp.nix {
-      inherit basecamp basecampDaemon tartOffline rexServer;
+      inherit basecamp basecampDaemon codexHost tartOffline rexServer;
+      workerImage = "${workerCodex.config.system.build.image}/basecamp-worker-codex.raw";
     };
     darwinModules.linux-builder = import ./nix/darwin-linux-builder.nix {
       vm = linuxBuilder.nixosConfig.system.build.vm;
@@ -86,6 +100,7 @@
     packages.${system} = {
       inherit basecamp;
       basecamp-daemon = basecampDaemon;
+      codex-host = codexHost;
       tart-offline = tartOffline;
       softnet-isolation = softnetIsolation;
       rex-server = rexServer;

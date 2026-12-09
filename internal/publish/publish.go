@@ -38,8 +38,9 @@ type Request struct {
 	InstallationID int64
 	KeyDir         string
 
-	VerifyOnly    bool
-	ReconcileOnly bool
+	VerifyOnly         bool
+	RequireCurrentBase bool
+	ReconcileOnly      bool
 }
 
 type Result struct {
@@ -383,8 +384,12 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 			if err != nil || gitinput.ObjectFormat(baseTree) != "sha1" {
 				return errors.New("pinned local base tree is unavailable")
 			}
-			if err := g.verifyTargetBranchExists(ctx, repo, token, targetBranch); err != nil {
+			head, err := g.targetBranchHead(ctx, repo, token, targetBranch)
+			if err != nil {
 				return err
+			}
+			if r.RequireCurrentBase && head != r.Base {
+				return errors.New("approved local mirror is behind the GitHub target branch and the public fetch did not succeed")
 			}
 			return g.verifyCommit(ctx, repo, token, r.Base, baseTree, "")
 		}); err != nil {
@@ -757,14 +762,19 @@ type gitCommit struct {
 }
 
 func (g githubAPI) verifyTargetBranchExists(ctx context.Context, repo, token, targetBranch string) error {
+	_, err := g.targetBranchHead(ctx, repo, token, targetBranch)
+	return err
+}
+
+func (g githubAPI) targetBranchHead(ctx context.Context, repo, token, targetBranch string) (string, error) {
 	var head gitRef
 	if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+targetBranch, token, http.StatusOK, nil, &head); err != nil {
-		return err
+		return "", err
 	}
 	if head.Ref != "refs/heads/"+targetBranch || head.Object.Type != "commit" || gitinput.ObjectFormat(head.Object.SHA) != "sha1" {
-		return errors.New("GitHub target branch reference is invalid")
+		return "", errors.New("GitHub target branch reference is invalid")
 	}
-	return nil
+	return head.Object.SHA, nil
 }
 
 func (g githubAPI) verifyCommit(ctx context.Context, repo, token, sha, wantTree, wantParent string) error {

@@ -80,7 +80,7 @@ func TestInferenceRejectsUnsupportedBody(t *testing.T) {
 		{"reasoning", strings.Replace(requestBody, "low", "high", 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := testInference(nil).prepareRequest([]byte(tc.body)); err == nil {
+			if err := testInference(nil).normalizeRequest(io.Discard, strings.NewReader(tc.body)); err == nil {
 				t.Fatal("unexpected request was permitted")
 			}
 		})
@@ -91,11 +91,11 @@ func TestInferenceAllowsToolFreeCompaction(t *testing.T) {
 	const compactRequest = `{"model":"reviewed","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,
 	"reasoning":{"effort":"low"},"input":[{"type":"message","role":"user","content":"Summarize the conversation."}]}`
 	gate := testInference(nil)
-	if _, err := gate.prepareRequest([]byte(compactRequest)); err != nil {
+	if err := gate.normalizeRequest(io.Discard, strings.NewReader(compactRequest)); err != nil {
 		t.Fatalf("tool-free Responses Lite request denied: %v", err)
 	}
 	hosted := strings.Replace(compactRequest, `"stream":true`, `"stream":true,"tools":[{"type":"web_search"}]`, 1)
-	if _, err := gate.prepareRequest([]byte(hosted)); err == nil {
+	if err := gate.normalizeRequest(io.Discard, strings.NewReader(hosted)); err == nil {
 		t.Fatal("tool-free compaction permitted a hosted tool")
 	}
 }
@@ -187,65 +187,46 @@ func TestInferenceFailureSticks(t *testing.T) {
 	}
 }
 
-func TestInferenceResponsePolicy(t *testing.T) {
-	for _, tc := range []struct {
-		name, media, encoding, problem string
-	}{
-		{"event stream", "text/event-stream; charset=utf-8", "", ""},
-		{"identity encoding", "text/event-stream", "identity", ""},
-		{"other media", "application/json", "", "subscription provider response is not an event stream"},
-		{"encoded", "text/event-stream", "synthetic private header", "subscription provider used an unsupported response encoding"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const stream = "data: synthetic fixture\n\n"
-			gate := testInference(func(*http.Request) (*http.Response, error) {
-				resp := inferenceResponse(http.StatusOK, stream)
-				resp.Header.Set("Content-Type", tc.media)
-				if tc.encoding != "" {
-					resp.Header.Set("Content-Encoding", tc.encoding)
-				}
-				return resp, nil
-			})
-			w := inferenceCall(gate)
-			err := gate.result(nil)
-			if tc.problem == "" {
-				if w.Code != http.StatusOK || w.Body.String() != stream || err != nil {
-					t.Fatalf("event stream did not pass: HTTP %d, %v", w.Code, err)
-				}
-				return
-			}
-			if w.Code != http.StatusBadGateway || w.Body.Len() != 0 || err == nil ||
-				err.Error() != tc.problem || gate.finished != 0 || inferenceCall(gate).Code != http.StatusForbidden ||
-				gate.started != 1 {
-				t.Fatalf("response rejection violated policy: HTTP %d, %v", w.Code, err)
-			}
+func TestInferenceForwardsResponseForNativeCodexParsing(t *testing.T) {
+	const stream = "data: synthetic fixture\n\n"
+	for _, media := range []string{"text/event-stream; charset=utf-8", "", "application/json"} {
+		gate := testInference(func(*http.Request) (*http.Response, error) {
+			resp := inferenceResponse(http.StatusOK, stream)
+			resp.Header.Set("Content-Type", media)
+			return resp, nil
 		})
+		w := inferenceCall(gate)
+		want := media
+		if want == "" {
+			want = "text/event-stream"
+		}
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != want ||
+			w.Body.String() != stream || gate.result(nil) != nil {
+			t.Fatalf("provider response altered: HTTP %d, media %q", w.Code, media)
+		}
 	}
 }
 
-func TestInferenceWithoutContentType(t *testing.T) {
-	// Codex consumes SSE framing, extension fields, multi-line data, event
-	// ordering and completion. The transport preserves the bytes as received.
-	const stream = "\xef\xbb\xbfid: 1\rretry: 1000\rextension: fixture\r" +
-		"data: {\"type\":\"response.completed\",\rdata: \"response\":{\"id\":\"resp_fixture\"}}\r\r"
-	for _, target := range []string{subscriptionURL, subscriptionURL + "?other=1", "https://fixed.test/v1/responses"} {
-		t.Run(target, func(t *testing.T) {
-			gate := testInference(func(*http.Request) (*http.Response, error) {
-				resp := inferenceResponse(http.StatusOK, stream)
-				resp.Header.Del("Content-Type")
-				return resp, nil
-			})
-			gate.target = target
-			w := inferenceCall(gate)
-			if target == subscriptionURL {
-				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/event-stream" ||
-					w.Body.String() != stream || gate.result(nil) != nil {
-					t.Fatal("headerless SIWC stream was altered or rejected")
-				}
-			} else if w.Code != http.StatusBadGateway || w.Body.Len() != 0 || gate.result(nil) == nil {
-				t.Fatal("missing media type was accepted on a different route")
-			}
-		})
+func TestLargeInferenceRequest(t *testing.T) {
+	message := `{"type":"message","role":"user","content":"` + strings.Repeat("x", 512<<10) + `"}`
+	large := strings.Replace(requestBody, `{"type":"message","role":"user","content":"fixture"}`,
+		strings.Repeat(message+",", 5)+message, 1)
+	gate := testInference(func(r *http.Request) (*http.Response, error) {
+		if r.ContentLength <= 2<<20 || r.GetBody != nil {
+			t.Errorf("incorrect upstream framing: length=%d rewindable=%t", r.ContentLength, r.GetBody != nil)
+		}
+		n, err := io.Copy(io.Discard, r.Body)
+		if err != nil || n != r.ContentLength {
+			t.Errorf("upstream request read %d bytes: %v", n, err)
+		}
+		return inferenceResponse(http.StatusOK, "data: test\n\n"), nil
+	})
+	r := inferenceRequest(gate)
+	r.Body = io.NopCloser(strings.NewReader(large))
+	w := httptest.NewRecorder()
+	gate.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || gate.result(nil) != nil {
+		t.Fatalf("large multi-item inference failed: HTTP %d, %v", w.Code, gate.result(nil))
 	}
 }
 

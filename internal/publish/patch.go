@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/grounded042/basecamp/internal/diskio"
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 )
 
@@ -176,12 +177,15 @@ func preparePatch(ctx context.Context, git, source, base string, patch []byte, d
 		}, args...)...)
 		cmd.Stdin = input
 		out := boundedOutput{remaining: limit}
+		var stderr execution.Stderr
 		cmd.Stdout = &out
+		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, context.Cause(ctx)
 			}
-			return nil, fmt.Errorf("disposable Git %s failed", args[0])
+			execution.Detail(ctx, "Patch Git "+args[0], stderr.String())
+			return nil, fmt.Errorf("disposable Git %s: %w", args[0], err)
 		}
 		return out.buffer.Bytes(), nil
 	}

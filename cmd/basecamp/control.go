@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/control"
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 func resolveControlStateDir(explicit string) (dir, source string) {
@@ -53,6 +54,7 @@ func runControlServer(ctx context.Context, args []string) error {
 	dir := flags.String("state", defaultServeStateDir(), "absolute private daemon state directory (or set BASECAMP_STATE)")
 	standing := flags.Bool("allow-standing", false, "allow jobs with a registered standing policy")
 	secrets := flags.String("secrets", "", "optional absolute private secrets root directory for read-only status diagnostics")
+	deployment := flags.String("deployment", "", "root-controlled nix-darwin service configuration")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -62,11 +64,19 @@ func runControlServer(ctx context.Context, args []string) error {
 	if *secrets != "" && (!filepath.IsAbs(*secrets) || filepath.Clean(*secrets) != *secrets) {
 		return errors.New("expected a clean absolute secrets path")
 	}
-	return control.Serve(ctx, *dir, projectRunner{
+	runner := projectRunner{
 		dir:           filepath.Join(*dir, "profiles"),
 		secretsDir:    *secrets,
 		allowStanding: *standing,
-	})
+	}
+	if *deployment != "" {
+		cfg, err := loadDaemonConfig(*deployment)
+		if err != nil {
+			return err
+		}
+		runner.allowStanding, runner.toolPins = cfg.AllowStanding, &cfg.Tools
+	}
+	return control.Serve(ctx, *dir, runner)
 }
 
 type controlClientOptions struct {
@@ -367,7 +377,11 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op operatorCommands) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	seen := 0
+	type eventKey struct {
+		time    time.Time
+		message string
+	}
+	seen := make(map[eventKey]bool)
 	for {
 		raw, err := control.Request(ctx, dir, "GET", path, nil)
 		if err != nil {
@@ -377,18 +391,25 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 		if err := json.Unmarshal(raw, &j); err != nil {
 			return err
 		}
-		for ; seen < len(j.Events); seen++ {
-			e := j.Events[seen]
+		current := make(map[eventKey]bool, len(j.Events))
+		for _, e := range j.Events {
+			key := eventKey{e.Time, e.Message}
+			current[key] = true
+			if seen[key] {
+				continue
+			}
 			if jsonLines {
 				line, err := json.Marshal(e)
 				if err != nil {
 					return err
 				}
 				fmt.Println(string(line))
-			} else {
+			} else if e.Execution == nil || e.Execution.Stage != execution.Provider ||
+				(e.Execution.Outcome != execution.Dispatched && e.Execution.Outcome != execution.Forwarded) {
 				fmt.Printf("%s %s\n", e.Time.Format(time.RFC3339), e.Message)
 			}
 		}
+		seen = current
 		switch j.Status {
 		case control.Queued, control.Checking, control.Running, control.Canceling:
 		default:
@@ -399,7 +420,7 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 				return nil
 			}
 			if j.Failure != nil {
-				return fmt.Errorf("job ended with status %s (%s)", j.Status, j.Failure.String())
+				return fmt.Errorf("job ended with status %s (%s). See %s", j.Status, j.Failure.String(), op.routine("job", "logs", j.Project, j.ID))
 			}
 			return fmt.Errorf("job ended with status %s", j.Status)
 		}

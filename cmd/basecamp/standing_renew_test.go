@@ -1126,7 +1126,8 @@ func TestStandingRenewAtomicWriteFailureInjection(t *testing.T) {
 }
 
 func TestStandingScopeTransitionAndRenewalPreservation(t *testing.T) {
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	// The daemon derives readiness from the real clock.
+	now := time.Now().UTC().Truncate(time.Second)
 	// Start with a legacy policy (Scope omitted, explicit AllowedPaths) that is expired/exhausted.
 	orig := sampleStandingPolicy(now.Add(-2*time.Hour), 2)
 	if orig.Scope != "" {

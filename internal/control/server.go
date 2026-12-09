@@ -34,6 +34,7 @@ type server struct {
 	wake   chan struct{}
 	fault  chan error
 	mu     sync.Mutex
+	logMu  sync.Mutex
 	state  snapshot
 	broken bool
 	active context.CancelFunc
@@ -508,11 +509,7 @@ func (s *server) runNext(ctx context.Context) bool {
 			}
 		}
 		if len(current.Events) >= maxExecutionEvents {
-			compacted, ok := compactRoutineProviderEvent(current.Events)
-			if !ok {
-				return errors.New("standing evidence budget exhausted")
-			}
-			current.Events = compacted
+			current.Events = compactEvents(current.Events)
 		}
 		if current.Failure == nil && report.Outcome == execution.Failed {
 			current.Failure = &report
@@ -526,6 +523,27 @@ func (s *server) runNext(ctx context.Context) bool {
 		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: report.String(), Execution: &report})
 		return s.setJob(current)
 	})
+	jobCtx = execution.WithDiagnostics(jobCtx, func(message string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := s.state.Jobs[j.ID]
+		if len(current.Events) >= maxExecutionEvents {
+			current.Events = compactEvents(current.Events)
+		}
+		current.Events = append(slices.Clone(current.Events), Event{Time: now(), Message: message, Progress: true})
+		_ = s.setJob(current)
+	}, func(message string) {
+		if err := s.appendDiagnostic(j.ID, message); err != nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			current := s.state.Jobs[j.ID]
+			const lost = "Job diagnostics could not be saved."
+			if !slices.ContainsFunc(current.Events, func(ev Event) bool { return ev.Message == lost }) {
+				addEvent(&current, lost)
+				_ = s.setJob(current)
+			}
+		}
+	})
 	review, err := s.runner.Run(jobCtx, p, j, func(message string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -533,6 +551,9 @@ func (s *server) runNext(ctx context.Context) bool {
 		addEvent(&current, message)
 		return s.setJob(current)
 	})
+	if err != nil {
+		execution.Detail(jobCtx, "Job", err.Error())
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active = nil
@@ -577,8 +598,9 @@ func active(status string) bool {
 // and lifecycle, renewal, failure, publishing, and cleanup events are kept.
 const maxExecutionEvents = 512
 
-func compactRoutineProviderEvent(events []Event) ([]Event, bool) {
+func compactEvents(events []Event) []Event {
 	seenProvider := false
+	drop := 1 // admission and terminal failure/review are also saved on Job
 	for i, ev := range events {
 		if ev.Execution != nil && ev.Execution.Stage == execution.Provider &&
 			(ev.Execution.Outcome == execution.Dispatched || ev.Execution.Outcome == execution.Forwarded ||
@@ -588,13 +610,17 @@ func compactRoutineProviderEvent(events []Event) ([]Event, bool) {
 				seenProvider = true
 				continue
 			}
-			out := make([]Event, 0, len(events)-1)
-			out = append(out, events[:i]...)
-			out = append(out, events[i+1:]...)
-			return out, true
+			drop = i
+			break
+		}
+		if ev.Progress {
+			drop = i
+			break
 		}
 	}
-	return events, false
+	out := make([]Event, 0, len(events)-1)
+	out = append(out, events[:drop]...)
+	return append(out, events[drop+1:]...)
 }
 
 func addEvent(j *Job, message string) {

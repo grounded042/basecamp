@@ -107,6 +107,43 @@ func TestProjectLifecycle(t *testing.T) {
 	}
 }
 
+func TestFailedJobDiagnosticsSurviveRestart(t *testing.T) {
+	dir := shortTestDir(t)
+	const secret = "fixture-job-capability"
+	runner := standingFixture{run: func(ctx context.Context) error {
+		execution.Progress(ctx, "Worker command exited with code 2.")
+		execution.Detail(ctx, "Codex stderr", "executor denied "+secret+"\x1b[31m", secret)
+		return errors.New("app-server rejected thread/start (RPC code -32603)")
+	}}
+	stop := startControl(t, dir, runner)
+	defer func() { stop() }()
+	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	path := "/projects/demo/jobs"
+	j := request[Job](t, dir, "POST", path, map[string]string{"task": "exercise stderr"})
+	waitStatus(t, dir, path+"/"+j.ID, Failed)
+	stop()
+
+	stop = startControl(t, dir, runner)
+	events := request[[]Event](t, dir, "GET", path+"/"+j.ID+"/logs", nil)
+	want := []string{"Worker command exited with code 2.", "executor denied [redacted]", "RPC code -32603"}
+	var found strings.Builder
+	for _, event := range events {
+		found.WriteString(event.Message + "\n")
+	}
+	for _, message := range want {
+		if !strings.Contains(found.String(), message) {
+			t.Errorf("missing diagnostic %q", message)
+		}
+	}
+	if strings.Contains(found.String(), secret) || strings.ContainsRune(found.String(), '\x1b') {
+		t.Fatal("diagnostics retained a capability or terminal escape")
+	}
+	f, err := os.Stat(filepath.Join(dir, "job-"+j.ID+".log"))
+	if err != nil || f.Mode().Perm() != 0o600 {
+		t.Fatalf("diagnostic file is missing or exposed: %v", err)
+	}
+}
+
 func TestCrashRecoveryPausesAndDoesNotReplay(t *testing.T) {
 	dir := shortTestDir(t)
 	state := snapshot{

@@ -127,12 +127,12 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				t.Fatalf("inference guard model=%q want=%q", gate.model, model)
 			}
 			allowedBody := strings.Replace(requestBody, "reviewed", model, 1)
-			if _, err := gate.prepareRequest([]byte(allowedBody)); err != nil {
+			if err := gate.normalizeRequest(io.Discard, strings.NewReader(allowedBody)); err != nil {
 				t.Fatalf("inference guard rejected configured model %q: %v", model, err)
 			}
 			for _, wrong := range []string{"gpt-6.1-sol", "other-model"} {
 				rejectedBody := strings.Replace(requestBody, "reviewed", wrong, 1)
-				if _, err := gate.prepareRequest([]byte(rejectedBody)); err == nil {
+				if err := gate.normalizeRequest(io.Discard, strings.NewReader(rejectedBody)); err == nil {
 					t.Fatalf("inference guard accepted mismatched model %q when configured for %q", wrong, model)
 				}
 			}
@@ -243,7 +243,7 @@ func TestLiveSubscriptionHost(t *testing.T) {
 		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability"); err != nil {
 			t.Fatal(err)
 		}
-		app, err := startRPC(hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),
+		app, err := startRPC(ctx, hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),
 			binary, "app-server", "--listen", "stdio://"), modelHome, ""))
 		if err != nil {
 			t.Fatal(err)

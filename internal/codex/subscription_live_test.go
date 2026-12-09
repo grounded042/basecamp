@@ -80,7 +80,7 @@ func TestLiveSubscriptionTart(t *testing.T) {
 			return
 		}
 		hit := hits.Add(1)
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
 		if err != nil || bytes.Contains(body, []byte(accessToken)) {
 			t.Error("provider credential in model request body")
 			w.WriteHeader(http.StatusBadRequest)
@@ -140,6 +140,11 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	var oldSession job.RemoteSession
 	agent.onExecutor = func(token string, session job.RemoteSession) {
 		oldToken, oldSession = token, session
+		for _, bearer := range []string{"", randomHex()} {
+			if err := probeRejection(ctx, session, bearer); err != nil {
+				t.Fatalf("verify executor authentication: %v", err)
+			}
+		}
 	}
 	patch, err := job.Run(ctx, provisioner, agent, req)
 	checkPrivateState(t, scratch)

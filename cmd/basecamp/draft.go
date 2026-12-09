@@ -30,6 +30,7 @@ type draftOptions struct {
 	publisher       string
 	publisherDigest string
 	structured      bool
+	deployed        bool
 }
 
 func (d *draftOptions) validate(ctx context.Context) error {
@@ -111,7 +112,10 @@ func (d draftOptions) resolveDefaultBranch(ctx context.Context) (string, error) 
 	}
 	stream := publisherEvents{ctx: ctx, preflight: true, resolveOnly: true}
 	cmd.Stdout = &stream
+	var stderr execution.Stderr
+	cmd.Stderr = &stderr
 	err := cmd.Run()
+	recordPublisherExit(ctx, cmd, stderr, err)
 	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
 		return "", err
 	}
@@ -138,6 +142,9 @@ func (d draftOptions) resolveDefaultBranch(ctx context.Context) (string, error) 
 }
 
 func (d draftOptions) verifyPublisher() error {
+	if d.deployed {
+		return checkRootPath(d.publisher, true)
+	}
 	if !filepath.IsAbs(d.publisher) {
 		return errors.New("draft-pr requires the absolute path to the reviewed publisher")
 	}
@@ -259,6 +266,9 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 		if r.TargetBranch != "" {
 			args = append(args, "-target-branch", r.TargetBranch)
 		}
+		if r.RequireCurrentBase {
+			args = append(args, "-require-current-base")
+		}
 	} else {
 		if d.taskRecordPath == "" {
 			return failed(errors.New("publishing requires a trusted task record established before worker execution"))
@@ -279,7 +289,10 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 	}
 	stream := publisherEvents{ctx: ctx, preflight: preflight}
 	cmd.Stdout = &stream
+	var stderr execution.Stderr
+	cmd.Stderr = &stderr
 	err := cmd.Run()
+	recordPublisherExit(ctx, cmd, stderr, err)
 	if stream.complete && len(stream.line) == 0 && stream.failed && err != nil {
 		// The child already reported the specific failure.
 		return err
@@ -293,6 +306,15 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 	return nil
 }
 
+func recordPublisherExit(ctx context.Context, cmd *exec.Cmd, stderr execution.Stderr, err error) {
+	execution.Detail(ctx, "Publisher stderr", stderr.String())
+	if err != nil {
+		execution.Detail(ctx, "Publisher", err.Error())
+	} else if cmd.ProcessState != nil {
+		execution.Detail(ctx, "Publisher", cmd.ProcessState.String())
+	}
+}
+
 // A bounded, private stdout pipe carries allowlisted events. Record branch
 // and draft evidence as it arrives, including when the child later fails.
 type publisherEvents struct {
@@ -301,14 +323,13 @@ type publisherEvents struct {
 	preflight, resolveOnly                       bool
 	complete, failed, detailedFailure            bool
 	signing, scope, base, revoked, branch, draft bool
-	count                                        int
 }
 
 func (s *publisherEvents) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) != 0 {
 		line, rest, end := bytes.Cut(p, []byte{'\n'})
-		if s.complete || len(s.line)+len(line) > 512 || s.count >= 36 {
+		if s.complete || len(s.line)+len(line) > 512 {
 			return 0, errors.New("publisher evidence exceeded its bounds")
 		}
 		s.line = append(s.line, line...)
@@ -325,7 +346,6 @@ func (s *publisherEvents) Write(p []byte) (int, error) {
 }
 
 func (s *publisherEvents) record() error {
-	s.count++
 	dec := json.NewDecoder(bytes.NewReader(s.line))
 	dec.DisallowUnknownFields()
 	var e execution.Event
