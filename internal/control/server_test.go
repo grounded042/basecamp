@@ -464,6 +464,7 @@ func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
 		Version: 1, Projects: map[string]Project{"demo": {ID: "demo", Pin: "fixture"}},
 		Jobs: map[string]Job{"longjob": {ID: "longjob", Project: "demo", Status: Queued, Standing: true, Repository: "owner/repo"}},
 	}
+	const recoverable = 4
 	const totalRequests = 300 // 600 provider events > maxExecutionEvents (512)
 	r := standingFixture{run: func(ctx context.Context) error {
 		if err := execution.Admit(ctx, func() error { return nil }); err != nil {
@@ -481,7 +482,14 @@ func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
 			if err := execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched}); err != nil {
 				return err
 			}
-			if err := execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}); err != nil {
+			response := execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded}
+			if i >= totalRequests-recoverable-1 && i < totalRequests-1 {
+				response = execution.Event{
+					Stage: execution.Provider, Outcome: execution.Recoverable,
+					Reason: execution.ProviderTransient, HTTPStatus: 503,
+				}
+			}
+			if err := execution.Record(ctx, response); err != nil {
 				return err
 			}
 		}
@@ -496,13 +504,16 @@ func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
 		t.Fatalf("reload compacted state.json: %v", err)
 	}
 	j := reloaded.Jobs["longjob"]
-	if j.Status != Succeeded || j.InferenceDispatched != totalRequests || j.InferenceForwarded != totalRequests ||
+	if j.Status != Succeeded || j.InferenceDispatched != totalRequests || j.InferenceForwarded != totalRequests-recoverable || j.Failure != nil ||
 		j.Review == nil || j.Review.URL != "https://github.com/owner/repo/pull/42" || len(j.Events) > maxExecutionEvents+4 {
 		t.Fatalf("unexpected long-running job state: status=%s dispatched=%d forwarded=%d events=%d review=%+v",
 			j.Status, j.InferenceDispatched, j.InferenceForwarded, len(j.Events), j.Review)
 	}
-	sawRenewal, sawAdmission := false, false
+	sawRenewal, sawAdmission, interruptions := false, false, 0
 	for _, ev := range j.Events {
+		if ev.Execution != nil && ev.Execution.Outcome == execution.Recoverable {
+			interruptions++
+		}
 		if ev.Execution != nil && ev.Execution.Stage == execution.SubscriptionRenewal && ev.Execution.Outcome == execution.Passed {
 			sawRenewal = true
 		}
@@ -510,8 +521,8 @@ func TestControlLongRunningInferenceEventCompaction(t *testing.T) {
 			sawAdmission = true
 		}
 	}
-	if !sawRenewal || !sawAdmission {
-		t.Fatalf("compaction dropped lifecycle milestones: sawAdmission=%t sawRenewal=%t", sawAdmission, sawRenewal)
+	if !sawRenewal || !sawAdmission || interruptions != recoverable {
+		t.Fatalf("compaction dropped evidence: admission=%t renewal=%t, %d recoverable events", sawAdmission, sawRenewal, interruptions)
 	}
 }
 

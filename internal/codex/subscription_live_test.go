@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,7 +69,7 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	var hits, revokedHits atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RequestURI() != inferencePath || r.Header.Get("Authorization") != "Bearer "+accessToken ||
-			r.Header.Get("Chatgpt-Account-Id") != "" || r.Header.Get("Accept-Encoding") != "identity" {
+			r.Header.Get("Chatgpt-Account-Id") != "" {
 			t.Error("upstream received unexpected subscription request metadata")
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -78,11 +79,23 @@ func TestLiveSubscriptionTart(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		hits.Add(1)
+		hit := hits.Add(1)
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInferenceInput))
 		if err != nil || bytes.Contains(body, []byte(accessToken)) {
 			t.Error("provider credential in model request body")
 			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		switch hit {
+		case 1:
+			http.Error(w, "private transient fixture", http.StatusServiceUnavailable)
+			return
+		case 2:
+			w.Header()["Content-Type"] = nil
+			w.Header().Set("Content-Length", strconv.Itoa(2048))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"dropped\"}}\n\n")
+			w.(http.Flusher).Flush()
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -91,6 +104,11 @@ func TestLiveSubscriptionTart(t *testing.T) {
 		// Suppress net/http's automatic Content-Type sniffing for this fixture.
 		w.Header()["Content-Type"] = nil
 		w.WriteHeader(reply.Code)
+		if hit == 3 {
+			for range 2048 {
+				_, _ = io.WriteString(w, ": "+strings.Repeat("x", 1024)+"\n\n")
+			}
+		}
 		_, _ = w.Write(reply.Body.Bytes())
 	}))
 	defer upstream.Close()
@@ -128,8 +146,9 @@ func TestLiveSubscriptionTart(t *testing.T) {
 	if err != nil {
 		t.Fatalf("subscription turn: %v (%s) fixture: %v", err, audit.String(), fixture.failure())
 	}
-	if err := fixture.result(); err != nil || hits.Load() != 3 ||
-		!strings.Contains(audit.String(), "3 attempts, 3 responses streamed") {
+	if err := fixture.result(); err != nil || hits.Load() != 5 ||
+		!strings.Contains(audit.String(), "5 attempts, 3 responses streamed") ||
+		!strings.Contains(audit.String(), "Subscription inference interruptions: 2.") {
 		t.Fatalf("unexpected inference result: %v, requests=%d (%s)", err, hits.Load(), audit.String())
 	}
 	for _, marker := range []string{"+BASECAMP_GUEST_SHELL_OK", "+BASECAMP_GUEST_PATCH_OK"} {
@@ -166,5 +185,5 @@ func TestLiveSubscriptionTart(t *testing.T) {
 			t.Fatal("host repository canary changed")
 		}
 	}
-	fmt.Println("Three headerless SIWC-format inference calls and revoked-bearer rejection verified in offline Tart.")
+	fmt.Println("Pinned Codex recovered from HTTP 503 and a dropped headerless stream, relayed a stream over 2 MiB, and completed the isolated patch. Revoked-bearer rejection verified.")
 }

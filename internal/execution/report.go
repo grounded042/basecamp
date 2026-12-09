@@ -43,11 +43,12 @@ const (
 )
 
 const (
-	Started    Outcome = "started"
-	Passed     Outcome = "passed"
-	Failed     Outcome = "failed"
-	Dispatched Outcome = "dispatch_admitted"
-	Forwarded  Outcome = "stream_forwarded"
+	Started     Outcome = "started"
+	Passed      Outcome = "passed"
+	Failed      Outcome = "failed"
+	Dispatched  Outcome = "dispatch_admitted"
+	Forwarded   Outcome = "stream_forwarded"
+	Recoverable Outcome = "recoverable_interruption"
 )
 
 const (
@@ -74,9 +75,14 @@ const (
 	InferenceLimitReached     Reason = "owner_inference_limit_reached"
 	ProviderUnavailable       Reason = "provider_transport_failed_upstream_outcome_unknown"
 	ProviderRejected          Reason = "provider_rejected_request"
+	ProviderConnectFailed     Reason = "provider_connection_failed_before_send"
+	ProviderTransient         Reason = "provider_returned_transient_http_status"
+	StreamInterrupted         Reason = "provider_stream_interrupted_after_http_200"
 	ProviderUsageExhausted    Reason = "provider_usage_limit_reached"
 	ProviderCredential        Reason = "provider_rejected_subscription_credentials"
 	StreamInvalid             Reason = "provider_stream_invalid_or_interrupted"
+	StreamMediaUnexpected     Reason = "provider_response_media_type_unexpected"
+	StreamEncodingUnsupported Reason = "provider_response_encoding_unsupported"
 	UsageIncomplete           Reason = "provider_usage_incomplete"
 	ExportFailed              Reason = "worker_patch_export_failed"
 	PatchRejected             Reason = "patch_staging_or_validation_failed"
@@ -130,7 +136,7 @@ var stageReasons = map[Stage][]Reason{
 	Provision: {ProvisionFailed}, Executor: {ExecutorFailed}, Turn: {TurnFailed},
 	Provider: {
 		RequestDenied, InferenceLimitReached, ProviderUnavailable, ProviderRejected,
-		ProviderUsageExhausted, ProviderCredential, StreamInvalid, UsageIncomplete,
+		ProviderUsageExhausted, ProviderCredential, StreamInvalid, StreamMediaUnexpected, StreamEncodingUnsupported, UsageIncomplete,
 	},
 	Export: {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
@@ -152,6 +158,21 @@ type Event struct {
 func (e Event) Valid() bool {
 	reasons, ok := stageReasons[e.Stage]
 	if !ok || e.PullRequest < 0 || (e.Stage == Draft && e.Outcome == Passed) != (e.PullRequest > 0) {
+		return false
+	}
+	if e.Outcome == Recoverable {
+		if e.Stage != Provider || e.OSStatus != 0 {
+			return false
+		}
+		switch e.Reason {
+		case ProviderConnectFailed, StreamInterrupted:
+			return e.HTTPStatus == 0
+		case ProviderTransient:
+			switch e.HTTPStatus {
+			case 408, 500, 502, 503, 504:
+				return true
+			}
+		}
 		return false
 	}
 	if e.Outcome != Failed {

@@ -162,6 +162,12 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### Subscription inference transport reliability · 2026-12-08
+
+- The SIWC guard streams with bounded memory and flushes incrementally. Codex handles SSE framing and completion, including successful responses without a media type from the fixed SIWC route. The guard retains its bounded request validation, single upstream request in flight, per-dispatch accounting, and checks for model, credential, tool, usage, and authorization scope. Tool-free requests on that route support Codex's local context compaction.
+- Codex's default retry behavior now covers pre-send connection failures, explicit transient HTTP responses, and interruptions after HTTP 200 within the authorized engineering attempt. Durable events record sanitized causes. Unknown upstream POST outcomes, HTTP 429, credential rejection, policy expiry, and failed accounting still stop further dispatch. [Transport and limits](codex-subscription.md#current-inference-transport)
+- Synthetic regressions covered streams above 5 MiB, 300 dispatches in one job, recovery accounting through event compaction, and cancellation during a stream. Codex 0.169.0 and offline Tart 2.40.1 recovered from a synthetic HTTP 503 and dropped headerless stream, relayed more than 2 MiB, and exported an applicable shell-and-patch fixture change. The revoked-token, host sandbox, and redirect checks passed. This evidence used no operational inference. Live provider usage reconciliation and repeated real engineering tasks remain open.
+
 ### Installation token cleanup reliability · 2026-12-08
 
 - Production jobs `4a350ed553d8ea1949321609` and `2a663ad7477ed0f464349dd4` reported `installation_token_cleanup failed (verify_cleanup_before_retrying) HTTP 200`. The latest job passed policy, App signing, App scope, and repository base checks with zero attempts and zero inference dispatches. The old code used the same diagnostic for DELETE and the verification GET. The synthetic fixture reproduced the exact failure when DELETE returned `204` and the first GET returned `200`, and also reproduced it with a DELETE `200`. The available production evidence cannot distinguish the two sequences.
@@ -412,7 +418,9 @@ One approved live diagnostic returned HTTP `200` without `Content-Type` and show
 
 ### SIWC missing-header workaround
 
-The response guard accepts an absent `Content-Type` only on the exact SIWC inference URL and only after validating a complete `response.created` event within a 16 KiB prefix. It validates subsequent frames and requires matching `response.completed` and clean EOF. Incorrect or conflicting media types, invalid frames, and incomplete streams still fail. Existing authentication, tools, destination, isolation, and request limits apply. [Compatibility details](codex-subscription.md#missing-header-compatibility)
+This section records the initial workaround. See the [current inference transport](codex-subscription.md#current-inference-transport) for the revised guard.
+
+The original response guard accepts an absent `Content-Type` only on the exact SIWC inference URL and only after validating a complete `response.created` event within a 16 KiB prefix. It validates subsequent frames and requires matching `response.completed` and clean EOF. Incorrect or conflicting media types, invalid frames, and incomplete streams still fail. Existing authentication, tools, destination, isolation, and request limits apply. [Compatibility details](codex-subscription.md#missing-header-compatibility)
 
 The synthetic Tart run returned a valid patch after three responses with no media header. Revocation, host canaries, the host sandbox and redirect checks, cleanup, and source image verification passed. Synthetic response tests cover the prefix and response limits, alternate destinations, invalid media types, malformed frames, and missing or incorrect completion.
 
