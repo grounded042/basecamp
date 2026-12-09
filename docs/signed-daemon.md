@@ -66,12 +66,19 @@ sudo launchctl print system/org.basecamp.daemon
 basecamp-ctl status -format text
 ```
 
-With separate owner approval for FDA, open **System Settings → Privacy & Security → Full Disk Access → +** and select **`/Library/Basecamp/BasecampDaemon.app`**. Inspect the daemon again and confirm it reports the expected SSD and standing readiness. Keep projects paused until you have verified the deployment against the [service acceptance procedure](service-environment.md#owner-operated-dotfiles-integration).
+With separate owner approval for FDA, open **System Settings → Privacy & Security → Full Disk Access → +** and select **`/Library/Basecamp/BasecampDaemon.app`**. While projects are still paused, restart the daemon to pick up the grant:
+
+```bash
+sudo launchctl kickstart -k system/org.basecamp.daemon
+basecamp-ctl status -format text
+```
+
+Confirm that it reports the expected SSD and standing readiness. Keep projects paused until you have verified the deployment against the [service acceptance procedure](service-environment.md#owner-operated-dotfiles-integration).
 
 ## Upgrade, rotate, and roll back
 
 - For a normal upgrade, prepare an archive from the next reviewed commit with the same signing identity, update the archive and digest, and repeat the build and activation review. nix-darwin restarts the service when the artifact or daemon configuration changes. The bundle ID, signing certificate, and installed path remain stable across those upgrades.
-- For certificate rotation, sign with the new identity on the signing Mac and review a new archive digest and fingerprint. After approved activation, remove the old **Basecamp Daemon** Full Disk Access entry and add the installed bundle again. Treat loss or compromise of the self-signed private key as a rotation. The owner can revoke FDA in System Settings and stop the system job while reviewing recovery.
+- For certificate rotation, sign with the new identity on the signing Mac and review a new archive digest and fingerprint. After approved activation, remove the old **Basecamp Daemon** Full Disk Access entry, add the installed bundle again, and restart the daemon. Treat loss or compromise of the self-signed private key as a rotation. The owner can revoke FDA in System Settings and stop the system job while reviewing recovery.
 - For a same-certificate rollback, pause and drain work and use the [approved nix-darwin rollback procedure](service-environment.md#rollback). The previous signed generation restages its reviewed archive and configuration. A rollback across certificates requires updating the grant for the installed certificate. If reverting to the legacy unsigned generation, remove the signed app's FDA entry and have the owner move `/Library/Basecamp/daemon.json` out of the active path after the rollback. Keep the state, credentials, and standing policy files in place.
 
 To activate the prior closure after approval, use the `before` path recorded during review:
