@@ -66,6 +66,12 @@ func TestJobWatchShowsCommentaryLiveAndAfterReconnect(t *testing.T) {
 		for range 520 {
 			execution.Progress(ctx, "Worker command started.")
 		}
+		if err := execution.Mark(ctx, execution.Provider, execution.Dispatched); err != nil {
+			return err
+		}
+		if err := execution.RecordUsage(ctx, execution.InferenceUsage{RequestsDispatched: 1, UsageStatus: execution.UsageUnavailable}); err != nil {
+			return err
+		}
 		close(compacted)
 		select {
 		case <-complete:
@@ -111,9 +117,15 @@ func TestJobWatchShowsCommentaryLiveAndAfterReconnect(t *testing.T) {
 		lines, done := make(chan string, 16), make(chan error, 1)
 		go func() {
 			out := watchOutput(func(s string) {
-				select {
-				case lines <- s:
-				case <-watchCtx.Done():
+				for line := range strings.SplitAfterSeq(s, "\n") {
+					if line == "" {
+						continue
+					}
+					select {
+					case lines <- line:
+					case <-watchCtx.Done():
+						return
+					}
 				}
 			})
 			done <- watchJob(watchCtx, out, dir, "-state", path, jsonLines, operatorCommands{})
@@ -135,11 +147,20 @@ func TestJobWatchShowsCommentaryLiveAndAfterReconnect(t *testing.T) {
 			}
 	}
 	next, disconnect := startWatch(false)
-	for !strings.HasSuffix(next(), " Execution started.\n") {
+	for !strings.HasSuffix(next(), " is running.\n") {
 	}
 	close(report)
-	if line := next(); !strings.HasSuffix(line, " "+message+"\n") || strings.Count(line, "\n") != 1 {
+	if line := next(); !strings.HasSuffix(line, " Agent commentary: "+strings.TrimPrefix(message, "Codex commentary: ")+"\n") {
 		t.Fatalf("unexpected live commentary line: %q", line)
+	}
+	disconnect()
+
+	next, disconnect = startWatch(false)
+	if line := next(); !strings.Contains(line, "/"+job.ID+" is running.") {
+		t.Fatalf("reattached watch did not show job status: %q", line)
+	}
+	if line := next(); !strings.Contains(line, "Agent commentary: I isolated the failure.") {
+		t.Fatalf("reattached watch did not show recent commentary: %q", line)
 	}
 	disconnect()
 
@@ -181,9 +202,27 @@ func TestJobWatchShowsCommentaryLiveAndAfterReconnect(t *testing.T) {
 	if strings.Count(log.String(), message+"\n") != 1 {
 		t.Fatal("saved commentary is missing or duplicated")
 	}
+	if strings.Count(log.String(), "Worker command started.\n") != 520 {
+		t.Fatal("watch filtering must not remove any commands from diagnostics")
+	}
 	close(complete)
 	if err := watchJob(ctx, io.Discard, dir, "-state", path, false, operatorCommands{}); err != nil {
 		t.Fatal(err)
+	}
+	if err := json.Unmarshal(request("GET", path, nil), &job); err != nil {
+		t.Fatal(err)
+	}
+	var jsonWatch, wantJSON bytes.Buffer
+	if err := watchJob(ctx, &jsonWatch, dir, "-state", path, true, operatorCommands{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range job.Events {
+		if err := json.NewEncoder(&wantJSON).Encode(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(jsonWatch.Bytes(), wantJSON.Bytes()) {
+		t.Fatal("JSON watch must emit every retained event in order, without text summaries")
 	}
 }
 
@@ -1194,15 +1233,7 @@ func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
 		t.Fatalf("unavailable usage was misrepresented as zero:\n%s", text)
 	}
 
-	// 3. watch usage summary line stays concise and informative.
-	watchLine := formatWatchUsageLine(completeJob.Inference)
-	for _, want := range []string{"4 req (3 ok, 0 failed, 1 interrupted, 1 retries)", "100000 in (80.0% cached)", "4500 out (1200 reasoning)", "ctx: 42000/272000 (15.4%)"} {
-		if !strings.Contains(watchLine, want) {
-			t.Errorf("watch usage line missing %q: %s", want, watchLine)
-		}
-	}
-
-	// 4. project inspect renders retained aggregate usage with partial status honestly.
+	// 3. project inspect renders retained aggregate usage with partial status honestly.
 	pv := control.ProjectView{
 		Project: control.Project{ID: "basecamp"},
 		Profile: &control.Profile{Mode: "standing", Repository: "grounded042/basecamp", Model: "gpt-6.2-sol", Allowed: true, AttemptLimit: 5, AttemptsRemaining: 3, AttemptsUsed: 2},

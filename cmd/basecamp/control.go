@@ -276,7 +276,7 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 	op := detectOperatorCommands(opts.state, dir, source)
 	textMode := useTextOutput(opts.format, os.Stdout)
 	if watch {
-		return watchJob(ctx, os.Stdout, dir, source, path, !textMode && opts.format == "json", op)
+		return watchJob(ctx, os.Stdout, dir, source, path, opts.format == "json", op)
 	}
 	if kind == "job" && pos[0] == "logs" {
 		err := control.StreamLogs(ctx, dir, path, func(log io.Reader) error {
@@ -385,102 +385,6 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 		return "POST", job + "/" + action, nil, false, nil
 	}
 	return "", "", nil, false, usage
-}
-
-func watchJob(ctx context.Context, w io.Writer, dir, source, path string, jsonLines bool, op operatorCommands) error {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	type eventKey struct {
-		time    time.Time
-		message string
-	}
-	type watchUsageKey struct {
-		completed   int
-		failed      int
-		interrupted int
-		retries     int
-		tokens      int64
-		hasTokens   bool
-		quotaCode   string
-	}
-	var lastUsage watchUsageKey
-	var printedUsage bool
-	seen := make(map[eventKey]bool)
-	for {
-		raw, err := control.Request(ctx, dir, "GET", path, nil)
-		if err != nil {
-			return describeControlError(dir, source, err, op)
-		}
-		var j control.Job
-		if err := json.Unmarshal(raw, &j); err != nil {
-			return err
-		}
-		current := make(map[eventKey]bool, len(j.Events))
-		for _, e := range j.Events {
-			key := eventKey{e.Time, e.Message}
-			current[key] = true
-			if seen[key] {
-				continue
-			}
-			if jsonLines {
-				line, err := json.Marshal(e)
-				if err != nil {
-					return err
-				}
-				fmt.Fprintln(w, string(line))
-			} else if e.Execution == nil || e.Execution.Stage != execution.Provider ||
-				(e.Execution.Outcome != execution.Dispatched && e.Execution.Outcome != execution.Forwarded) {
-				fmt.Fprintf(w, "%s %s\n", e.Time.Format(time.RFC3339), e.Message)
-			}
-		}
-		seen = current
-		if !jsonLines && j.Inference != nil {
-			cur := watchUsageKey{
-				completed:   j.Inference.ResponsesCompleted,
-				failed:      j.Inference.ResponsesFailed,
-				interrupted: j.Inference.ResponsesInterrupted,
-				retries:     j.Inference.Retries,
-				quotaCode:   j.Inference.QuotaErrorCode,
-			}
-			if j.Inference.TotalTokens != nil {
-				cur.tokens = *j.Inference.TotalTokens
-				cur.hasTokens = true
-			}
-			meaningful := cur.completed > 0 || cur.failed > 0 || cur.interrupted > 0 || cur.hasTokens || cur.quotaCode != ""
-			if meaningful && (!printedUsage || cur != lastUsage) {
-				fmt.Fprintf(w, "%s %s\n", time.Now().UTC().Format(time.RFC3339), formatWatchUsageLine(j.Inference))
-				lastUsage = cur
-				printedUsage = true
-			}
-		}
-		switch j.Status {
-		case control.Queued, control.Checking, control.Running, control.Canceling:
-		default:
-			if !jsonLines && j.Review != nil && j.Review.URL != "" {
-				fmt.Fprintln(w, j.Review.URL)
-			}
-			if j.Status == control.Succeeded {
-				return nil
-			}
-			if j.Failure != nil {
-				if j.Failure.Reason == execution.ProviderUsageExhausted {
-					code := ""
-					if j.Inference != nil && j.Inference.QuotaErrorCode != "" {
-						code = " [" + j.Inference.QuotaErrorCode + "]"
-					}
-					return fmt.Errorf("job ended with status %s: subscription usage limit reached%s. Check ChatGPT Settings -> Usage before retrying. See %s",
-						j.Status, code, op.routine("job", "logs", j.Project, j.ID))
-				}
-				return fmt.Errorf("job ended with status %s (%s). See %s", j.Status, j.Failure.String(), op.routine("job", "logs", j.Project, j.ID))
-			}
-			return fmt.Errorf("job ended with status %s", j.Status)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
 }
 
 func renderControlText(ctx context.Context, w io.Writer, dir, kind string, args []string, raw []byte, op operatorCommands) error {
@@ -1088,35 +992,6 @@ func writeProjectUsageText(w io.Writer, u *control.ProjectUsage) {
 	if rl := formatRateLimitsText(u.LatestRateLimits); rl != "" {
 		fmt.Fprintf(w, "    quota:        %s\n", rl)
 	}
-}
-
-func formatWatchUsageLine(u *execution.InferenceUsage) string {
-	parts := []string{fmt.Sprintf("Usage: %d req (%d ok, %d failed, %d interrupted, %d retries)",
-		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)}
-	if u.UsageStatus != execution.UsageUnavailable && u.InputTokens != nil && u.OutputTokens != nil {
-		tok := fmt.Sprintf("tokens: %d in", *u.InputTokens)
-		if u.InputCacheHitRate != nil {
-			tok += fmt.Sprintf(" (%.1f%% cached)", *u.InputCacheHitRate*100)
-		}
-		tok += fmt.Sprintf(", %d out", *u.OutputTokens)
-		if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
-			tok += fmt.Sprintf(" (%d reasoning)", *u.ReasoningTokens)
-		}
-		parts = append(parts, tok)
-	} else {
-		parts = append(parts, "tokens: unavailable")
-	}
-	if u.CurrentContextTokens != nil {
-		s := fmt.Sprintf("ctx: %d", *u.CurrentContextTokens)
-		if u.ContextWindowTokens != nil && u.CurrentContextUtilization != nil {
-			s += fmt.Sprintf("/%d (%.1f%%)", *u.ContextWindowTokens, *u.CurrentContextUtilization*100)
-		}
-		parts = append(parts, s)
-	}
-	if u.QuotaErrorCode != "" {
-		parts = append(parts, "quota: "+u.QuotaErrorCode)
-	}
-	return strings.Join(parts, " | ")
 }
 
 func formatRateLimitsText(rl *execution.ProviderRateLimits) string {
