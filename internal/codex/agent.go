@@ -67,15 +67,11 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 	if err != nil {
 		return err
 	}
-	var strictBinary string
-	if a.subscription != nil {
-		strictBinary, err = filepath.EvalSymlinks(a.Binary)
-		if err != nil || !filepath.IsAbs(strictBinary) {
-			return errors.New("subscription requires an absolute path to the reviewed Codex executable")
-		}
-		a.Binary = strictBinary
+	binary, err := filepath.EvalSymlinks(a.Binary)
+	if err != nil || !filepath.IsAbs(binary) {
+		return errors.New("remote execution requires an absolute path to the reviewed Codex executable")
 	}
-	if err := checkVersion(ctx, a.Binary, home, strictBinary != ""); err != nil {
+	if err := checkVersion(ctx, binary, home, true); err != nil {
 		return err
 	}
 	token := randomHex()
@@ -121,7 +117,7 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 			closeGate()
 			return gate.result(a.subscription.audit)
 		}
-		bundle, err := bundledCatalog(safeCtx, a.Binary, home)
+		bundle, err := bundledCatalog(safeCtx, binary, home)
 		if err != nil {
 			return err
 		}
@@ -150,8 +146,8 @@ func (a Agent) RunTo(ctx context.Context, worker job.Worker, req job.Request, ou
 			return err
 		}
 	}
-	cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, strictBinary, modelAddr, execAddr),
-		a.Binary, "app-server", "--listen", "stdio://"), home, key)
+	cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, binary, modelAddr, execAddr),
+		binary, "app-server", "--listen", "stdio://"), home, key)
 	if a.subscription != nil {
 		cmd.Env = append(cmd.Env, subscriptionTokenEnv+"="+localSubToken)
 	}
@@ -232,6 +228,15 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	if err := initialize(setup, app); err != nil {
 		return err
 	}
+	var statuses struct {
+		Status string `json:"status"`
+	}
+	if err := app.call(setup, "environment/status", map[string]string{"environmentId": "local"}, &statuses); err != nil {
+		return err
+	}
+	if statuses.Status != "unknown" {
+		return errors.New("app-server exposes a local executor")
+	}
 	workspace := remotewire.Workspace
 	selection := []any{map[string]any{
 		"environmentId": "worker", "cwd": workspace, "runtimeWorkspaceRoots": []string{workspace},
@@ -244,8 +249,11 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 			ID string `json:"id"`
 		} `json:"thread"`
 	}
+	// This override belongs to the single remote worker thread. The host
+	// profile keeps its sandbox default, and the app-server runs in Seatbelt.
 	if err := app.call(setup, "thread/start", map[string]any{
 		"cwd": workspace, "runtimeWorkspaceRoots": []string{workspace}, "environments": selection,
+		"sandbox": "danger-full-access",
 	}, &selected); err != nil {
 		return err
 	}
@@ -255,15 +263,7 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	if app.usage != nil {
 		app.usage.setModelAndEffort(app.logCtx, selected.Model, selected.ReasoningEffort)
 	}
-	var statuses struct {
-		Status string `json:"status"`
-	}
-	if err := app.call(setup, "environment/status", map[string]string{"environmentId": "local"}, &statuses); err != nil {
-		return err
-	}
-	if statuses.Status != "unknown" {
-		return errors.New("app-server exposes a local executor")
-	}
+	statuses.Status = ""
 	if err := app.call(setup, "environment/status", map[string]string{"environmentId": "worker"}, &statuses); err != nil {
 		return err
 	}

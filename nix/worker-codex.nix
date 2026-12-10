@@ -12,12 +12,10 @@
       inherit hash;
     };
   executor = pkgs.runCommand "basecamp-codex-executor-${version}" {} ''
-    mkdir -p "$out/bin/codex-resources"
+    mkdir -p "$out/bin"
     tar -xzOf ${asset "codex-exec-server" "sha256-XlFlXFCvgx5d4RAuMT+XljzbmgoD1sGAByq1b9Nkez8="} \
       codex-exec-server-${target} > "$out/bin/codex-exec-server"
-    tar -xzOf ${asset "bwrap" "sha256-vqf2TXXrk5MVNVQsYbGNqexww12wRNTUPsbTQCf1P7A="} \
-      bwrap-${target} > "$out/bin/codex-resources/bwrap"
-    chmod 0555 "$out/bin/codex-exec-server" "$out/bin/codex-resources/bwrap"
+    chmod 0555 "$out/bin/codex-exec-server"
   '';
   guest = pkgs.buildGoModule {
     pname = "basecamp-executor";
@@ -44,6 +42,9 @@
   };
 in {
   imports = [./worker-job.nix];
+
+  # The offline image still disables the VirtIO NIC. IPv6 is for guest loopback.
+  networking.enableIPv6 = lib.mkForce true;
 
   # The executor and NixOS login shells both use /run/current-system/sw/bin.
   # Keep these in the system profile as well as in the image closure.
@@ -81,10 +82,9 @@ in {
   systemd.services.basecamp-job.after = lib.mkForce ["local-fs.target" "dev-vdb.device"];
   systemd.services.basecamp-job.serviceConfig = {
     ExecStart = lib.mkForce "${guest}/bin/basecamp-executor ${pkgs.gitMinimal}/bin/git ${executor}/bin/codex-exec-server ${pkgs.bashInteractive}/bin/bash";
-    # Bubblewrap configures loopback inside its new network namespace via rtnetlink.
-    RestrictAddressFamilies = lib.mkForce ["AF_UNIX" "AF_INET" "AF_VSOCK" "AF_NETLINK"];
-    IPAddressDeny = "any";
-    IPAddressAllow = "localhost";
+    # The executor refuses interfaces other than lo, and Tart discards packets
+    # outside the guest. Local development does not require socket filtering.
+    RestrictAddressFamilies = lib.mkForce [];
     DeviceAllow = lib.mkForce ["/dev/vdb r"];
     TimeoutStartSec = lib.mkForce "infinity";
   };

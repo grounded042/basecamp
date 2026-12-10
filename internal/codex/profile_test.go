@@ -58,6 +58,21 @@ func TestLiveHostProfile(t *testing.T) {
 		t.Fatalf("redirect reached an unapproved origin: %v %s", err, out)
 	}
 
+	const shell = "/bin/bash"
+	run := func(script string) error {
+		return hostCommand(exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", sandbox(home, shell),
+			shell, "-c", script), home, "").Run()
+	}
+	if err := run("exit 0"); err != nil {
+		t.Fatalf("permitted executable failed under the strict host profile: %v", err)
+	}
+	if err := exec.CommandContext(ctx, "/usr/bin/true").Run(); err != nil {
+		t.Fatalf("second executable positive control failed: %v", err)
+	}
+	if err := run("exec /usr/bin/true"); err == nil {
+		t.Fatal("strict host profile allowed execution of another binary")
+	}
+
 	path := executable(t, "codex")
 	if err := checkVersion(ctx, path, home, false); err != nil {
 		t.Fatal(err)

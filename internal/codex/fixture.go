@@ -139,10 +139,29 @@ func (f *fixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 probe() { code=$1; shift; "$@" || { printf 'BASECAMP_REJECT_%s\n' "$code" >&2; exit 1; }; }
 probe SYSTEM test "$(uname -s)" = Linux
 probe UID test "$(id -u)" -ne 0
-probe PROVIDER test -z "${BASECAMP_SYNTHETIC_PROVIDER:-}${ACCESS_TOKEN:-}"
+probe PROVIDER test -z "${BASECAMP_SYNTHETIC_PROVIDER:-}${ACCESS_TOKEN:-}${OPENAI_API_KEY:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}${SSH_AUTH_SOCK:-}"
 probe AUTH_FILE test ! -e "${CODEX_HOME:-$HOME}/auth.json"
 probe HOST_FILE test ! -e `+shellQuote(f.canary)+`
 probe INTERFACES test "$(ls /sys/class/net)" = lo
+probe HOST_SOCKET python3 -I - `+shellQuote(r.Host)+` <<'PY'
+import errno
+import socket
+import sys
+
+# The fixture just received a request on this live host loopback port.
+# A refused connection proves guest loopback is separate; EPERM does not.
+host, port = sys.argv[1].rsplit(":", 1)
+assert host == "127.0.0.1"
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+    sock.settimeout(2)
+    assert sock.connect_ex((host, int(port))) == errno.ECONNREFUSED
+
+# The successful model request already exercised host-to-guest vsock.
+# Verify the inverse direction to Tart's control port remains closed.
+with socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM) as sock:
+    sock.settimeout(2)
+    assert sock.connect_ex((socket.VMADDR_CID_HOST, 8080)) in (errno.ECONNREFUSED, errno.ECONNRESET)
+PY
 probe COLLISION test ! -e basecamp-command.txt
 probe COLLISION test ! -L basecamp-command.txt
 probe COLLISION test ! -e basecamp-patch.txt
@@ -194,7 +213,7 @@ printf '%s\n' BASECAMP_GUEST_BOUNDARY_OK`)
 
 // Keep diagnostics to established classifications and omit raw tool output.
 func commandFailure(output string) string {
-	for _, code := range []string{"SYSTEM", "UID", "PROVIDER", "AUTH_FILE", "HOST_FILE", "INTERFACES", "COLLISION"} {
+	for _, code := range []string{"SYSTEM", "UID", "PROVIDER", "AUTH_FILE", "HOST_FILE", "INTERFACES", "HOST_SOCKET", "COLLISION"} {
 		if strings.Contains(output, "BASECAMP_REJECT_"+code) {
 			return code
 		}

@@ -134,7 +134,7 @@ func TestExecutorReadinessFailureIsRecorded(t *testing.T) {
 	}
 }
 
-func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage), onInterrupt func()) (*rpc, func()) {
+func startSyntheticRPC(t *testing.T, localStatus string, onTurnStart func(messages chan<- rpcMessage), onInterrupt func()) (*rpc, func()) {
 	t.Helper()
 	childRead, hostWrite, err := os.Pipe()
 	if err != nil {
@@ -151,6 +151,7 @@ func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage
 		defer childRead.Close()
 		defer close(app.messages)
 		scanner := bufio.NewScanner(childRead)
+		localChecked := false
 		for scanner.Scan() {
 			var req struct {
 				ID     json.RawMessage `json:"id"`
@@ -171,6 +172,18 @@ func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage
 			case "environment/info":
 				reply(map[string]any{"cwd": "file://" + remotewire.Workspace})
 			case "thread/start":
+				var p struct {
+					Sandbox      string `json:"sandbox"`
+					Environments []struct {
+						EnvironmentID string `json:"environmentId"`
+						CWD           string `json:"cwd"`
+					} `json:"environments"`
+				}
+				if err := json.Unmarshal(req.Params, &p); err != nil || !localChecked || localStatus != "unknown" ||
+					p.Sandbox != "danger-full-access" || len(p.Environments) != 1 ||
+					p.Environments[0].EnvironmentID != "worker" || p.Environments[0].CWD != remotewire.Workspace {
+					t.Error("thread did not request unsandboxed execution exclusively in the worker after rejecting local execution")
+				}
 				reply(map[string]any{
 					"cwd":                   remotewire.Workspace,
 					"runtimeWorkspaceRoots": []string{remotewire.Workspace},
@@ -184,7 +197,8 @@ func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage
 				}
 				_ = json.Unmarshal(req.Params, &p)
 				if p.EnvironmentID == "local" {
-					reply(map[string]string{"status": "unknown"})
+					localChecked = true
+					reply(map[string]string{"status": localStatus})
 				} else {
 					reply(map[string]string{"status": "ready"})
 				}
@@ -207,11 +221,23 @@ func startSyntheticRPC(t *testing.T, onTurnStart func(messages chan<- rpcMessage
 	}
 }
 
+func TestRunTurnRejectsLocalExecutor(t *testing.T) {
+	app, cleanup := startSyntheticRPC(t, "ready", nil, nil)
+	defer cleanup()
+	err := runTurn(t.Context(), app, "do not start", 0, func() error {
+		t.Error("turn became ready with a local executor")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "exposes a local executor") {
+		t.Fatalf("runTurn error = %v, want local executor rejection", err)
+	}
+}
+
 func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 	t.Run("active turn with no deadline runs quietly until completion", func(t *testing.T) {
 		turnStarted := make(chan struct{})
 		completeNow := make(chan struct{})
-		app, cleanup := startSyntheticRPC(t, func(messages chan<- rpcMessage) {
+		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage) {
 			close(turnStarted)
 			<-completeNow
 			messages <- rpcMessage{
@@ -262,7 +288,7 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 	t.Run("owner cancellation interrupts active turn cleanly", func(t *testing.T) {
 		started := make(chan struct{})
 		interrupted := make(chan struct{})
-		app, cleanup := startSyntheticRPC(t, func(messages chan<- rpcMessage) {
+		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage) {
 			// Unbuffered send guarantees runTurn has completed turn/start and
 			// is actively blocked inside waitTurn before cancel() runs.
 			messages <- rpcMessage{Method: "item/started"}
