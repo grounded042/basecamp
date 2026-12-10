@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
@@ -161,15 +160,16 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 
 	repo := "/repos/" + a.Repository
-	verifyRepo := func() (repoMetadata, error) {
+	verifyRepo := func() error {
 		if a.PublishBranch != publishBranchPrefix+a.TaskID || a.PublishBranch == a.TargetBranch {
-			return repoMetadata{}, errors.New("refusing to write outside the task's Basecamp-generated branch")
+			return errors.New("refusing to write outside the task's Basecamp-generated branch")
 		}
-		return g.verifyRepository(ctx, repo, token, a.Repository, a.RepositoryID, a.PublishBranch)
+		_, err := g.verifyRepository(ctx, repo, token, a.Repository, a.RepositoryID, a.PublishBranch)
+		return err
 	}
 
 	if err := githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
-		if _, err := verifyRepo(); err != nil {
+		if err := verifyRepo(); err != nil {
 			return err
 		}
 		if err := g.verifyTargetBranchExists(ctx, repo, token, a.TargetBranch); err != nil {
@@ -183,8 +183,15 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 			return err
 		}
 		if rec.LastPublishedCommit != "" {
-			if err := g.verifyAncestry(ctx, repo, token, a.StartCommit, rec.PublishedCommits); err != nil {
-				return err
+			chain := rec.PublishedCommits
+			if rec.PendingIntent != nil && rec.PendingIntent.Phase == IntentDraftPR {
+				// Reconciliation verifies the pending tip's tree and parent together.
+				chain = chain[:len(chain)-1]
+			}
+			if len(chain) > 0 {
+				if err := g.verifyAncestry(ctx, repo, token, a.StartCommit, chain); err != nil {
+					return err
+				}
 			}
 			if !r.ReconcileOnly && parentCommit != a.StartCommit {
 				if err := g.verifyCommit(ctx, repo, token, parentCommit, prepared.baseTree, ""); err != nil {
@@ -198,7 +205,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	}
 
 	if rec.PendingIntent != nil {
-		res, completed, recErr := g.reconcilePending(ctx, repo, token, &rec, taskLock, verifyRepo)
+		res, completed, recErr := g.reconcilePending(ctx, repo, token, &rec, taskLock, verifyRepo, false)
 		if recErr != nil {
 			return res, recErr
 		}
@@ -227,10 +234,13 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	if err := githubCheck(ctx, execution.Commit, execution.CommitFailed, func() error {
 		var err error
 		commit, err = g.createCommit(ctx, repo, token, a.TaskID, parentCommit, prepared)
-		if err == nil && (commit == parentCommit || commit == a.StartCommit) {
-			return errors.New("GitHub returned a commit that does not advance the task branch")
+		if err != nil {
+			return err
 		}
-		return err
+		if commit == parentCommit || commit == a.StartCommit {
+			return publicationError{execution.PublishConflict, errors.New("GitHub returned a commit that does not advance the task branch")}
+		}
+		return g.awaitCommit(ctx, repo, token, commit, prepared.resultTree, parentCommit)
 	}); err != nil {
 		return Result{}, err
 	}
@@ -244,78 +254,15 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		PatchSHA256:  r.PatchSHA256,
 		UpdateRef:    isUpdate,
 	}
-	confirmed := rec
-	confirmed.LastPublishedCommit = commit
-	confirmed.PublishedCommits = append(slices.Clone(rec.PublishedCommits), commit)
-	draftIntent := *rec.PendingIntent
-	draftIntent.Phase = IntentDraftPR
-	confirmed.PendingIntent = &draftIntent
-	if _, err := marshalTaskRecord(confirmed); err != nil {
+	if _, err := marshalTaskRecord(rec.withConfirmedRef()); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
 	if err := taskLock.save(rec); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
 
-	// Re-verify repository identity, default-branch guard, and existing draft PR right before writing the ref.
-	var meta repoMetadata
-	if err := githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
-		var err error
-		meta, err = verifyRepo()
-		return err
-	}); err != nil {
-		return Result{}, err
-	}
-	if isUpdate {
-		if err := g.verifyExistingDraftPR(ctx, repo, token, a, rec.LastPublishedCommit, rec.PullRequest); err != nil {
-			return Result{}, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
-		}
-	}
-
-	ref := "refs/heads/" + a.PublishBranch
-	var result Result
-	if err := githubCheck(ctx, execution.Branch, execution.BranchFailed, func() error {
-		if a.PublishBranch != publishBranchPrefix+a.TaskID || a.PublishBranch == a.TargetBranch || a.PublishBranch == meta.DefaultBranch {
-			return errors.New("refusing to write to the repository default branch or task target branch")
-		}
-		if !isUpdate {
-			var created gitRef
-			if err := g.call(ctx, http.MethodPost, repo+"/git/refs", token, http.StatusCreated,
-				map[string]string{"ref": ref, "sha": commit}, &created); err != nil {
-				return err
-			}
-			if !created.matches(ref, commit) {
-				return errors.New("GitHub returned an unexpected branch after creation")
-			}
-		} else {
-			if err := g.checkRemoteBranchPrecondition(ctx, repo, token, a.PublishBranch, rec.LastPublishedCommit); err != nil {
-				return err
-			}
-			var updated gitRef
-			if err := g.call(ctx, http.MethodPatch, repo+"/git/refs/heads/"+a.PublishBranch, token, http.StatusOK,
-				map[string]any{"sha": commit, "force": false}, &updated); err != nil {
-				return err
-			}
-			if !updated.matches(ref, commit) {
-				return errors.New("GitHub returned an unexpected branch after update")
-			}
-		}
-		var published gitRef
-		if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+a.PublishBranch, token, http.StatusOK, nil, &published); err != nil {
-			return err
-		}
-		if !published.matches(ref, commit) {
-			return errors.New("task branch changed unexpectedly after update")
-		}
-		result.Branch = a.PublishBranch
-		result.Commit = commit
-		rec = confirmed
-		return taskLock.save(rec)
-	}); err != nil {
-		return result, err
-	}
-
-	return g.finalizeDraftPR(ctx, repo, token, &rec, taskLock, verifyRepo, result)
+	result, _, err := g.reconcilePending(ctx, repo, token, &rec, taskLock, verifyRepo, true)
+	return result, err
 }
 
 func (g githubAPI) resolveDefaultBranch(ctx context.Context, r Request) (_ string, err error) {
@@ -440,127 +387,120 @@ func (g githubAPI) authenticate(ctx context.Context, r Request, repository strin
 	return token, revoke, nil
 }
 
+// reconcilePending uses the same verification and receipt path after a live ref
+// write and when resuming an interrupted invocation. A live write is never
+// replayed just because a read cannot yet see it.
 func (g githubAPI) reconcilePending(
 	ctx context.Context,
 	repo, token string,
 	rec *TaskRecord,
 	taskLock *taskRecordLock,
-	verifyRepo func() (repoMetadata, error),
+	verifyRepo func() error,
+	writeRef bool,
 ) (Result, bool, error) {
-	intent := rec.PendingIntent
+	intent := *rec.PendingIntent
 	a := rec.Assignment
-	ref := "refs/heads/" + a.PublishBranch
-	res := Result{
-		Commit:      rec.LastPublishedCommit,
-		PullRequest: rec.PullRequest,
-	}
+	var result Result
 	if rec.LastPublishedCommit != "" {
-		res.Branch = a.PublishBranch
+		result = Result{Branch: a.PublishBranch, Commit: rec.LastPublishedCommit, PullRequest: rec.PullRequest}
 	}
 
-	var remoteRef gitRef
-	err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+a.PublishBranch, token, http.StatusOK, nil, &remoteRef)
-	var status githubStatus
-	notFound := errors.As(err, &status) && status.code == http.StatusNotFound
-
-	switch intent.Phase {
-	case IntentRefWrite:
-		if !intent.UpdateRef && notFound {
-			// Initial branch creation never took effect on GitHub; safe to clear intent.
-			rec.PendingIntent = nil
-			if err := taskLock.save(*rec); err != nil {
-				return res, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
-			}
-			return res, false, nil
+	var mutationErr error
+	if writeRef {
+		if err := githubCheck(ctx, execution.Base, execution.BaseFailed, verifyRepo); err != nil {
+			return result, false, err
 		}
-		if err != nil {
-			return res, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+		if intent.UpdateRef {
+			if err := g.verifyExistingDraftPR(ctx, repo, token, a, intent.ParentCommit, rec.PullRequest); err != nil {
+				return result, false, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
+			}
+			if err := g.checkRemoteBranchPrecondition(ctx, repo, token, a.PublishBranch, intent.ParentCommit); err != nil {
+				return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+			}
 		}
-		if intent.UpdateRef && remoteRef.matches(ref, intent.ParentCommit) {
-			// Fast-forward update never took effect on GitHub; safe to clear intent.
-			rec.PendingIntent = nil
-			if err := taskLock.save(*rec); err != nil {
-				return res, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
-			}
-			return res, false, nil
-		}
-		if !remoteRef.matches(ref, intent.CommitSHA) {
-			return res, false, githubFinish(ctx, execution.Branch, execution.BranchFailed,
-				errors.New("remote task branch does not match trusted publishing intent; refusing to adopt unknown commits"))
-		}
-		// Remote branch matches our exact recorded commit SHA; verify commit contents and ancestry before adopting.
-		if err := githubCheck(ctx, execution.Branch, execution.BranchFailed, func() error {
-			if err := g.verifyCommit(ctx, repo, token, intent.CommitSHA, intent.TreeSHA, intent.ParentCommit); err != nil {
-				return err
-			}
-			candidateChain := append(slices.Clone(rec.PublishedCommits), intent.CommitSHA)
-			if err := g.verifyAncestry(ctx, repo, token, a.StartCommit, candidateChain); err != nil {
-				return err
-			}
-			rec.LastPublishedCommit = intent.CommitSHA
-			rec.PublishedCommits = candidateChain
-			rec.PendingIntent = &PublishIntent{
-				Phase:        IntentDraftPR,
-				ParentCommit: intent.ParentCommit,
-				TreeSHA:      intent.TreeSHA,
-				CommitSHA:    intent.CommitSHA,
-				PatchSHA256:  intent.PatchSHA256,
-				UpdateRef:    intent.UpdateRef,
-			}
-			return taskLock.save(*rec)
-		}); err != nil {
-			return res, false, err
-		}
-		res.Branch = a.PublishBranch
-		res.Commit = intent.CommitSHA
-		// Fall through to IntentDraftPR reconciliation.
-
-	case IntentDraftPR:
-		if err := githubCheck(ctx, execution.Branch, execution.BranchFailed, func() error {
-			if err != nil {
-				return err
-			}
-			if !remoteRef.matches(ref, intent.CommitSHA) {
-				return errors.New("remote task branch was modified externally during draft PR reconciliation")
-			}
-			return nil
-		}); err != nil {
-			return res, false, err
-		}
-		res.Branch = a.PublishBranch
-		res.Commit = intent.CommitSHA
-
-	default:
-		return res, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, errors.New("unknown pending publishing intent phase"))
 	}
+	if err := execution.Mark(ctx, execution.Branch, execution.Started); err != nil {
+		return result, false, err
+	}
+	if writeRef {
+		mutationErr = g.writeTaskRef(ctx, repo, token, a, intent)
+		if mutationErr != nil {
+			if !canReconcileMutation(ctx, mutationErr) {
+				return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, mutationErr)
+			}
+			execution.Detail(ctx, "Reconciling GitHub ref mutation", mutationErr.Error())
+		}
+	}
+	if err := g.awaitTaskRef(ctx, repo, token, a, intent); err != nil {
+		if !writeRef && intent.Phase == IntentRefWrite && errors.Is(err, errRefUnchanged) && ctx.Err() == nil {
+			// An explicit resume can clear an unapplied ref intent after checking
+			// for propagation. A write attempted here must keep its intent.
+			rec.PendingIntent = nil
+			if err := taskLock.save(*rec); err != nil {
+				return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+			}
+			return result, false, nil
+		}
+		return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, errors.Join(err, mutationErr))
+	}
+	if !writeRef {
+		// The earlier history was checked against the starting commit. Verify
+		// the exact pending tip to complete the chain and check its tree.
+		if err := g.awaitCommit(ctx, repo, token, intent.CommitSHA, intent.TreeSHA, intent.ParentCommit); err != nil {
+			return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+		}
+	}
+	if intent.Phase == IntentRefWrite {
+		*rec = rec.withConfirmedRef()
+		if err := taskLock.save(*rec); err != nil {
+			return result, false, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+		}
+	}
+	result.Branch, result.Commit = a.PublishBranch, intent.CommitSHA
+	if err := execution.Mark(ctx, execution.Branch, execution.Passed); err != nil {
+		return result, false, err
+	}
+	result, err := g.finalizeDraftPR(ctx, repo, token, rec, taskLock, verifyRepo, result, !writeRef)
+	return result, err == nil, err
+}
 
-	// Reconcile draft PR state for the verified committed branch tip.
-	if rec.PullRequest == 0 {
-		if err := githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
-			_, err := verifyRepo()
+func (g githubAPI) writeTaskRef(ctx context.Context, repo, token string, a TaskAssignment, intent PublishIntent) error {
+	ref := "refs/heads/" + a.PublishBranch
+	method, path, expected := http.MethodPost, repo+"/git/refs", http.StatusCreated
+	body := map[string]any{"ref": ref, "sha": intent.CommitSHA}
+	if intent.UpdateRef {
+		method, path, expected = http.MethodPatch, repo+"/git/refs/heads/"+a.PublishBranch, http.StatusOK
+		body = map[string]any{"sha": intent.CommitSHA, "force": false}
+	}
+	var ack gitRef
+	if err := g.call(ctx, method, path, token, expected, body, &ack); err != nil {
+		return publicationError{execution.RefWriteFailed, err}
+	}
+	if !ack.matches(ref, intent.CommitSHA) {
+		return publicationError{execution.PublishConflict, fmt.Errorf("GitHub %s %s acknowledged an unexpected ref or commit", method, path)}
+	}
+	return nil
+}
+
+func (g githubAPI) awaitTaskRef(ctx context.Context, repo, token string, a TaskAssignment, intent PublishIntent) error {
+	path := repo + "/git/ref/heads/" + a.PublishBranch
+	ref := "refs/heads/" + a.PublishBranch
+	return awaitPublication(ctx, "verify task ref GET "+path, func(ctx context.Context) error {
+		var remote gitRef
+		if err := g.call(ctx, http.MethodGet, path, token, http.StatusOK, nil, &remote); err != nil {
+			if !intent.UpdateRef && hasStatus(err, http.StatusNotFound) {
+				return fmt.Errorf("%w: %w", errRefUnchanged, err)
+			}
 			return err
-		}); err != nil {
-			return res, false, err
 		}
-		existingPR, found, findErr := g.findExistingDraftPR(ctx, repo, token, a, intent.CommitSHA)
-		if findErr != nil {
-			return res, false, githubFinish(ctx, execution.Draft, execution.DraftFailed, findErr)
+		if remote.matches(ref, intent.CommitSHA) {
+			return nil
 		}
-		if found {
-			if err := execution.Mark(ctx, execution.Draft, execution.Started); err != nil {
-				return res, false, err
-			}
-			rec.PullRequest = existingPR
-			rec.PendingIntent = nil
-			if err := taskLock.save(*rec); err != nil {
-				return res, false, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
-			}
-			res.PullRequest = existingPR
-			return res, true, execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: existingPR})
+		if intent.UpdateRef && remote.matches(ref, intent.ParentCommit) {
+			return errRefUnchanged
 		}
-	}
-	finalRes, finalErr := g.finalizeDraftPR(ctx, repo, token, rec, taskLock, verifyRepo, res)
-	return finalRes, finalErr == nil, finalErr
+		return publicationError{execution.PublishConflict, errors.New("remote task branch does not match trusted publishing intent; refusing to adopt unknown commits")}
+	})
 }
 
 func (g githubAPI) verifyCleanState(ctx context.Context, repo, token string, rec TaskRecord) (Result, error) {
@@ -588,49 +528,59 @@ func (g githubAPI) finalizeDraftPR(
 	repo, token string,
 	rec *TaskRecord,
 	taskLock *taskRecordLock,
-	verifyRepo func() (repoMetadata, error),
+	verifyRepo func() error,
 	result Result,
+	resume bool,
 ) (Result, error) {
 	a := rec.Assignment
-	commit := rec.LastPublishedCommit
-	if err := githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
-		_, err := verifyRepo()
-		return err
-	}); err != nil {
-		return result, err
-	}
-	var published gitRef
-	if err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+a.PublishBranch, token, http.StatusOK, nil, &published); err != nil {
-		return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
-	}
-	if !published.matches("refs/heads/"+a.PublishBranch, commit) {
-		return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, errors.New("task branch changed before pull request verification"))
-	}
+	intent := *rec.PendingIntent
+	commit := intent.CommitSHA
 	if err := execution.Mark(ctx, execution.Draft, execution.Started); err != nil {
 		return result, err
 	}
-	var prNumber int64
-	if rec.PullRequest == 0 {
-		body := map[string]any{
-			"title": "Basecamp job " + a.TaskID,
-			"body":  "Patch validated against `" + a.StartCommit + "`. Review the changes before merging.",
-			"head":  a.PublishBranch,
-			"base":  a.TargetBranch,
-			"draft": true,
-		}
-		var pr pullRequestResponse
-		if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, http.StatusCreated, body, &pr); err != nil {
+	prNumber := rec.PullRequest
+	if prNumber == 0 && resume {
+		number, err := g.awaitDraftPR(ctx, repo, token, a, commit)
+		// An explicit resume can proceed after the list confirms no PR.
+		if err != nil && !errors.Is(err, errDraftNotVisible) {
 			return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
 		}
-		if !pr.matchesDraft(a, commit, 0) {
-			return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, errors.New("GitHub returned an unexpected draft pull request"))
+		prNumber = number
+	}
+	if err := githubCheck(ctx, execution.Base, execution.BaseFailed, verifyRepo); err != nil {
+		return result, err
+	}
+	if err := g.awaitTaskRef(ctx, repo, token, a, intent); err != nil {
+		return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+	}
+	var err error
+	switch {
+	case rec.PullRequest > 0:
+		err = awaitPublication(ctx, fmt.Sprintf("verify draft GET %s/pulls/%d", repo, prNumber), func(ctx context.Context) error {
+			pr, err := g.getDraftPR(ctx, repo, token, prNumber)
+			if err != nil || pr.matchesDraft(a, commit, prNumber) {
+				return err
+			}
+			if pr.matchesDraft(a, intent.ParentCommit, prNumber) {
+				return errDraftNotVisible
+			}
+			return publicationError{execution.PublishConflict, errors.New("existing draft pull request does not match trusted task state")}
+		})
+	case prNumber == 0:
+		prNumber, err = g.createDraftPR(ctx, repo, token, a, commit)
+		if canReconcileMutation(ctx, err) {
+			mutationErr := err
+			execution.Detail(ctx, "Reconciling GitHub draft creation", mutationErr.Error())
+			prNumber, err = g.awaitDraftPR(ctx, repo, token, a, commit)
+			if err != nil {
+				err = errors.Join(err, mutationErr)
+			} else if err := g.awaitTaskRef(ctx, repo, token, a, intent); err != nil {
+				return result, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
+			}
 		}
-		prNumber = pr.Number
-	} else {
-		if err := g.verifyExistingDraftPR(ctx, repo, token, a, commit, rec.PullRequest); err != nil {
-			return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
-		}
-		prNumber = rec.PullRequest
+	}
+	if err != nil {
+		return result, githubFinish(ctx, execution.Draft, execution.DraftFailed, err)
 	}
 	rec.PullRequest = prNumber
 	rec.PendingIntent = nil
@@ -639,6 +589,24 @@ func (g githubAPI) finalizeDraftPR(
 	}
 	result.PullRequest = prNumber
 	return result, execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: prNumber})
+}
+
+func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string) (int64, error) {
+	body := map[string]any{
+		"title": "Basecamp job " + a.TaskID,
+		"body":  "Patch validated against `" + a.StartCommit + "`. Review the changes before merging.",
+		"head":  a.PublishBranch,
+		"base":  a.TargetBranch,
+		"draft": true,
+	}
+	var pr pullRequestResponse
+	if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, http.StatusCreated, body, &pr); err != nil {
+		return 0, publicationError{execution.DraftWriteFailed, err}
+	}
+	if !pr.matchesDraft(a, commit, 0) {
+		return 0, publicationError{execution.PublishConflict, errors.New("GitHub POST /pulls acknowledged an unexpected draft pull request")}
+	}
+	return pr.Number, nil
 }
 
 type pullRequestRepo struct {
@@ -685,33 +653,122 @@ func (pr pullRequestResponse) matchesDraft(a TaskAssignment, commit string, want
 }
 
 func (g githubAPI) verifyExistingDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string, number int64) error {
-	var pr pullRequestResponse
-	if err := g.call(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", repo, number), token, http.StatusOK, nil, &pr); err != nil {
-		return err
+	pr, err := g.getDraftPR(ctx, repo, token, number)
+	if err != nil {
+		return publicationError{execution.PublishVerifyFailed, err}
 	}
 	if !pr.matchesDraft(a, commit, number) {
-		return errors.New("existing draft pull request does not match trusted task state")
+		return publicationError{execution.PublishConflict, fmt.Errorf("GitHub GET %s/pulls/%d did not match the trusted draft", repo, number)}
 	}
 	return nil
 }
 
-func (g githubAPI) findExistingDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string) (int64, bool, error) {
+func (g githubAPI) getDraftPR(ctx context.Context, repo, token string, number int64) (pullRequestResponse, error) {
+	var pr pullRequestResponse
+	err := g.call(ctx, http.MethodGet, fmt.Sprintf("%s/pulls/%d", repo, number), token, http.StatusOK, nil, &pr)
+	return pr, err
+}
+
+func (g githubAPI) awaitDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string) (int64, error) {
 	owner, _, _ := strings.Cut(a.Repository, "/")
 	query := url.Values{}
 	query.Set("state", "all")
 	query.Set("head", owner+":"+a.PublishBranch)
 	query.Set("per_page", "10")
-	var prs []pullRequestResponse
-	if err := g.call(ctx, http.MethodGet, repo+"/pulls?"+query.Encode(), token, http.StatusOK, nil, &prs); err != nil {
-		return 0, false, err
+	var number int64
+	err := awaitPublication(ctx, "find assigned draft GET "+repo+"/pulls", func(ctx context.Context) error {
+		var prs []pullRequestResponse
+		if err := g.call(ctx, http.MethodGet, repo+"/pulls?"+query.Encode(), token, http.StatusOK, nil, &prs); err != nil {
+			return err
+		}
+		if len(prs) == 0 {
+			return errDraftNotVisible
+		}
+		if len(prs) != 1 || !prs[0].matchesDraft(a, commit, 0) {
+			return publicationError{execution.PublishConflict, errors.New("unexpected existing pull request state during reconciliation")}
+		}
+		number = prs[0].Number
+		return nil
+	})
+	return number, err
+}
+
+type publicationError struct {
+	reason execution.Reason
+	error
+}
+
+func (e publicationError) Unwrap() error { return e.error }
+
+var (
+	errRefUnchanged    = errors.New("task ref still appears unchanged")
+	errDraftNotVisible = errors.New("expected draft is not visible")
+)
+
+func hasStatus(err error, code int) bool {
+	var status githubStatus
+	return errors.As(err, &status) && status.code == code
+}
+
+func transientGitHubError(err error) bool {
+	var status githubStatus
+	if errors.As(err, &status) {
+		switch status.code {
+		case 408, 500, 502, 503, 504:
+			return true
+		}
 	}
-	if len(prs) == 0 {
-		return 0, false, nil
+	var uncertain githubUncertain
+	return errors.As(err, &uncertain)
+}
+
+func canReconcileMutation(ctx context.Context, err error) bool {
+	// 409/422 can mean the ref or draft already exists. Look only for the
+	// exact intended result; never retry the write on the strength of a 404.
+	return ctx.Err() == nil && (transientGitHubError(err) ||
+		hasStatus(err, http.StatusNotFound) || hasStatus(err, http.StatusConflict) || hasStatus(err, http.StatusUnprocessableEntity))
+}
+
+// awaitPublication only polls reads of the recorded write's result. Give
+// ordinary reads their normal RPC deadline, then allow four short backoffs
+// for propagation, with at most five more seconds occupying the publisher.
+func awaitPublication(ctx context.Context, operation string, read func(context.Context) error) error {
+	err := read(ctx)
+	poll, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for delay := 100 * time.Millisecond; ; delay *= 2 {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if poll.Err() != nil {
+			return publicationError{execution.PublishVerifyFailed, fmt.Errorf("%s: read recovery window expired", operation)}
+		}
+		if err == nil {
+			return nil
+		}
+		notVisible := hasStatus(err, http.StatusNotFound) || errors.Is(err, errRefUnchanged) || errors.Is(err, errDraftNotVisible)
+		if !notVisible && !transientGitHubError(err) {
+			var failure publicationError
+			if errors.As(err, &failure) {
+				return publicationError{failure.reason, fmt.Errorf("%s: %w", operation, err)}
+			}
+			return publicationError{execution.PublishVerifyFailed, fmt.Errorf("%s: %w", operation, err)}
+		}
+		if delay > 800*time.Millisecond {
+			if notVisible {
+				return publicationError{execution.PublishNotVisible, fmt.Errorf("%s: could not confirm remote visibility: %w", operation, err)}
+			}
+			return publicationError{execution.PublishVerifyFailed, fmt.Errorf("%s: verification reads kept failing: %w", operation, err)}
+		}
+		execution.Detail(ctx, operation, fmt.Sprintf("retrying read after %v: %v", delay, err))
+		timer := time.NewTimer(delay)
+		select {
+		case <-poll.Done():
+			timer.Stop()
+		case <-timer.C:
+			err = read(poll)
+		}
 	}
-	if len(prs) != 1 || !prs[0].matchesDraft(a, commit, 0) {
-		return 0, false, errors.New("unexpected existing pull request state during reconciliation")
-	}
-	return prs[0].Number, true, nil
 }
 
 func githubCheck(ctx context.Context, stage execution.Stage, reason execution.Reason, fn func() error) error {
@@ -725,7 +782,13 @@ func githubFinish(ctx context.Context, stage execution.Stage, reason execution.R
 	if err == nil {
 		return execution.Mark(ctx, stage, execution.Passed)
 	}
+	execution.Detail(ctx, "GitHub "+string(stage), err.Error())
+	var failure publicationError
 	e := execution.Failure(stage, reason, err)
+	if (stage == execution.Commit || stage == execution.Branch || stage == execution.Draft) &&
+		ctx.Err() == nil && errors.As(err, &failure) {
+		e.Reason = failure.reason
+	}
 	if stage == execution.TokenCleanup {
 		// Keep the cleanup phase visible even when its independent deadline expires.
 		e.Reason = reason
@@ -775,20 +838,26 @@ func (g githubAPI) targetBranchHead(ctx context.Context, repo, token, targetBran
 	return head.Object.SHA, nil
 }
 
+func (g githubAPI) awaitCommit(ctx context.Context, repo, token, sha, tree, parent string) error {
+	return awaitPublication(ctx, "verify commit GET "+repo+"/git/commits/"+sha, func(ctx context.Context) error {
+		return g.verifyCommit(ctx, repo, token, sha, tree, parent)
+	})
+}
+
 func (g githubAPI) verifyCommit(ctx context.Context, repo, token, sha, wantTree, wantParent string) error {
 	var commit gitCommit
 	if err := g.call(ctx, http.MethodGet, repo+"/git/commits/"+sha, token, http.StatusOK, nil, &commit); err != nil {
 		return err
 	}
 	if commit.SHA != sha {
-		return errors.New("GitHub returned a mismatched commit hash")
+		return publicationError{execution.PublishConflict, errors.New("GitHub returned a mismatched commit hash")}
 	}
 	if wantTree != "" && commit.Tree.SHA != wantTree {
-		return errors.New("local commit tree does not match the GitHub commit")
+		return publicationError{execution.PublishConflict, errors.New("local commit tree does not match the GitHub commit")}
 	}
 	if wantParent != "" {
 		if len(commit.Parents) != 1 || commit.Parents[0].SHA != wantParent {
-			return errors.New("GitHub commit parent does not match trusted task history")
+			return publicationError{execution.PublishConflict, errors.New("GitHub commit parent does not match trusted task history")}
 		}
 	}
 	return nil
@@ -810,25 +879,16 @@ func (g githubAPI) verifyAncestry(ctx context.Context, repo, token, startCommit 
 
 func (g githubAPI) checkRemoteBranchPrecondition(ctx context.Context, repo, token, branch, expectedSHA string) error {
 	var existing gitRef
-	err := g.call(ctx, http.MethodGet, repo+"/git/ref/heads/"+branch, token, http.StatusOK, nil, &existing)
-	var status githubStatus
-	if expectedSHA == "" {
-		if err == nil {
-			return errors.New("the task publishing branch already exists unexpectedly")
-		}
-		if !errors.As(err, &status) || status.code != http.StatusNotFound {
-			return err
-		}
+	path := repo + "/git/ref/heads/" + branch
+	err := g.call(ctx, http.MethodGet, path, token, http.StatusOK, nil, &existing)
+	if expectedSHA == "" && hasStatus(err, http.StatusNotFound) {
 		return nil
 	}
 	if err != nil {
-		if errors.As(err, &status) && status.code == http.StatusNotFound {
-			return errors.New("the task publishing branch is missing on GitHub")
-		}
-		return err
+		return publicationError{execution.PublishVerifyFailed, fmt.Errorf("verify task branch before publishing: %w", err)}
 	}
-	if !existing.matches("refs/heads/"+branch, expectedSHA) {
-		return errors.New("the task publishing branch was modified externally")
+	if expectedSHA == "" || !existing.matches("refs/heads/"+branch, expectedSHA) {
+		return publicationError{execution.PublishConflict, fmt.Errorf("GitHub GET %s found an unexpected task branch or commit", path)}
 	}
 	return nil
 }
@@ -837,10 +897,10 @@ func (g githubAPI) createCommit(ctx context.Context, repo, token, taskID, parent
 	var tree treeAck
 	if err := g.call(ctx, http.MethodPost, repo+"/git/trees", token, http.StatusCreated,
 		p.tree, &tree); err != nil {
-		return "", err
+		return "", publicationError{execution.TreeWriteFailed, fmt.Errorf("create GitHub tree: %w", err)}
 	}
 	if tree.SHA != p.resultTree {
-		return "", errors.New("GitHub created a tree that differs from the verified patch")
+		return "", publicationError{execution.PublishConflict, errors.New("GitHub POST /git/trees acknowledged a tree that differs from the verified patch")}
 	}
 	var commit gitCommit
 	if err := g.call(ctx, http.MethodPost, repo+"/git/commits", token, http.StatusCreated, map[string]any{
@@ -848,11 +908,11 @@ func (g githubAPI) createCommit(ctx context.Context, repo, token, taskID, parent
 		"tree":    tree.SHA,
 		"parents": []string{parent},
 	}, &commit); err != nil {
-		return "", err
+		return "", publicationError{execution.CommitWriteFailed, err}
 	}
 	if gitinput.ObjectFormat(commit.SHA) != "sha1" || commit.Tree.SHA != tree.SHA ||
 		len(commit.Parents) != 1 || commit.Parents[0].SHA != parent {
-		return "", fmt.Errorf("GitHub returned an unexpected commit for job %s", taskID)
+		return "", publicationError{execution.PublishConflict, fmt.Errorf("GitHub POST /git/commits acknowledged an unexpected commit for job %s", taskID)}
 	}
 	return commit.SHA, nil
 }

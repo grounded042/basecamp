@@ -98,6 +98,13 @@ const (
 	CommitFailed              Reason = "github_commit_preparation_failed"
 	BranchFailed              Reason = "reconcile_job_branch_before_retrying"
 	DraftFailed               Reason = "reconcile_draft_before_retrying"
+	TreeWriteFailed           Reason = "github_tree_creation_failed"
+	CommitWriteFailed         Reason = "github_commit_creation_failed"
+	RefWriteFailed            Reason = "github_ref_mutation_failed"
+	DraftWriteFailed          Reason = "github_draft_creation_failed"
+	PublishVerifyFailed       Reason = "github_publication_verification_failed"
+	PublishNotVisible         Reason = "github_publication_visibility_unconfirmed"
+	PublishConflict           Reason = "github_publication_state_conflict"
 	PolicyExpired             Reason = "standing_authorization_expired"
 	TaskDurationLimit         Reason = "owner_task_duration_limit_reached"
 	TimedOut                  Reason = "deadline_exceeded"
@@ -142,7 +149,9 @@ var stageReasons = map[Stage][]Reason{
 	Export: {ExportFailed}, WorkerCleanup: {CleanupFailed}, AgentCleanup: {CleanupFailed},
 	Patch: {PatchRejected}, DraftCleanup: {CleanupFailed}, Publisher: {PublisherUnavailable}, PublisherPatch: {PatchRejected},
 	AppSigning: {SigningFailed}, AppScope: {ScopeFailed}, legacyProtection: {legacyProtectionFailed}, Base: {BaseFailed, legacyBaseFailed},
-	Commit: {CommitFailed}, Branch: {BranchFailed}, Draft: {DraftFailed},
+	Commit:         {CommitFailed, TreeWriteFailed, CommitWriteFailed, PublishVerifyFailed, PublishNotVisible, PublishConflict},
+	Branch:         {BranchFailed, RefWriteFailed, PublishVerifyFailed, PublishNotVisible, PublishConflict},
+	Draft:          {DraftFailed, DraftWriteFailed, PublishVerifyFailed, PublishNotVisible, PublishConflict},
 	TokenCleanup:   {CleanupFailed, TokenRevocationFailed, TokenVerificationFailed},
 	SIWCRevocation: {CleanupFailed},
 }

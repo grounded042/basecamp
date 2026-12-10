@@ -325,14 +325,14 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 						tree = newCommit
 					}
 					return jsonReply(200, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q}}`, base, tree)), nil
+				case "GET " + repo + "/git/commits/" + newCommit:
+					return jsonReply(200, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q},"parents":[{"sha":%q}]}`, newCommit, prepared.resultTree, base)), nil
 				case "GET " + repo + "/git/ref/heads/" + branch:
 					if branchCreated {
 						sha := newCommit
-						if tc.name == "job branch changed after ref" && len(writes) == 3 {
+						if tc.name == "branch collision" || (tc.name == "job branch changed after ref" && repoReads >= 3) {
 							// First GET right after POST returns newCommit, second GET right before PR returns base.
-							if repoReads >= 3 {
-								sha = base
-							}
+							sha = base
 						}
 						return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, sha)), nil
 					}
@@ -360,10 +360,10 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "POST " + repo + "/git/refs":
 					writes = append(writes, "refs")
 					jsonFixture(t, req, map[string]string{"ref": "refs/heads/" + branch, "sha": newCommit})
+					branchCreated = true
 					if tc.name == "branch collision" {
 						return jsonReply(422, `{}`), nil
 					}
-					branchCreated = true
 					return jsonReply(201, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, branch, newCommit)), nil
 				case "POST " + repo + "/pulls":
 					writes = append(writes, "pulls")
@@ -389,6 +389,11 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					}
 					return jsonReply(201, fmt.Sprintf(`{"number":9,"state":"open","draft":%t,"head":{"ref":%q,"sha":%q,"repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":%q,"sha":%q,"repo":{"id":7,"full_name":"owner/repo"}}}`,
 						respDraft, branch, newCommit, respBaseRef, baseSHA)), nil
+				case "GET " + repo + "/pulls":
+					if tc.name != "PR failed" {
+						t.Fatal("unexpected draft lookup")
+					}
+					return jsonReply(200, `[]`), nil
 				case "DELETE /installation/token":
 					revoke++
 					if tc.name == "token revocation failed" {
@@ -454,7 +459,7 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 					t.Fatalf("unexpected base refusal: %v", events)
 				}
 			case "PR failed":
-				if failure.Stage != execution.Draft || failure.HTTPStatus != 422 {
+				if failure.Stage != execution.Draft || failure.Reason != execution.PublishNotVisible || failure.HTTPStatus != 422 {
 					t.Fatalf("missing publish failure evidence: %v", events)
 				}
 				rec, loadErr := LoadTaskRecord(recordPath)
@@ -650,6 +655,8 @@ func TestTaskAssignmentImmutabilityAndOverrideRejection(t *testing.T) {
 			return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/main","object":{"type":"commit","sha":%q}}`, base)), nil
 		case "GET /repos/owner/repo/git/commits/" + base:
 			return jsonReply(200, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q}}`, base, injPrepared.baseTree)), nil
+		case "GET /repos/owner/repo/git/commits/" + c1:
+			return jsonReply(200, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q},"parents":[{"sha":%q}]}`, c1, injPrepared.resultTree, base)), nil
 		case "GET /repos/owner/repo/git/ref/heads/basecamp/task-1":
 			if gotRef != "" {
 				return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/basecamp/task-1","object":{"type":"commit","sha":%q}}`, c1)), nil
@@ -1235,6 +1242,106 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		return recPath, st, st.newAPI(t, key)
 	}
 
+	for _, tc := range []struct {
+		name   string
+		reason execution.Reason
+		stage  execution.Stage
+	}{
+		{name: "visibility"},
+		{name: "canceled", reason: execution.Canceled, stage: execution.Branch},
+		{name: "read-refused", reason: execution.PublishVerifyFailed, stage: execution.Branch},
+		{name: "wrong-tree", reason: execution.PublishConflict, stage: execution.Commit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recPath, st, api := newFixture(t, tc.name)
+			branch := "basecamp/" + tc.name
+			const repo = "/repos/owner/repo"
+			transport := api.client.Transport
+			var commitProbes, refProbes, cleanupChecks int
+			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + repo + "/git/commits/" + c1:
+					commitProbes++
+					if tc.name == "wrong-tree" {
+						return jsonReply(200, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q},"parents":[{"sha":%q}]}`, c1, trees["b0"], b0)), nil
+					}
+					if tc.name == "visibility" && commitProbes == 1 {
+						return jsonReply(404, `{}`), nil
+					}
+				case "GET " + repo + "/git/ref/heads/" + branch:
+					if st.refCreates != 0 {
+						refProbes++
+						if refProbes == 1 {
+							if tc.name == "read-refused" {
+								return jsonReply(403, `{}`), nil
+							}
+							return jsonReply(404, `{}`), nil
+						}
+					}
+				case "GET /installation/repositories":
+					if st.nextToken > 0 && len(st.activeTokens) == 0 {
+						cleanupChecks++
+					}
+				}
+				return transport.RoundTrip(req)
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = execution.WithDiagnostics(ctx, nil, func(detail string) {
+				if tc.name == "canceled" && strings.Contains(detail, "verify task ref GET") && strings.Contains(detail, "retrying read") {
+					cancel()
+				}
+			})
+			var failure execution.Event
+			ctx = execution.WithObserver(ctx, func(e execution.Event) error {
+				if e.Outcome == execution.Failed {
+					failure = e
+				}
+				return nil
+			})
+			res, err := api.publish(ctx, git, Request{
+				Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+				AppID: 5, InstallationID: 6, KeyDir: keyDir,
+			})
+			rec, loadErr := LoadTaskRecord(recPath)
+			if loadErr != nil || len(st.activeTokens) != 0 || cleanupChecks != 1 || st.commitCreates != 1 {
+				t.Fatalf("unexpected record or token/commit accounting: rec=%+v loadErr=%v cleanupChecks=%d commits=%d", rec, loadErr, cleanupChecks, st.commitCreates)
+			}
+			if tc.reason == "" {
+				if err != nil || res != (Result{branch, c1, 1}) || failure != (execution.Event{}) ||
+					rec.PendingIntent != nil || rec.PullRequest != 1 || st.refCreates != 1 || st.prCreates != 1 ||
+					commitProbes < 2 || refProbes < 2 {
+					t.Fatalf("publication did not recover: res=%+v err=%v failure=%v commitReads=%d refReads=%d", res, err, failure, commitProbes, refProbes)
+				}
+				return
+			}
+			if err == nil || failure.Stage != tc.stage || failure.Reason != tc.reason || st.prCreates != 0 {
+				t.Fatalf("unexpected publication failure: res=%+v failure=%v err=%v", res, failure, err)
+			}
+			if tc.stage == execution.Commit {
+				if rec.PendingIntent != nil || st.refCreates != 0 {
+					t.Fatal("incorrect commit was published")
+				}
+				return
+			}
+			if rec.PendingIntent == nil || rec.PendingIntent.Phase != IntentRefWrite || rec.PendingIntent.CommitSHA != c1 || rec.LastPublishedCommit != "" ||
+				st.refCreates != 1 || refProbes != 1 {
+				t.Fatalf("ref intent changed after %s: rec=%+v ref reads=%d ref writes=%d", tc.name, rec, refProbes, st.refCreates)
+			}
+			if tc.name == "canceled" {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("missing cancellation: %v", err)
+				}
+				res, err = api.publish(t.Context(), git, Request{
+					TaskRecordPath: recPath, ReconcileOnly: true, AppID: 5, InstallationID: 6, KeyDir: keyDir,
+				})
+				if err != nil || res != (Result{branch, c1, 1}) || cleanupChecks != 2 || st.refCreates != 1 || st.prCreates != 1 {
+					t.Fatalf("explicit reconciliation after cancellation failed: res=%+v err=%v", res, err)
+				}
+			}
+		})
+	}
+
 	t.Run("interrupted before ref creation lands", func(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-before-ref")
 		st.onPostRef = func(_, _ string) error {
@@ -1279,28 +1386,24 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("interrupted after ref creation landed on server", func(t *testing.T) {
+	t.Run("recovers after ref creation landed on server", func(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-after-ref")
-		st.onPostRef = func(ref, sha string) error {
-			// Server creates ref, then response is dropped.
-			st.refs[strings.TrimPrefix(ref, "refs/heads/")] = sha
-			return io.ErrUnexpectedEOF
-		}
-		if _, err := api.publish(t.Context(), git, Request{
+		transport := api.client.Transport
+		api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+			response, err := transport.RoundTrip(req)
+			if err == nil && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/git/refs") {
+				response.Body.Close()
+				return jsonReply(503, `{}`), nil
+			}
+			return response, err
+		})
+		// The original call reconciles verified C1 and opens the draft PR.
+		res, err := api.publish(t.Context(), git, Request{
 			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
 			AppID: 5, InstallationID: 6, KeyDir: keyDir,
-		}); err == nil {
-			t.Fatal("expected dropped POST /git/refs response to fail")
-		}
-		st.onPostRef = nil
-
-		// Reconcile adopts verified C1 and opens the draft PR without recreating the branch or commit.
-		res, err := api.publish(t.Context(), git, Request{
-			TaskRecordPath: recPath, ReconcileOnly: true,
-			AppID: 5, InstallationID: 6, KeyDir: keyDir,
 		})
-		if err != nil || res.Branch != "basecamp/int-after-ref" || res.Commit != c1 || res.PullRequest != 1 {
-			t.Fatalf("reconcile after landed ref failed: res=%+v err=%v", res, err)
+		if err != nil || res != (Result{"basecamp/int-after-ref", c1, 1}) || st.refCreates != 1 || st.commitCreates != 1 {
+			t.Fatalf("recovery after landed ref failed: res=%+v err=%v refs=%d commits=%d", res, err, st.refCreates, st.commitCreates)
 		}
 		rec, err := LoadTaskRecord(recPath)
 		if err != nil || rec.LastPublishedCommit != c1 || rec.PullRequest != 1 || rec.PendingIntent != nil {
@@ -1308,30 +1411,52 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("interrupted after draft PR created on server", func(t *testing.T) {
+	t.Run("recovers existing draft after a lost response and an empty list", func(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-after-pr")
-		st.onPostPR = func(head, baseRef string) error {
-			// Server creates draft PR #7, then response is dropped.
-			st.mu.Lock()
-			st.prs[7] = st.newPullRequest(7, "open", true, head, st.refs[head], baseRef, st.refs[baseRef])
-			st.mu.Unlock()
-			return io.ErrUnexpectedEOF
-		}
-		if _, err := api.publish(t.Context(), git, Request{
-			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
-			AppID: 5, InstallationID: 6, KeyDir: keyDir,
-		}); err == nil {
-			t.Fatal("expected dropped POST /pulls response to fail")
-		}
-		st.onPostPR = nil
-
-		// Retrying with the exact same patch reconciles and adopts PR #7 without opening a duplicate PR.
-		res, err := api.publish(t.Context(), git, Request{
+		transport := api.client.Transport
+		var lookups int
+		api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/pulls") {
+				switch req.Method {
+				case http.MethodPost:
+					resp, err := transport.RoundTrip(req)
+					if err != nil || resp.StatusCode != http.StatusCreated {
+						t.Fatalf("fixture failed to create draft: %v", err)
+					}
+					resp.Body.Close()
+					return nil, io.ErrUnexpectedEOF
+				case http.MethodGet:
+					if req.URL.Query().Get("state") != "all" || req.URL.Query().Get("head") != "owner:basecamp/int-after-pr" {
+						t.Fatalf("unexpected draft lookup: %s", req.URL.RequestURI())
+					}
+					lookups++
+					if lookups == 1 {
+						return jsonReply(200, `[]`), nil
+					}
+				}
+			}
+			return transport.RoundTrip(req)
+		})
+		var receipt int64
+		ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+			if e.Outcome == execution.Failed {
+				t.Errorf("recovered publication emitted failure: %v", e)
+			}
+			if e.Stage == execution.Draft && e.Outcome == execution.Passed {
+				receipt = e.PullRequest
+			}
+			return nil
+		})
+		res, err := api.publish(ctx, git, Request{
 			Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
 			AppID: 5, InstallationID: 6, KeyDir: keyDir,
 		})
-		if err != nil || res.PullRequest != 7 || res.Commit != c1 || len(st.prs) != 1 {
-			t.Fatalf("reconcile did not adopt existing draft PR without duplication: res=%+v prs=%d err=%v", res, len(st.prs), err)
+		if err != nil || res != (Result{"basecamp/int-after-pr", c1, 1}) || receipt != 1 || lookups != 2 || st.prCreates != 1 {
+			t.Fatalf("draft recovery failed: res=%+v receipt=%d lookups=%d PR writes=%d err=%v", res, receipt, lookups, st.prCreates, err)
+		}
+		rec, err := LoadTaskRecord(recPath)
+		if err != nil || rec.PendingIntent != nil || rec.PullRequest != receipt || len(st.activeTokens) != 0 {
+			t.Fatalf("missing durable receipt or token cleanup: rec=%+v err=%v", rec, err)
 		}
 	})
 
@@ -1350,16 +1475,8 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 			st.prs[1] = pr
 			return io.ErrUnexpectedEOF
 		}
-		if _, err := api.publish(t.Context(), git, Request{
-			Source: source, TaskRecordPath: recPath, PatchFile: p2Path, PatchSHA256: p2Sum,
-			AppID: 5, InstallationID: 6, KeyDir: keyDir,
-		}); err == nil {
-			t.Fatal("expected dropped PATCH /git/refs response to fail")
-		}
-		st.onPatchRef = nil
-
 		res, err := api.publish(t.Context(), git, Request{
-			TaskRecordPath: recPath, ReconcileOnly: true,
+			Source: source, TaskRecordPath: recPath, PatchFile: p2Path, PatchSHA256: p2Sum,
 			AppID: 5, InstallationID: 6, KeyDir: keyDir,
 		})
 		if err != nil || res.Commit != c2 || res.PullRequest != 1 || len(st.prs) != 1 {
@@ -2303,6 +2420,8 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 				return jsonReply(200, `{"ref":"refs/heads/main","object":{"type":"commit","sha":"`+base+`"}}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/commits/"+base:
 				return jsonReply(200, `{"sha":"`+base+`","tree":{"sha":"`+prepared.baseTree+`"},"parents":[]}`), nil
+			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/commits/"+newCommit:
+				return jsonReply(200, `{"sha":"`+newCommit+`","tree":{"sha":"`+prepared.resultTree+`"},"parents":[{"sha":"`+base+`"}]}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/ref/heads/"+branch:
 				if !branchCreated {
 					return jsonReply(404, `{}`), nil
