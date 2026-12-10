@@ -1,0 +1,37 @@
+#!/bin/sh
+# Run with `sh tests/worker/check-development` in a fresh Basecamp Codex job.
+set -eu
+
+test "$(uname -s)" = Linux
+test "$(id -u)" -ne 0
+test "$(ls /sys/class/net)" = lo
+grep -q '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+
+for tool in bash git rg python3 go gofmt gcc make awk sed grep find diff patch tar curl script; do
+  command -v "$tool" || { printf 'Missing from PATH: %s\n' "$tool" >&2; exit 1; }
+done
+for tool in /bin/cat /usr/bin/git /usr/bin/false /usr/bin/id /usr/bin/printenv /usr/bin/touch /usr/bin/true; do
+  test -x "$tool" || { printf 'Missing executable: %s\n' "$tool" >&2; exit 1; }
+done
+
+git log -1 --format='%h %s'
+test "$(git rev-list --count HEAD)" = 1
+remotes=$(git remote)
+test -z "$remotes"
+status=$(git status --porcelain)
+test -z "$status"
+git diff --exit-code HEAD --
+git show HEAD:go.mod | cmp - go.mod
+rg -q '^module github\.com/grounded042/basecamp$' go.mod
+python3 -c 'import pathlib; assert pathlib.Path("go.mod").is_file()'
+
+test "$(go env GOPROXY GOTOOLCHAIN)" = "$(printf '%s\n' off local)"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+export GOCACHE="$scratch/build" GOMODCACHE="$scratch/mod"
+go version
+CGO_ENABLED=0 go build ./...
+CGO_ENABLED=1 go test -race -count=1 ./...
+CGO_ENABLED=1 go vet ./...
+status=$(git status --porcelain)
+test -z "$status"

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
@@ -36,6 +37,18 @@ func Restore(ctx context.Context, git, workspace string, source job.Source) (Rep
 		return Repo{}, err
 	}
 	if _, err := repo.Git(ctx, 4096, nil, "read-tree", "--reset", "-u", source.Tree); err != nil {
+		return Repo{}, err
+	}
+	// The transfer contains only this tree. Give Git a local HEAD without
+	// importing the original commit, its identity, or any parent objects.
+	cmd := gitinput.Command(ctx, git, workspace, "-c", "user.name=Basecamp", "-c", "user.email=worker@basecamp.invalid",
+		"commit-tree", source.Tree, "-m", "Basecamp source snapshot")
+	cmd.Env = append(cmd.Env, "GIT_AUTHOR_DATE=2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE=2000-01-01T00:00:00Z")
+	commit, err := cmd.Output()
+	if err != nil {
+		return Repo{}, fmt.Errorf("create guest Git snapshot commit: %w", err)
+	}
+	if _, err := repo.Git(ctx, 4096, nil, "update-ref", "--no-deref", "HEAD", strings.TrimSpace(string(commit))); err != nil {
 		return Repo{}, err
 	}
 

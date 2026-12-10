@@ -36,9 +36,21 @@ Synthetic checks exercised guest command and file placement, blocked reads of ho
 
 ### Where Git commits and pushes happen
 
-Today the Mac reads the tree at your local repository's committed `HEAD`. The VM reconstructs that tree in a fresh Git repository without history or remotes. A local commit made in the VM would disappear with it. Basecamp exports the final file changes relative to the original tree as an unapplied patch. Publishing is a manual step.
+The standalone job reads the tree at the local repository's committed `HEAD`; a standing job uses the pinned starting commit from its trusted assignment. The worker receives just the committed tree and its objects. It checks them out with a detached `HEAD` at one synthetic root commit so `git status`, `git log`, `git show HEAD:path`, `git diff`, and `git diff --cached` work normally. Source commits, remotes, personal Git configuration, credentials outside the tracked tree, and uncommitted changes stay outside the VM.
 
-The planned GitHub flow adds an independent verification step. A trusted publishing process would take the verified patch, create a commit on a job branch in a separate checkout, push that branch, and open a pull request for human review. GitHub permissions and any signing key belong on the trusted side. Branch protection and human approval govern merging. [Architecture](architecture.md) · [Open GitHub integration gates](roadmap.md#deferred-security-work-and-credential-gates)
+Basecamp exports a patch against the original tree, even if the worker makes local commits. The trusted standing publisher validates the patch against the real starting commit and can open a draft PR on the assigned job branch. The synthetic commit serves only as a local inspection baseline. [Publishing](github-publishing.md)
+
+## Develop Basecamp in the offline worker
+
+The Codex image uses the pinned Nixpkgs input to put Git, ripgrep, Python 3, and the same Go package as the host development shell on the worker's system PATH. Bash and the NixOS base utilities cover shell, text, filesystem and archive work. The image also supplies GCC and binutils for Go race tests, Make, curl, jq, file, and util-linux's `script` for the PTY test. A few fixed utility paths in the guest let Basecamp's self-tests exercise the same commands used by the macOS control and publishing code.
+
+Inside a fresh Basecamp job on the rebuilt image, run `sh tests/worker/check-development` through Codex from the repository root. It checks tool discovery, Git inspection, loopback-only interfaces and no new privileges, builds `./...`, runs the race suite with its normal test and fixture gates, and runs `go vet ./...`. It verifies the worker defaults `GOPROXY=off` and `GOTOOLCHAIN=local` and uses fresh temporary Go caches. Normal job Go commands use temporary caches outside the patch workspace.
+
+The Linux build and default Go test graph use the Go standard library. The requirements in `go.mod` are for Darwin: `purego` calls macOS APIs for ACLs and Tart storage, and `tmc/apple` is used by the optional macOS `keychainfixture` helpers. The Linux image therefore needs no downloaded project modules. Tests that use local HTTP, TLS, DNS or a synthetic module proxy use loopback fixtures and belong in the offline suite.
+
+Checks that need macOS ACLs, APFS, Keychain, the host sandbox or dedicated macOS accounts still need their respective Mac fixtures. Live Tart, native Codex host, research proxy/public egress, and Outpost/Rex renderer checks require their respective reviewed host tools, services or network paths. Those existing gates remain in the suite; a Linux run does not establish live acceptance for them.
+
+The standing deployment already references the Codex image from the same flake. Nix evaluation and image builds stay on the deployment side; the worker has no Nix daemon. An ordinary owner-reviewed nix-darwin rebuild installs the updated image for subsequent jobs. The tool and test check above is acceptance evidence to collect from a subsequent job; there is no separate setup step.
 
 ## Build and run
 
