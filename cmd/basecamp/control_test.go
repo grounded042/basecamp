@@ -957,7 +957,6 @@ func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
 			ResponsesInterrupted:      1,
 			Retries:                   1,
 			UsageStatus:               execution.UsageComplete,
-			ResponsesWithUsage:        3,
 			InputTokens:               i64(100000),
 			CachedInputTokens:         i64(80000),
 			UncachedInputTokens:       i64(20000),
@@ -985,12 +984,12 @@ func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
 		"duration:   2m14s",
 		"model:      gpt-6.2-sol (effort: medium)",
 		"inference:  4 dispatched, 3 completed, 0 failed, 1 interrupted, 1 retries",
-		"total 104,500",
-		"in 100,000 (80,000 cached / 20,000 uncached, 80.0% hit)",
-		"out 4,500 (reasoning 1,200)",
+		"total 104500",
+		"in 100000 (80000 cached / 20000 uncached, 80.0% hit)",
+		"out 4500 (reasoning 1200)",
 		"[complete]",
-		"current 42,000/272,000 (15.4%), peak 68,000/272,000 (25.0%), 1 compaction(s)",
-		"primary: 45.0% used, 300m window",
+		"current 42000/272000 (15.4%), peak 68000/272000 (25.0%), 1 compaction(s)",
+		"primary: 45.0% used (300m)",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("job inspect text missing %q:\n%s", want, text)
@@ -1033,7 +1032,7 @@ func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
 
 	// 3. watch usage summary line stays concise and informative.
 	watchLine := formatWatchUsageLine(completeJob.Inference)
-	for _, want := range []string{"4 req (3 ok, 0 failed, 1 interrupted, 1 retries)", "100,000 in (80.0% cached)", "4,500 out (1,200 reasoning)", "ctx: 42,000/272,000 (15.4%)"} {
+	for _, want := range []string{"4 req (3 ok, 0 failed, 1 interrupted, 1 retries)", "100000 in (80.0% cached)", "4500 out (1200 reasoning)", "ctx: 42000/272000 (15.4%)"} {
 		if !strings.Contains(watchLine, want) {
 			t.Errorf("watch usage line missing %q: %s", want, watchLine)
 		}
@@ -1068,10 +1067,10 @@ func TestCLIFormatsInferenceAnalyticsAndUnavailableData(t *testing.T) {
 	}
 	text = out.String()
 	for _, want := range []string{
-		"usage:          2 job(s) (2 with inference, total duration 3m20s)",
+		"usage:          2 job(s) (2 with inference, duration 3m20s)",
 		"requests:     6 dispatched, 5 completed, 1 failed, 0 interrupted, 0 retries",
 		"partial: 1/2 jobs with token usage",
-		"peak context: 68,000 tokens",
+		"peak context: 68000 tokens",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("project inspect text missing %q:\n%s", want, text)

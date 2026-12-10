@@ -227,23 +227,20 @@ func (s *server) view(p Project) ProjectView {
 }
 
 func (s *server) projectUsage(projectID string) *ProjectUsage {
-	var (
-		agg                    ProjectUsage
-		hasInput, hasCached    bool
-		hasUncached, hasOutput bool
-		hasReasoning, hasTotal bool
-		inputSum, cachedSum    int64
-		uncachedSum, outputSum int64
-		reasoningSum, totalSum int64
-		cacheHitInputSum       int64
-		cacheHitCachedSum      int64
-		hasPeakCtx             bool
-		peakCtx                int64
-		latestRL               *execution.ProviderRateLimits
-		latestRLTime           time.Time
-		anyPartial             bool
-		anyComplete            bool
-	)
+	addOpt := func(dst **int64, src *int64) {
+		if src == nil {
+			return
+		}
+		if *dst == nil {
+			v := *src
+			*dst = &v
+		} else {
+			**dst += *src
+		}
+	}
+	var agg ProjectUsage
+	var cacheIn, cacheHit int64
+	var latestRLTime time.Time
 	for _, j := range s.state.Jobs {
 		if j.Project != projectID {
 			continue
@@ -258,7 +255,6 @@ func (s *server) projectUsage(projectID string) *ProjectUsage {
 				agg.JobsWithIncompleteUsage++
 				agg.RequestsDispatched += j.InferenceDispatched
 				agg.ResponsesCompleted += j.InferenceForwarded
-				anyPartial = true
 			}
 			continue
 		}
@@ -273,54 +269,25 @@ func (s *server) projectUsage(projectID string) *ProjectUsage {
 		agg.ResponsesInterrupted += inf.ResponsesInterrupted
 		agg.Retries += inf.Retries
 
-		hasJobTokens := inf.InputTokens != nil || inf.OutputTokens != nil || inf.TotalTokens != nil
-		if hasJobTokens {
+		if inf.InputTokens != nil || inf.OutputTokens != nil || inf.TotalTokens != nil {
 			agg.JobsWithTokenUsage++
 		}
-		switch inf.UsageStatus {
-		case execution.UsageComplete:
-			anyComplete = true
-		case execution.UsagePartial:
+		if inf.UsageStatus == execution.UsagePartial || (inf.UsageStatus == execution.UsageUnavailable && inf.RequestsDispatched > 0) {
 			agg.JobsWithIncompleteUsage++
-			anyPartial = true
-		case execution.UsageUnavailable:
-			if inf.RequestsDispatched > 0 {
-				agg.JobsWithIncompleteUsage++
-				anyPartial = true
-			}
 		}
-
-		if inf.InputTokens != nil {
-			hasInput = true
-			inputSum += *inf.InputTokens
-		}
-		if inf.CachedInputTokens != nil {
-			hasCached = true
-			cachedSum += *inf.CachedInputTokens
-		}
-		if inf.UncachedInputTokens != nil {
-			hasUncached = true
-			uncachedSum += *inf.UncachedInputTokens
-		}
+		addOpt(&agg.InputTokens, inf.InputTokens)
+		addOpt(&agg.CachedInputTokens, inf.CachedInputTokens)
+		addOpt(&agg.UncachedInputTokens, inf.UncachedInputTokens)
+		addOpt(&agg.OutputTokens, inf.OutputTokens)
+		addOpt(&agg.ReasoningTokens, inf.ReasoningTokens)
+		addOpt(&agg.TotalTokens, inf.TotalTokens)
 		if inf.InputTokens != nil && inf.CachedInputTokens != nil && inf.UncachedInputTokens != nil {
-			cacheHitInputSum += *inf.InputTokens
-			cacheHitCachedSum += *inf.CachedInputTokens
+			cacheIn += *inf.InputTokens
+			cacheHit += *inf.CachedInputTokens
 		}
-		if inf.OutputTokens != nil {
-			hasOutput = true
-			outputSum += *inf.OutputTokens
-		}
-		if inf.ReasoningTokens != nil {
-			hasReasoning = true
-			reasoningSum += *inf.ReasoningTokens
-		}
-		if inf.TotalTokens != nil {
-			hasTotal = true
-			totalSum += *inf.TotalTokens
-		}
-		if inf.PeakContextTokens != nil && (!hasPeakCtx || *inf.PeakContextTokens > peakCtx) {
-			hasPeakCtx = true
-			peakCtx = *inf.PeakContextTokens
+		if inf.PeakContextTokens != nil && (agg.PeakContextTokens == nil || *inf.PeakContextTokens > *agg.PeakContextTokens) {
+			v := *inf.PeakContextTokens
+			agg.PeakContextTokens = &v
 		}
 		if inf.RateLimits != nil {
 			ts := inf.RateLimits.UpdatedAt
@@ -330,8 +297,8 @@ func (s *server) projectUsage(projectID string) *ProjectUsage {
 					ts = j.Started
 				}
 			}
-			if latestRL == nil || ts.After(latestRLTime) {
-				latestRL = inf.RateLimits.Clone()
+			if agg.LatestRateLimits == nil || ts.After(latestRLTime) {
+				agg.LatestRateLimits = inf.RateLimits.Clone()
 				latestRLTime = ts
 			}
 		}
@@ -342,46 +309,15 @@ func (s *server) projectUsage(projectID string) *ProjectUsage {
 	switch {
 	case agg.JobsWithTokenUsage == 0:
 		agg.UsageStatus = execution.UsageUnavailable
-	case anyPartial || agg.JobsWithIncompleteUsage > 0:
+	case agg.JobsWithIncompleteUsage > 0:
 		agg.UsageStatus = execution.UsagePartial
-	case anyComplete:
-		agg.UsageStatus = execution.UsageComplete
 	default:
-		agg.UsageStatus = execution.UsageUnavailable
+		agg.UsageStatus = execution.UsageComplete
 	}
-	if hasInput {
-		v := inputSum
-		agg.InputTokens = &v
-	}
-	if hasCached {
-		v := cachedSum
-		agg.CachedInputTokens = &v
-	}
-	if hasUncached {
-		v := uncachedSum
-		agg.UncachedInputTokens = &v
-	}
-	if hasOutput {
-		v := outputSum
-		agg.OutputTokens = &v
-	}
-	if hasReasoning {
-		v := reasoningSum
-		agg.ReasoningTokens = &v
-	}
-	if hasTotal {
-		v := totalSum
-		agg.TotalTokens = &v
-	}
-	if cacheHitInputSum > 0 && agg.JobsWithTokenUsage > 0 {
-		rate := float64(cacheHitCachedSum) / float64(cacheHitInputSum)
+	if cacheIn > 0 {
+		rate := float64(cacheHit) / float64(cacheIn)
 		agg.InputCacheHitRate = &rate
 	}
-	if hasPeakCtx {
-		v := peakCtx
-		agg.PeakContextTokens = &v
-	}
-	agg.LatestRateLimits = latestRL
 	return &agg
 }
 

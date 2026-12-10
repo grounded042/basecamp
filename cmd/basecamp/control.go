@@ -976,207 +976,140 @@ func formatCompactDuration(d time.Duration) string {
 }
 
 func formatJobDuration(seconds float64) string {
-	if seconds < 0 {
-		seconds = 0
-	}
 	if seconds < 1 {
-		return fmt.Sprintf("%.2fs", seconds)
+		return fmt.Sprintf("%.2fs", max(0.0, seconds))
 	}
-	d := time.Duration(seconds * float64(time.Second)).Round(time.Second)
-	if d < time.Minute {
-		return fmt.Sprintf("%ds", int(d.Seconds()))
-	}
-	if d < time.Hour {
-		m := int(d.Minutes())
-		s := int(d.Seconds()) % 60
-		if s == 0 {
-			return fmt.Sprintf("%dm", m)
-		}
-		return fmt.Sprintf("%dm%ds", m, s)
-	}
-	h := int(d.Hours())
-	m := int(d.Minutes()) % 60
-	s := int(d.Seconds()) % 60
-	if s == 0 {
-		return fmt.Sprintf("%dh%dm", h, m)
-	}
-	return fmt.Sprintf("%dh%dm%ds", h, m, s)
+	return (time.Duration(seconds * float64(time.Second)).Round(time.Second)).String()
 }
 
-func formatIntWithCommas(n int64) string {
-	s := fmt.Sprintf("%d", n)
-	if len(s) <= 3 {
-		return s
-	}
-	var b strings.Builder
-	rem := len(s) % 3
-	if rem > 0 {
-		b.WriteString(s[:rem])
-	}
-	for i := rem; i < len(s); i += 3 {
-		if b.Len() > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteString(s[i : i+3])
-	}
-	return b.String()
-}
-
-func formatTokenSummary(status execution.UsageStatus, input, cached, uncached, output, reasoning, total *int64, hitRate *float64, withUsage, withoutUsage int) string {
+func formatTokenSummary(status execution.UsageStatus, input, cached, uncached, output, reasoning, total *int64, hitRate *float64, partialNote string) string {
 	if status == execution.UsageUnavailable || (input == nil && output == nil && total == nil) {
 		return "unavailable"
 	}
 	var parts []string
 	if total != nil {
-		parts = append(parts, "total "+formatIntWithCommas(*total))
+		parts = append(parts, fmt.Sprintf("total %d", *total))
 	}
 	if input != nil {
-		inStr := "in " + formatIntWithCommas(*input)
+		s := fmt.Sprintf("in %d", *input)
 		if cached != nil && uncached != nil {
-			detail := fmt.Sprintf("%s cached / %s uncached", formatIntWithCommas(*cached), formatIntWithCommas(*uncached))
+			s += fmt.Sprintf(" (%d cached / %d uncached", *cached, *uncached)
 			if hitRate != nil {
-				detail += fmt.Sprintf(", %.1f%% hit", *hitRate*100)
+				s += fmt.Sprintf(", %.1f%% hit", *hitRate*100)
 			}
-			inStr += " (" + detail + ")"
-		} else if cached != nil {
-			inStr += fmt.Sprintf(" (%s cached, partial cache detail)", formatIntWithCommas(*cached))
+			s += ")"
 		}
-		parts = append(parts, inStr)
+		parts = append(parts, s)
 	}
 	if output != nil {
-		outStr := "out " + formatIntWithCommas(*output)
+		s := fmt.Sprintf("out %d", *output)
 		if reasoning != nil {
-			outStr += fmt.Sprintf(" (reasoning %s)", formatIntWithCommas(*reasoning))
+			s += fmt.Sprintf(" (reasoning %d)", *reasoning)
 		}
-		parts = append(parts, outStr)
+		parts = append(parts, s)
 	}
-	suffix := string(status)
-	if status == execution.UsagePartial && withoutUsage > 0 {
-		suffix = fmt.Sprintf("partial: %d/%d responses with usage", withUsage, withUsage+withoutUsage)
+	tag := string(status)
+	if status == execution.UsagePartial && partialNote != "" {
+		tag = "partial: " + partialNote
 	}
-	if suffix != "" {
-		return strings.Join(parts, " | ") + " [" + suffix + "]"
-	}
-	return strings.Join(parts, " | ")
+	return strings.Join(parts, " | ") + " [" + tag + "]"
 }
 
 func writeJobInferenceText(w io.Writer, u *execution.InferenceUsage) {
 	if u.Model != "" || u.ReasoningEffort != "" {
-		model := u.Model
-		if model == "" {
-			model = "(unspecified)"
-		}
 		effort := u.ReasoningEffort
 		if effort == "" {
 			effort = "default"
 		}
-		line := fmt.Sprintf("%s (effort: %s)", model, effort)
-		if u.ServerModel != "" && u.ServerModel != u.Model {
-			line += fmt.Sprintf(" [server: %s]", u.ServerModel)
-		}
-		fmt.Fprintf(w, "  model:      %s\n", line)
+		fmt.Fprintf(w, "  model:      %s (effort: %s)\n", u.Model, effort)
 	}
 	fmt.Fprintf(w, "  inference:  %d dispatched, %d completed, %d failed, %d interrupted, %d retries\n",
 		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)
 	fmt.Fprintf(w, "  tokens:     %s\n", formatTokenSummary(
 		u.UsageStatus, u.InputTokens, u.CachedInputTokens, u.UncachedInputTokens,
-		u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate,
-		u.ResponsesWithUsage, u.ResponsesWithoutUsage,
+		u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate, "",
 	))
 	if u.CurrentContextTokens != nil || u.PeakContextTokens != nil {
-		var ctxParts []string
-		if u.CurrentContextTokens != nil {
-			s := "current " + formatIntWithCommas(*u.CurrentContextTokens)
-			if u.ContextWindowTokens != nil && *u.ContextWindowTokens > 0 && u.CurrentContextUtilization != nil {
-				s += fmt.Sprintf("/%s (%.1f%%)", formatIntWithCommas(*u.ContextWindowTokens), *u.CurrentContextUtilization*100)
+		var parts []string
+		fmtCtx := func(label string, tok *int64, util *float64) {
+			if tok == nil {
+				return
 			}
-			ctxParts = append(ctxParts, s)
-		}
-		if u.PeakContextTokens != nil {
-			s := "peak " + formatIntWithCommas(*u.PeakContextTokens)
-			if u.ContextWindowTokens != nil && *u.ContextWindowTokens > 0 && u.PeakContextUtilization != nil {
-				s += fmt.Sprintf("/%s (%.1f%%)", formatIntWithCommas(*u.ContextWindowTokens), *u.PeakContextUtilization*100)
+			s := fmt.Sprintf("%s %d", label, *tok)
+			if u.ContextWindowTokens != nil && util != nil {
+				s += fmt.Sprintf("/%d (%.1f%%)", *u.ContextWindowTokens, *util*100)
 			}
-			ctxParts = append(ctxParts, s)
+			parts = append(parts, s)
 		}
+		fmtCtx("current", u.CurrentContextTokens, u.CurrentContextUtilization)
+		fmtCtx("peak", u.PeakContextTokens, u.PeakContextUtilization)
 		if u.ContextWindowTokens == nil {
-			ctxParts = append(ctxParts, "window unavailable")
+			parts = append(parts, "window unavailable")
 		}
 		if u.ContextCompactions > 0 {
-			ctxParts = append(ctxParts, fmt.Sprintf("%d compaction(s)", u.ContextCompactions))
+			parts = append(parts, fmt.Sprintf("%d compaction(s)", u.ContextCompactions))
 		}
-		fmt.Fprintf(w, "  context:    %s\n", strings.Join(ctxParts, ", "))
+		fmt.Fprintf(w, "  context:    %s\n", strings.Join(parts, ", "))
 	}
-	if u.QuotaErrorCode != "" || u.RateLimits != nil {
-		var qParts []string
-		if u.QuotaErrorCode != "" {
-			qParts = append(qParts, fmt.Sprintf("exhausted (%s)", u.QuotaErrorCode))
-		}
-		if rlText := formatRateLimitsText(u.RateLimits); rlText != "" {
-			qParts = append(qParts, rlText)
-		}
-		if len(qParts) > 0 {
-			fmt.Fprintf(w, "  quota:      %s\n", strings.Join(qParts, "; "))
-		}
+	var q []string
+	if u.QuotaErrorCode != "" {
+		q = append(q, fmt.Sprintf("exhausted (%s)", u.QuotaErrorCode))
+	}
+	if rl := formatRateLimitsText(u.RateLimits); rl != "" {
+		q = append(q, rl)
+	}
+	if len(q) > 0 {
+		fmt.Fprintf(w, "  quota:      %s\n", strings.Join(q, "; "))
 	}
 }
 
 func writeProjectUsageText(w io.Writer, u *control.ProjectUsage) {
-	summary := fmt.Sprintf("%d job(s) (%d with inference", u.JobsTotal, u.JobsWithInference)
+	dur := ""
 	if u.TotalDurationSeconds > 0 {
-		summary += ", total duration " + formatJobDuration(u.TotalDurationSeconds)
+		dur = ", duration " + formatJobDuration(u.TotalDurationSeconds)
 	}
-	summary += ")"
-	fmt.Fprintf(w, "  usage:          %s\n", summary)
-	if u.JobsWithInference > 0 || u.RequestsDispatched > 0 {
-		fmt.Fprintf(w, "    requests:     %d dispatched, %d completed, %d failed, %d interrupted, %d retries\n",
-			u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)
-		tokLine := formatTokenSummary(
-			u.UsageStatus, u.InputTokens, u.CachedInputTokens, u.UncachedInputTokens,
-			u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate,
-			u.JobsWithTokenUsage, u.JobsWithIncompleteUsage,
-		)
-		if u.UsageStatus == execution.UsagePartial && u.JobsWithIncompleteUsage > 0 {
-			tokLine = strings.Replace(tokLine, "responses with usage", "jobs with token usage", 1)
-		}
-		fmt.Fprintf(w, "    tokens:       %s\n", tokLine)
-		if u.PeakContextTokens != nil {
-			fmt.Fprintf(w, "    peak context: %s tokens\n", formatIntWithCommas(*u.PeakContextTokens))
-		}
-		if rlText := formatRateLimitsText(u.LatestRateLimits); rlText != "" {
-			fmt.Fprintf(w, "    quota:        %s\n", rlText)
-		}
+	fmt.Fprintf(w, "  usage:          %d job(s) (%d with inference%s)\n", u.JobsTotal, u.JobsWithInference, dur)
+	if u.JobsWithInference == 0 && u.RequestsDispatched == 0 {
+		return
+	}
+	fmt.Fprintf(w, "    requests:     %d dispatched, %d completed, %d failed, %d interrupted, %d retries\n",
+		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)
+	note := ""
+	if u.JobsWithIncompleteUsage > 0 {
+		note = fmt.Sprintf("%d/%d jobs with token usage", u.JobsWithTokenUsage, u.JobsWithTokenUsage+u.JobsWithIncompleteUsage)
+	}
+	fmt.Fprintf(w, "    tokens:       %s\n", formatTokenSummary(
+		u.UsageStatus, u.InputTokens, u.CachedInputTokens, u.UncachedInputTokens,
+		u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate, note,
+	))
+	if u.PeakContextTokens != nil {
+		fmt.Fprintf(w, "    peak context: %d tokens\n", *u.PeakContextTokens)
+	}
+	if rl := formatRateLimitsText(u.LatestRateLimits); rl != "" {
+		fmt.Fprintf(w, "    quota:        %s\n", rl)
 	}
 }
 
 func formatWatchUsageLine(u *execution.InferenceUsage) string {
-	var parts []string
-	parts = append(parts, fmt.Sprintf("Usage: %d req (%d ok, %d failed, %d interrupted, %d retries)",
-		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries))
-	if u.UsageStatus != execution.UsageUnavailable && (u.InputTokens != nil || u.OutputTokens != nil) {
-		var tokParts []string
-		if u.InputTokens != nil {
-			s := formatIntWithCommas(*u.InputTokens) + " in"
-			if u.InputCacheHitRate != nil {
-				s += fmt.Sprintf(" (%.1f%% cached)", *u.InputCacheHitRate*100)
-			}
-			tokParts = append(tokParts, s)
+	parts := []string{fmt.Sprintf("Usage: %d req (%d ok, %d failed, %d interrupted, %d retries)",
+		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)}
+	if u.UsageStatus != execution.UsageUnavailable && u.InputTokens != nil && u.OutputTokens != nil {
+		tok := fmt.Sprintf("tokens: %d in", *u.InputTokens)
+		if u.InputCacheHitRate != nil {
+			tok += fmt.Sprintf(" (%.1f%% cached)", *u.InputCacheHitRate*100)
 		}
-		if u.OutputTokens != nil {
-			s := formatIntWithCommas(*u.OutputTokens) + " out"
-			if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
-				s += fmt.Sprintf(" (%s reasoning)", formatIntWithCommas(*u.ReasoningTokens))
-			}
-			tokParts = append(tokParts, s)
+		tok += fmt.Sprintf(", %d out", *u.OutputTokens)
+		if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
+			tok += fmt.Sprintf(" (%d reasoning)", *u.ReasoningTokens)
 		}
-		parts = append(parts, "tokens: "+strings.Join(tokParts, ", "))
+		parts = append(parts, tok)
 	} else {
 		parts = append(parts, "tokens: unavailable")
 	}
 	if u.CurrentContextTokens != nil {
-		s := "ctx: " + formatIntWithCommas(*u.CurrentContextTokens)
-		if u.ContextWindowTokens != nil && *u.ContextWindowTokens > 0 && u.CurrentContextUtilization != nil {
-			s += fmt.Sprintf("/%s (%.1f%%)", formatIntWithCommas(*u.ContextWindowTokens), *u.CurrentContextUtilization*100)
+		s := fmt.Sprintf("ctx: %d", *u.CurrentContextTokens)
+		if u.ContextWindowTokens != nil && u.CurrentContextUtilization != nil {
+			s += fmt.Sprintf("/%d (%.1f%%)", *u.ContextWindowTokens, *u.CurrentContextUtilization*100)
 		}
 		parts = append(parts, s)
 	}
@@ -1191,37 +1124,26 @@ func formatRateLimitsText(rl *execution.ProviderRateLimits) string {
 		return ""
 	}
 	var parts []string
-	formatWindow := func(label string, win *execution.RateLimitWindow) {
-		if win == nil {
+	addWin := func(label string, win *execution.RateLimitWindow) {
+		if win == nil || win.UsedPercent == nil {
 			return
 		}
-		var wp []string
-		if win.UsedPercent != nil {
-			wp = append(wp, fmt.Sprintf("%.1f%% used", *win.UsedPercent))
-		}
+		s := fmt.Sprintf("%s: %.1f%% used", label, *win.UsedPercent)
 		if win.WindowMinutes != nil && *win.WindowMinutes > 0 {
-			wp = append(wp, fmt.Sprintf("%dm window", *win.WindowMinutes))
+			s += fmt.Sprintf(" (%dm)", *win.WindowMinutes)
 		}
 		if win.ResetsAt != nil && *win.ResetsAt > 0 {
-			wp = append(wp, "resets "+time.Unix(*win.ResetsAt, 0).UTC().Format(time.RFC3339))
+			s += " resets " + time.Unix(*win.ResetsAt, 0).UTC().Format(time.RFC3339)
 		}
-		if len(wp) > 0 {
-			parts = append(parts, label+": "+strings.Join(wp, ", "))
-		}
+		parts = append(parts, s)
 	}
-	formatWindow("primary", rl.Primary)
-	formatWindow("secondary", rl.Secondary)
+	addWin("primary", rl.Primary)
+	addWin("secondary", rl.Secondary)
 	if rl.RateLimitReachedType != "" {
 		parts = append(parts, "state: "+rl.RateLimitReachedType)
 	}
-	if rl.RemainingRequests != nil && rl.LimitRequests != nil {
-		parts = append(parts, fmt.Sprintf("requests %d/%d remaining", *rl.RemainingRequests, *rl.LimitRequests))
-	}
-	if rl.RemainingTokens != nil && rl.LimitTokens != nil {
-		parts = append(parts, fmt.Sprintf("tokens %s/%s remaining", formatIntWithCommas(*rl.RemainingTokens), formatIntWithCommas(*rl.LimitTokens)))
-	}
 	if rl.Credits != nil && rl.Credits.Balance != "" {
-		parts = append(parts, "credits balance "+rl.Credits.Balance)
+		parts = append(parts, "credits: "+rl.Credits.Balance)
 	}
 	return strings.Join(parts, "; ")
 }

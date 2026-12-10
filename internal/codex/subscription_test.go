@@ -164,10 +164,8 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				entry.ModelMessages.InstructionsTemplate != "Native GPT-6.1 instructions" {
 				t.Fatalf("unexpected models.json entry: %+v", entry)
 			}
-			for _, expTool := range entry.ExperimentalTools {
-				if expTool == "send_user_message_async" {
-					t.Fatalf("interactive experimental tool was not stripped: %+v", entry.ExperimentalTools)
-				}
+			if !slices.Equal(entry.ExperimentalTools, []string{"send_user_message_async", "clock"}) {
+				t.Fatalf("native experimental_supported_tools was modified: %+v", entry.ExperimentalTools)
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

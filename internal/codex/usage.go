@@ -9,55 +9,6 @@ import (
 	"github.com/grounded042/basecamp/internal/execution"
 )
 
-// usageTracker maintains trustworthy, deduplicated per-job inference analytics
-// across the host inference guard (authoritative per-response provider usage)
-// and the Codex app-server (context window, current/peak context, and fallback
-// cumulative usage when no provider guard is active).
-type usageTracker struct {
-	mu sync.Mutex
-
-	model           string
-	serverModel     string
-	reasoningEffort string
-
-	requestsDispatched   int
-	responsesCompleted   int
-	responsesFailed      int
-	responsesInterrupted int
-	retries              int
-	lastWasRecoverable   bool
-
-	// Provider-authoritative per-response token accounting.
-	providerUsageSeen          bool
-	seenResponseIDs            map[string]bool
-	responsesWithUsage         int
-	responsesWithoutUsage      int
-	responsesWithCacheDetail   int
-	responsesWithReasonDetail  int
-	providerInputTokens        int64
-	providerCachedInputTokens  int64
-	providerOutputTokens       int64
-	providerReasoningTokens    int64
-	providerTotalTokens        int64
-	providerTotalTokensSeen    int
-	providerIncompleteDetected bool
-
-	// Fallback Codex cumulative totals (used strictly when !providerUsageSeen,
-	// replaced rather than summed to avoid double counting).
-	codexTotalSeen  bool
-	codexTotal      codexTokenBreakdown
-	lastCodexNotice *codexTokenUpdateSignature
-
-	// Context tracking (current gauge + monotonic peak).
-	contextWindowTokens  *int64
-	currentContextTokens *int64
-	peakContextTokens    *int64
-	contextCompactions   int
-
-	quotaErrorCode string
-	rateLimits     *execution.ProviderRateLimits
-}
-
 type codexTokenBreakdown struct {
 	TotalTokens           int64 `json:"totalTokens"`
 	InputTokens           int64 `json:"inputTokens"`
@@ -66,18 +17,42 @@ type codexTokenBreakdown struct {
 	ReasoningOutputTokens int64 `json:"reasoningOutputTokens"`
 }
 
-type codexTokenUpdateSignature struct {
+type codexTokenSig struct {
 	Total         codexTokenBreakdown
 	Last          codexTokenBreakdown
 	ContextWindow int64
 	HasWindow     bool
 }
 
+// usageTracker combines host transport counts from the inference guard with
+// native Codex app-server notifications (thread/tokenUsage/updated and
+// account/rateLimits/updated) without duplicating SSE parsing or accounting.
+type usageTracker struct {
+	mu sync.Mutex
+
+	model           string
+	reasoningEffort string
+
+	dispatched         int
+	completed          int
+	failed             int
+	interrupted        int
+	retries            int
+	lastWasRecoverable bool
+
+	tokenUpdates   int
+	total          codexTokenBreakdown
+	lastSig        *codexTokenSig
+	contextWindow  *int64
+	currentContext *int64
+	peakContext    *int64
+	compactions    int
+	quotaErrorCode string
+	rateLimits     *execution.ProviderRateLimits
+}
+
 func newUsageTracker(model string) *usageTracker {
-	return &usageTracker{
-		model:           sanitizeSafeID(model, 200),
-		seenResponseIDs: make(map[string]bool),
-	}
+	return &usageTracker{model: sanitizeSafeID(model, 200)}
 }
 
 func (t *usageTracker) setModelAndEffort(ctx context.Context, model, effort string) {
@@ -98,29 +73,14 @@ func (t *usageTracker) setModelAndEffort(ctx context.Context, model, effort stri
 	}
 }
 
-func (t *usageTracker) setServerModel(ctx context.Context, model string) {
-	m := sanitizeSafeID(model, 200)
-	if m == "" {
-		return
-	}
-	t.mu.Lock()
-	changed := m != t.serverModel
-	t.serverModel = m
-	snap := t.snapshotLocked()
-	t.mu.Unlock()
-	if changed {
-		_ = execution.RecordUsage(ctx, snap)
-	}
-}
-
 func (t *usageTracker) setContextWindow(ctx context.Context, tokens int64) {
 	if tokens <= 0 {
 		return
 	}
 	t.mu.Lock()
-	changed := t.contextWindowTokens == nil || *t.contextWindowTokens != tokens
+	changed := t.contextWindow == nil || *t.contextWindow != tokens
 	v := tokens
-	t.contextWindowTokens = &v
+	t.contextWindow = &v
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
 	if changed {
@@ -128,10 +88,9 @@ func (t *usageTracker) setContextWindow(ctx context.Context, tokens int64) {
 	}
 }
 
-func (t *usageTracker) recordDispatch(ctx context.Context, effort string) int {
+func (t *usageTracker) recordDispatch(ctx context.Context, effort string) {
 	t.mu.Lock()
-	t.requestsDispatched++
-	reqNum := t.requestsDispatched
+	t.dispatched++
 	if t.lastWasRecoverable {
 		t.retries++
 		t.lastWasRecoverable = false
@@ -142,228 +101,125 @@ func (t *usageTracker) recordDispatch(ctx context.Context, effort string) int {
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
 	_ = execution.RecordUsage(ctx, snap)
-	return reqNum
 }
 
-func (t *usageTracker) recordRateLimits(ctx context.Context, rl *execution.ProviderRateLimits) {
-	if !hasRateLimitInfo(rl) {
-		return
-	}
+func (t *usageTracker) recordOutcome(ctx context.Context, outcome string, recoverable bool, quotaCode string) {
 	t.mu.Lock()
-	t.rateLimits = mergeRateLimits(t.rateLimits, rl)
-	snap := t.snapshotLocked()
-	summary := formatRateLimitsDiagnostic(t.rateLimits)
-	t.mu.Unlock()
-	if summary != "" {
-		execution.Detail(ctx, "Provider rate limits", summary)
-	}
-	_ = execution.RecordUsage(ctx, snap)
-}
-
-func mergeRateLimits(existing, incoming *execution.ProviderRateLimits) *execution.ProviderRateLimits {
-	if incoming == nil {
-		return existing.Clone()
-	}
-	merged := existing.Clone()
-	if merged == nil {
-		merged = &execution.ProviderRateLimits{}
-	}
-	if incoming.LimitID != "" {
-		merged.LimitID = incoming.LimitID
-	}
-	if incoming.LimitName != "" {
-		merged.LimitName = incoming.LimitName
-	}
-	if incoming.PlanType != "" {
-		merged.PlanType = incoming.PlanType
-	}
-	if incoming.Primary != nil {
-		w := *incoming.Primary
-		merged.Primary = &w
-	}
-	if incoming.Secondary != nil {
-		w := *incoming.Secondary
-		merged.Secondary = &w
-	}
-	if incoming.Credits != nil {
-		c := *incoming.Credits
-		merged.Credits = &c
-	}
-	if incoming.RateLimitReachedType != "" {
-		merged.RateLimitReachedType = incoming.RateLimitReachedType
-	}
-	if incoming.LimitRequests != nil {
-		v := *incoming.LimitRequests
-		merged.LimitRequests = &v
-	}
-	if incoming.RemainingRequests != nil {
-		v := *incoming.RemainingRequests
-		merged.RemainingRequests = &v
-	}
-	if incoming.ResetRequests != "" {
-		merged.ResetRequests = incoming.ResetRequests
-	}
-	if incoming.LimitTokens != nil {
-		v := *incoming.LimitTokens
-		merged.LimitTokens = &v
-	}
-	if incoming.RemainingTokens != nil {
-		v := *incoming.RemainingTokens
-		merged.RemainingTokens = &v
-	}
-	if incoming.ResetTokens != "" {
-		merged.ResetTokens = incoming.ResetTokens
-	}
-	if !incoming.UpdatedAt.IsZero() {
-		merged.UpdatedAt = incoming.UpdatedAt
-	}
-	return merged
-}
-
-// recordResponseOutcome records the terminal or interrupted outcome of one
-// upstream inference HTTP dispatch.
-func (t *usageTracker) recordResponseOutcome(ctx context.Context, reqNum int, status string, responseID string, usage *providerTokenUsage, recoverable bool, quotaCode string, markUsageMissing bool) {
-	t.mu.Lock()
-	switch status {
+	switch outcome {
 	case "completed":
-		t.responsesCompleted++
+		t.completed++
 		t.lastWasRecoverable = false
 	case "failed":
-		t.responsesFailed++
+		t.failed++
 		t.lastWasRecoverable = false
 	case "interrupted":
-		t.responsesInterrupted++
+		t.interrupted++
 		t.lastWasRecoverable = recoverable
 	}
 	if quotaCode != "" {
 		t.quotaErrorCode = sanitizeSafeID(quotaCode, 128)
 	}
-
-	duplicate := false
-	if responseID != "" {
-		if t.seenResponseIDs[responseID] {
-			duplicate = true
-		} else if len(t.seenResponseIDs) < 4096 {
-			t.seenResponseIDs[responseID] = true
-		}
-	}
-
-	var detailLine string
-	if !duplicate && usage != nil && (usage.InputTokens != nil || usage.OutputTokens != nil || usage.TotalTokens != nil) {
-		t.providerUsageSeen = true
-		t.responsesWithUsage++
-		var inTok, outTok, totTok int64
-		if usage.InputTokens != nil {
-			inTok = *usage.InputTokens
-			t.providerInputTokens += inTok
-		}
-		if usage.CachedInputTokens != nil {
-			cached := *usage.CachedInputTokens
-			if usage.InputTokens != nil && cached > inTok {
-				cached = inTok
-			}
-			t.responsesWithCacheDetail++
-			t.providerCachedInputTokens += cached
-		}
-		if usage.OutputTokens != nil {
-			outTok = *usage.OutputTokens
-			t.providerOutputTokens += outTok
-		}
-		if usage.ReasoningTokens != nil {
-			t.responsesWithReasonDetail++
-			t.providerReasoningTokens += *usage.ReasoningTokens
-		}
-		if usage.TotalTokens != nil {
-			totTok = *usage.TotalTokens
-			t.providerTotalTokens += totTok
-			t.providerTotalTokensSeen++
-		} else {
-			totTok = inTok + outTok
-			t.providerTotalTokens += totTok
-			t.providerTotalTokensSeen++
-		}
-		// Update context gauge from per-response total tokens when positive.
-		if totTok > 0 {
-			t.updateContextLocked(totTok)
-		}
-		detailLine = formatPerResponseUsageDiagnostic(reqNum, responseID, status, usage, t.currentContextTokens, t.contextWindowTokens)
-	} else if !duplicate && markUsageMissing {
-		t.responsesWithoutUsage++
-		t.providerIncompleteDetected = true
-		detailLine = formatMissingUsageDiagnostic(reqNum, responseID, status, quotaCode)
-	} else if quotaCode != "" || status != "completed" {
-		detailLine = formatMissingUsageDiagnostic(reqNum, responseID, status, quotaCode)
-	}
-
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
-
-	if detailLine != "" {
-		execution.Detail(ctx, "Inference usage", detailLine)
+	if quotaCode != "" {
+		execution.Detail(ctx, "Inference usage", "status=failed code="+quotaCode)
 	}
 	_ = execution.RecordUsage(ctx, snap)
 }
 
-func (t *usageTracker) updateContextLocked(tokens int64) {
-	if tokens < 0 {
-		return
-	}
-	v := tokens
-	t.currentContextTokens = &v
-	if t.peakContextTokens == nil || tokens > *t.peakContextTokens {
-		p := tokens
-		t.peakContextTokens = &p
-	}
-}
-
-// recordCodexTokenUsage ingests Codex app-server's thread/tokenUsage/updated
-// notification. It uses `last` and `modelContextWindow` for context utilization
-// and deduplicates identical consecutive notifications. It NEVER adds to or
-// overrides provider-observed cumulative token counts.
-func (t *usageTracker) recordCodexTokenUsage(ctx context.Context, total, last codexTokenBreakdown, modelContextWindow *int64) {
-	sig := codexTokenUpdateSignature{
-		Total: total,
-		Last:  last,
-	}
-	if modelContextWindow != nil && *modelContextWindow > 0 {
-		sig.ContextWindow = *modelContextWindow
+func (t *usageTracker) recordCodexTokenUsage(ctx context.Context, total, last codexTokenBreakdown, window *int64) {
+	sig := codexTokenSig{Total: total, Last: last}
+	if window != nil && *window > 0 {
+		sig.ContextWindow = *window
 		sig.HasWindow = true
 	}
-
 	t.mu.Lock()
-	if t.lastCodexNotice != nil && *t.lastCodexNotice == sig {
+	if t.lastSig != nil && *t.lastSig == sig {
 		t.mu.Unlock()
 		return
 	}
-	t.lastCodexNotice = &sig
-
+	t.lastSig = &sig
 	if sig.HasWindow {
 		w := sig.ContextWindow
-		t.contextWindowTokens = &w
+		t.contextWindow = &w
 	}
-	lastCtx := last.TotalTokens
-	if lastCtx <= 0 && (last.InputTokens > 0 || last.OutputTokens > 0) {
-		lastCtx = last.InputTokens + last.OutputTokens
+	if lastCtx := last.TotalTokens; lastCtx > 0 || last.InputTokens > 0 || last.OutputTokens > 0 {
+		if lastCtx <= 0 {
+			lastCtx = last.InputTokens + last.OutputTokens
+		}
+		c := lastCtx
+		t.currentContext = &c
+		if t.peakContext == nil || c > *t.peakContext {
+			p := c
+			t.peakContext = &p
+		}
 	}
-	if lastCtx > 0 {
-		t.updateContextLocked(lastCtx)
+	if total.InputTokens >= 0 && total.OutputTokens >= 0 && total.TotalTokens >= 0 {
+		// Guard against synthetic context-overflow resets (e.g. fill_to_context_window),
+		// and only advance tokenUpdates when cumulative totals actually change (not on compaction-only updates).
+		if t.tokenUpdates == 0 {
+			t.total = total
+			t.tokenUpdates = 1
+		} else if total != t.total &&
+			total.InputTokens >= t.total.InputTokens &&
+			total.OutputTokens >= t.total.OutputTokens &&
+			total.TotalTokens >= t.total.TotalTokens {
+			t.total = total
+			t.tokenUpdates++
+		}
 	}
-	if !t.providerUsageSeen && (total.TotalTokens > 0 || total.InputTokens > 0 || total.OutputTokens > 0) {
-		t.codexTotalSeen = true
-		t.codexTotal = total
-	}
+	updates := t.tokenUpdates
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
+
+	detail := fmt.Sprintf("update=#%d last_in=%d (cached=%d) last_out=%d total=%d",
+		updates, last.InputTokens, last.CachedInputTokens, last.OutputTokens, total.TotalTokens)
+	if last.ReasoningOutputTokens > 0 {
+		detail += fmt.Sprintf(" last_reasoning=%d", last.ReasoningOutputTokens)
+	}
+	if snap.CurrentContextTokens != nil {
+		if snap.ContextWindowTokens != nil && *snap.ContextWindowTokens > 0 && snap.CurrentContextUtilization != nil {
+			detail += fmt.Sprintf(" ctx=%d/%d (%.1f%%)", *snap.CurrentContextTokens, *snap.ContextWindowTokens, *snap.CurrentContextUtilization*100)
+		} else {
+			detail += fmt.Sprintf(" ctx=%d", *snap.CurrentContextTokens)
+		}
+	}
+	execution.Detail(ctx, "Inference usage", detail)
+	_ = execution.RecordUsage(ctx, snap)
+}
+
+func (t *usageTracker) recordRateLimits(ctx context.Context, rl *execution.ProviderRateLimits) {
+	if rl == nil {
+		return
+	}
+	t.mu.Lock()
+	t.rateLimits = rl.Clone()
+	snap := t.snapshotLocked()
+	t.mu.Unlock()
+
+	var parts []string
+	if rl.Primary != nil && rl.Primary.UsedPercent != nil {
+		parts = append(parts, fmt.Sprintf("primary=%.1f%%", *rl.Primary.UsedPercent))
+	}
+	if rl.Secondary != nil && rl.Secondary.UsedPercent != nil {
+		parts = append(parts, fmt.Sprintf("secondary=%.1f%%", *rl.Secondary.UsedPercent))
+	}
+	if rl.RateLimitReachedType != "" {
+		parts = append(parts, "reached="+rl.RateLimitReachedType)
+	}
+	if len(parts) > 0 {
+		execution.Detail(ctx, "Provider rate limits", strings.Join(parts, " "))
+	}
 	_ = execution.RecordUsage(ctx, snap)
 }
 
 func (t *usageTracker) recordCompaction(ctx context.Context) {
 	t.mu.Lock()
-	t.contextCompactions++
-	count := t.contextCompactions
+	t.compactions++
+	n := t.compactions
 	snap := t.snapshotLocked()
 	t.mu.Unlock()
-	execution.Detail(ctx, "Inference usage", fmt.Sprintf("context compaction #%d completed", count))
+	execution.Detail(ctx, "Inference usage", fmt.Sprintf("context compaction #%d completed", n))
 	_ = execution.RecordUsage(ctx, snap)
 }
 
@@ -375,194 +231,72 @@ func (t *usageTracker) snapshot() execution.InferenceUsage {
 
 func (t *usageTracker) snapshotLocked() execution.InferenceUsage {
 	u := execution.InferenceUsage{
-		Model:                 t.model,
-		ServerModel:           t.serverModel,
-		ReasoningEffort:       t.reasoningEffort,
-		RequestsDispatched:    t.requestsDispatched,
-		ResponsesCompleted:    t.responsesCompleted,
-		ResponsesFailed:       t.responsesFailed,
-		ResponsesInterrupted:  t.responsesInterrupted,
-		Retries:               t.retries,
-		UsageStatus:           execution.UsageUnavailable,
-		ResponsesWithUsage:    t.responsesWithUsage,
-		ResponsesWithoutUsage: t.responsesWithoutUsage,
-		ContextCompactions:    t.contextCompactions,
-		QuotaErrorCode:        t.quotaErrorCode,
-		RateLimits:            t.rateLimits.Clone(),
+		Model:                t.model,
+		ReasoningEffort:      t.reasoningEffort,
+		RequestsDispatched:   t.dispatched,
+		ResponsesCompleted:   t.completed,
+		ResponsesFailed:      t.failed,
+		ResponsesInterrupted: t.interrupted,
+		Retries:              t.retries,
+		UsageStatus:          execution.UsageUnavailable,
+		ContextCompactions:   t.compactions,
+		QuotaErrorCode:       t.quotaErrorCode,
+		RateLimits:           t.rateLimits.Clone(),
 	}
-
-	if t.providerUsageSeen && t.responsesWithUsage > 0 {
-		in := t.providerInputTokens
-		out := t.providerOutputTokens
-		tot := t.providerTotalTokens
-		u.InputTokens = &in
-		u.OutputTokens = &out
-		u.TotalTokens = &tot
-
-		if t.responsesWithCacheDetail > 0 {
-			cached := t.providerCachedInputTokens
-			u.CachedInputTokens = &cached
-			if t.responsesWithCacheDetail == t.responsesWithUsage {
-				uncached := max(int64(0), in-cached)
-				u.UncachedInputTokens = &uncached
-				if in > 0 {
-					rate := float64(cached) / float64(in)
-					u.InputCacheHitRate = &rate
-				}
-			}
-		}
-		if t.responsesWithReasonDetail > 0 {
-			reasoning := t.providerReasoningTokens
-			u.ReasoningTokens = &reasoning
-		}
-		if t.responsesWithoutUsage > 0 || t.providerIncompleteDetected ||
-			(t.responsesWithCacheDetail > 0 && t.responsesWithCacheDetail < t.responsesWithUsage) {
-			u.UsageStatus = execution.UsagePartial
-		} else {
-			u.UsageStatus = execution.UsageComplete
-		}
-	} else if t.codexTotalSeen {
-		in := t.codexTotal.InputTokens
-		cached := t.codexTotal.CachedInputTokens
-		if cached > in {
-			cached = in
-		}
+	if t.tokenUpdates > 0 {
+		in := t.total.InputTokens
+		cached := min(in, max(int64(0), t.total.CachedInputTokens))
 		uncached := max(int64(0), in-cached)
-		out := t.codexTotal.OutputTokens
-		tot := t.codexTotal.TotalTokens
-		if tot == 0 && (in > 0 || out > 0) {
-			tot = in + out
+		tot := t.total.TotalTokens
+		if tot == 0 && (in > 0 || t.total.OutputTokens > 0) {
+			tot = in + t.total.OutputTokens
 		}
-		u.InputTokens = &in
-		u.CachedInputTokens = &cached
-		u.UncachedInputTokens = &uncached
-		u.OutputTokens = &out
-		u.TotalTokens = &tot
-		if t.codexTotal.ReasoningOutputTokens > 0 {
-			r := t.codexTotal.ReasoningOutputTokens
-			u.ReasoningTokens = &r
+		u.InputTokens = ptr(in)
+		u.CachedInputTokens = ptr(cached)
+		u.UncachedInputTokens = ptr(uncached)
+		u.OutputTokens = ptr(t.total.OutputTokens)
+		u.TotalTokens = ptr(tot)
+		if t.total.ReasoningOutputTokens > 0 {
+			u.ReasoningTokens = ptr(t.total.ReasoningOutputTokens)
 		}
 		if in > 0 {
-			rate := float64(cached) / float64(in)
-			u.InputCacheHitRate = &rate
+			u.InputCacheHitRate = ptr(float64(cached) / float64(in))
 		}
-		if t.responsesWithoutUsage > 0 {
+		if t.failed > 0 || t.interrupted > 0 || t.completed > t.tokenUpdates {
 			u.UsageStatus = execution.UsagePartial
 		} else {
 			u.UsageStatus = execution.UsageComplete
 		}
 	}
-
-	if t.contextWindowTokens != nil && *t.contextWindowTokens > 0 {
-		w := *t.contextWindowTokens
-		u.ContextWindowTokens = &w
+	if t.contextWindow != nil && *t.contextWindow > 0 {
+		u.ContextWindowTokens = ptr(*t.contextWindow)
 	}
-	if t.currentContextTokens != nil {
-		c := *t.currentContextTokens
-		u.CurrentContextTokens = &c
-		if u.ContextWindowTokens != nil && *u.ContextWindowTokens > 0 {
-			ratio := float64(c) / float64(*u.ContextWindowTokens)
-			u.CurrentContextUtilization = &ratio
+	if t.currentContext != nil {
+		u.CurrentContextTokens = ptr(*t.currentContext)
+		if u.ContextWindowTokens != nil {
+			u.CurrentContextUtilization = ptr(float64(*t.currentContext) / float64(*u.ContextWindowTokens))
 		}
 	}
-	if t.peakContextTokens != nil {
-		p := *t.peakContextTokens
-		u.PeakContextTokens = &p
-		if u.ContextWindowTokens != nil && *u.ContextWindowTokens > 0 {
-			ratio := float64(p) / float64(*u.ContextWindowTokens)
-			u.PeakContextUtilization = &ratio
+	if t.peakContext != nil {
+		u.PeakContextTokens = ptr(*t.peakContext)
+		if u.ContextWindowTokens != nil {
+			u.PeakContextUtilization = ptr(float64(*t.peakContext) / float64(*u.ContextWindowTokens))
 		}
 	}
 	return u
 }
 
-func formatPerResponseUsageDiagnostic(reqNum int, responseID, status string, u *providerTokenUsage, currentCtx, ctxWindow *int64) string {
-	var parts []string
-	parts = append(parts, fmt.Sprintf("req=#%d", reqNum))
-	if responseID != "" {
-		parts = append(parts, "resp="+responseID)
-	}
-	parts = append(parts, "status="+status)
-	if u.InputTokens != nil {
-		if u.CachedInputTokens != nil {
-			cached := *u.CachedInputTokens
-			in := *u.InputTokens
-			uncached := max(int64(0), in-cached)
-			if in > 0 {
-				parts = append(parts, fmt.Sprintf("in=%d (cached=%d uncached=%d hit=%.1f%%)", in, cached, uncached, 100*float64(cached)/float64(in)))
-			} else {
-				parts = append(parts, fmt.Sprintf("in=%d (cached=%d uncached=%d)", in, cached, uncached))
-			}
-		} else {
-			parts = append(parts, fmt.Sprintf("in=%d (cached=unavailable)", *u.InputTokens))
-		}
-	}
-	if u.OutputTokens != nil {
-		if u.ReasoningTokens != nil {
-			parts = append(parts, fmt.Sprintf("out=%d (reasoning=%d)", *u.OutputTokens, *u.ReasoningTokens))
-		} else {
-			parts = append(parts, fmt.Sprintf("out=%d", *u.OutputTokens))
-		}
-	}
-	if u.TotalTokens != nil {
-		parts = append(parts, fmt.Sprintf("total=%d", *u.TotalTokens))
-	}
-	if currentCtx != nil {
-		if ctxWindow != nil && *ctxWindow > 0 {
-			parts = append(parts, fmt.Sprintf("ctx=%d/%d (%.1f%%)", *currentCtx, *ctxWindow, 100*float64(*currentCtx)/float64(*ctxWindow)))
-		} else {
-			parts = append(parts, fmt.Sprintf("ctx=%d", *currentCtx))
-		}
-	}
-	return strings.Join(parts, " ")
-}
+func ptr[T any](v T) *T { return &v }
 
-func formatMissingUsageDiagnostic(reqNum int, responseID, status, quotaCode string) string {
-	var parts []string
-	parts = append(parts, fmt.Sprintf("req=#%d", reqNum))
-	if responseID != "" {
-		parts = append(parts, "resp="+responseID)
-	}
-	parts = append(parts, "status="+status)
-	if quotaCode != "" {
-		parts = append(parts, "code="+quotaCode)
-	}
-	parts = append(parts, "tokens=unavailable")
-	return strings.Join(parts, " ")
-}
-
-func formatRateLimitsDiagnostic(rl *execution.ProviderRateLimits) string {
-	if rl == nil {
+func sanitizeSafeID(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || len(s) > maxLen {
 		return ""
 	}
-	var parts []string
-	if rl.LimitName != "" {
-		parts = append(parts, "limit="+rl.LimitName)
-	} else if rl.LimitID != "" {
-		parts = append(parts, "limit="+rl.LimitID)
-	}
-	if rl.Primary != nil && rl.Primary.UsedPercent != nil {
-		p := fmt.Sprintf("primary=%.1f%%", *rl.Primary.UsedPercent)
-		if rl.Primary.WindowMinutes != nil {
-			p += fmt.Sprintf("/%dm", *rl.Primary.WindowMinutes)
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
 		}
-		parts = append(parts, p)
 	}
-	if rl.Secondary != nil && rl.Secondary.UsedPercent != nil {
-		s := fmt.Sprintf("secondary=%.1f%%", *rl.Secondary.UsedPercent)
-		if rl.Secondary.WindowMinutes != nil {
-			s += fmt.Sprintf("/%dm", *rl.Secondary.WindowMinutes)
-		}
-		parts = append(parts, s)
-	}
-	if rl.RateLimitReachedType != "" {
-		parts = append(parts, "reached="+rl.RateLimitReachedType)
-	}
-	if rl.RemainingRequests != nil && rl.LimitRequests != nil {
-		parts = append(parts, fmt.Sprintf("requests=%d/%d", *rl.RemainingRequests, *rl.LimitRequests))
-	}
-	if rl.RemainingTokens != nil && rl.LimitTokens != nil {
-		parts = append(parts, fmt.Sprintf("tokens=%d/%d", *rl.RemainingTokens, *rl.LimitTokens))
-	}
-	return strings.Join(parts, " ")
+	return s
 }

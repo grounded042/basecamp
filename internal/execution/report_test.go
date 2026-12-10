@@ -80,8 +80,6 @@ func TestInferenceUsageValidation(t *testing.T) {
 		ResponsesCompleted:        2,
 		ResponsesFailed:           1,
 		UsageStatus:               UsagePartial,
-		ResponsesWithUsage:        2,
-		ResponsesWithoutUsage:     1,
 		InputTokens:               i64(2000),
 		CachedInputTokens:         i64(1500),
 		UncachedInputTokens:       i64(500),

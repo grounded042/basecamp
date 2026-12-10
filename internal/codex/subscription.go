@@ -196,12 +196,12 @@ type subscription struct {
 
 // subscriptionCatalogJSON derives a single-model Codex catalog entry from the
 // pinned binary's bundled catalog, preserving native model instructions,
-// reasoning defaults, verbosity, truncation, and context/compaction metadata.
-// Only minimal documented overrides are applied:
-//   - tool_mode = "direct" (security boundary: disables host-side Code Mode)
-//   - delete default_service_tier (owner policy: prevents silent priority/fast tier)
-//   - supports_search_tool = false (SIWC provider requirement: tool_search unsupported)
-//   - strip interactive user-input experimental tools (unattended execution)
+// reasoning defaults, verbosity, truncation, tools, and context metadata.
+// Only minimal trust-boundary, spending, and accounting overrides are applied:
+//   - tool_mode = "direct" (host isolation: disables host-side Code Mode)
+//   - delete default_service_tier (owner spending: prevents silent priority tier)
+//   - supports_search_tool = false (external authority / SIWC: disables hosted tool_search)
+//   - delete multi_agent_version / multi_agent_reasoning_effort (single in-flight accounting)
 func subscriptionCatalogJSON(model string, native []byte) (string, int64, error) {
 	if err := validateSubscriptionModel(model); err != nil {
 		return "", 0, err
@@ -280,14 +280,11 @@ func subscriptionCatalogJSON(model string, native []byte) (string, int64, error)
 		return "", 0, errors.New("bundled Codex catalog omitted its tool output policy")
 	}
 
-	// Minimal documented security, owner-policy, and SIWC compatibility overrides.
+	// Minimal trust-boundary, spending, and accounting overrides.
 	entry["visibility"] = json.RawMessage(`"list"`)
 	entry["supported_in_api"] = json.RawMessage(`true`)
 	entry["tool_mode"] = json.RawMessage(`"direct"`)
 	entry["supports_search_tool"] = json.RawMessage(`false`)
-	entry["include_apps_usage_instructions"] = json.RawMessage(`false`)
-	entry["include_plugin_usage_instructions"] = json.RawMessage(`false`)
-	entry["experimental_supported_tools"] = json.RawMessage(`[]`)
 	delete(entry, "default_service_tier")
 	delete(entry, "multi_agent_version")
 	delete(entry, "multi_agent_reasoning_effort")

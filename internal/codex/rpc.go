@@ -145,53 +145,48 @@ func (r *rpc) send(ctx context.Context, method string, id int, params any) error
 }
 
 func parseCodexRateLimitNotification(params json.RawMessage) *execution.ProviderRateLimits {
+	type rpcWindow struct {
+		UsedPercent       *float64 `json:"usedPercent"`
+		WindowDurationMin *int64   `json:"windowDurationMins"`
+		ResetsAt          *int64   `json:"resetsAt"`
+	}
 	var notice struct {
 		RateLimits struct {
-			LimitID   string `json:"limitId"`
-			LimitName string `json:"limitName"`
-			PlanType  string `json:"planType"`
-			Primary   *struct {
-				UsedPercent       *float64 `json:"usedPercent"`
-				WindowDurationMin *int64   `json:"windowDurationMins"`
-				ResetsAt          *int64   `json:"resetsAt"`
-			} `json:"primary"`
-			Secondary *struct {
-				UsedPercent       *float64 `json:"usedPercent"`
-				WindowDurationMin *int64   `json:"windowDurationMins"`
-				ResetsAt          *int64   `json:"resetsAt"`
-			} `json:"secondary"`
-			Credits *struct {
-				HasCredits *bool  `json:"hasCredits"`
-				Unlimited  *bool  `json:"unlimited"`
+			LimitID              string     `json:"limitId"`
+			LimitName            string     `json:"limitName"`
+			PlanType             string     `json:"planType"`
+			Primary              *rpcWindow `json:"primary"`
+			Secondary            *rpcWindow `json:"secondary"`
+			RateLimitReachedType string     `json:"rateLimitReachedType"`
+			Credits              *struct {
+				HasCredits bool   `json:"hasCredits"`
+				Unlimited  bool   `json:"unlimited"`
 				Balance    string `json:"balance"`
 			} `json:"credits"`
-			RateLimitReachedType string `json:"rateLimitReachedType"`
 		} `json:"rateLimits"`
 	}
 	if json.Unmarshal(params, &notice) != nil {
 		return nil
 	}
 	src := notice.RateLimits
+	toWindow := func(w *rpcWindow) *execution.RateLimitWindow {
+		if w == nil || (w.UsedPercent == nil && w.WindowDurationMin == nil && w.ResetsAt == nil) {
+			return nil
+		}
+		return &execution.RateLimitWindow{
+			UsedPercent:   w.UsedPercent,
+			WindowMinutes: w.WindowDurationMin,
+			ResetsAt:      w.ResetsAt,
+		}
+	}
 	rl := &execution.ProviderRateLimits{
 		LimitID:              sanitizeSafeID(src.LimitID, 128),
 		LimitName:            sanitizeSafeID(src.LimitName, 128),
 		PlanType:             sanitizeSafeID(src.PlanType, 64),
+		Primary:              toWindow(src.Primary),
+		Secondary:            toWindow(src.Secondary),
 		RateLimitReachedType: sanitizeSafeID(src.RateLimitReachedType, 128),
 		UpdatedAt:            time.Now().UTC(),
-	}
-	if src.Primary != nil {
-		rl.Primary = convertRateLimitWindow(&rawRateLimitWindow{
-			UsedPercent:   src.Primary.UsedPercent,
-			WindowMinutes: src.Primary.WindowDurationMin,
-			ResetAt:       src.Primary.ResetsAt,
-		})
-	}
-	if src.Secondary != nil {
-		rl.Secondary = convertRateLimitWindow(&rawRateLimitWindow{
-			UsedPercent:   src.Secondary.UsedPercent,
-			WindowMinutes: src.Secondary.WindowDurationMin,
-			ResetAt:       src.Secondary.ResetsAt,
-		})
 	}
 	if src.Credits != nil {
 		rl.Credits = &execution.CreditsSnapshot{
@@ -200,7 +195,10 @@ func parseCodexRateLimitNotification(params json.RawMessage) *execution.Provider
 			Balance:    sanitizeSafeID(src.Credits.Balance, 64),
 		}
 	}
-	if !hasRateLimitInfo(rl) {
+	if rl.Primary == nil && rl.Secondary == nil && rl.Credits == nil && rl.RateLimitReachedType == "" && rl.PlanType == "" {
+		return nil
+	}
+	if !rl.Valid() {
 		return nil
 	}
 	return rl

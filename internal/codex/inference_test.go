@@ -70,7 +70,7 @@ func TestInferenceRejectsUnsupportedBody(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"wrong model", strings.Replace(requestBody, "reviewed", "other", 1)},
 		{"duplicate model key", `{"model":"reviewed","model":"other","stream":true,"store":false,"input":[]}`},
-		{"hosted tools in additional_tools", strings.Replace(requestBody, "exec_command", "web_search", 1)},
+		{"hosted tools in additional_tools", strings.Replace(requestBody, `{"type":"function","name":"exec_command"}`, `{"type":"web_search"}`, 1)},
 		{"hosted tools top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"web_search"}],"input":[]}`},
 		{"hosted code_interpreter top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"code_interpreter"}],"input":[]}`},
 		{"hosted mcp top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"mcp","server_label":"x"}],"input":[]}`},
@@ -113,7 +113,7 @@ func TestInferencePreservesNativeRequestSemanticsAndCachingHeaders(t *testing.T)
 	// Native Codex request with high reasoning, parallel tool calls, explicit
 	// prompt_cache_key, client_metadata, instructions, top-level worker tools,
 	// custom tool_choice, and specific field ordering.
-	nativeBody := `{"model":"reviewed","stream":true,"store":false,"instructions":"native instructions","tool_choice":"required","parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"auto"},"prompt_cache_key":"thr_abc123","client_metadata":{"codex_turn_state":"ts-1"},"tools":[{"type":"function","name":"exec_command"},{"type":"function","name":"update_plan"},{"type":"custom","name":"apply_patch"}],"input":[{"type":"message","role":"user","content":"implement feature"}]}`
+	nativeBody := `{"model":"reviewed","stream":true,"store":false,"instructions":"native instructions","tool_choice":"required","parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"auto"},"prompt_cache_key":"thr_abc123","client_metadata":{"codex_turn_state":"ts-1"},"tools":[{"type":"function","name":"exec_command"},{"type":"function","name":"update_plan"},{"type":"custom","name":"apply_patch"},{"type":"namespace","name":"clock","tools":[{"type":"function","name":"curr_time"}]}],"input":[{"type":"message","role":"user","content":"implement feature"}]}`
 
 	var gotBody string
 	var gotReqHeaders http.Header
@@ -200,30 +200,20 @@ func TestInferencePreservesNativeRequestSemanticsAndCachingHeaders(t *testing.T)
 	}
 
 	snap := gate.tracker().snapshot()
-	if snap.Model != "reviewed" || snap.ServerModel != "reviewed-2026-12" || snap.ReasoningEffort != "high" {
+	if snap.Model != "reviewed" || snap.ReasoningEffort != "high" {
 		t.Fatalf("unexpected model/effort analytics: %+v", snap)
 	}
-	if snap.UsageStatus != execution.UsageComplete || snap.RequestsDispatched != 1 || snap.ResponsesCompleted != 1 ||
-		snap.InputTokens == nil || *snap.InputTokens != 1000 ||
-		snap.CachedInputTokens == nil || *snap.CachedInputTokens != 800 ||
-		snap.UncachedInputTokens == nil || *snap.UncachedInputTokens != 200 ||
-		snap.OutputTokens == nil || *snap.OutputTokens != 200 ||
-		snap.ReasoningTokens == nil || *snap.ReasoningTokens != 50 ||
-		snap.TotalTokens == nil || *snap.TotalTokens != 1200 ||
-		snap.InputCacheHitRate == nil || *snap.InputCacheHitRate != 0.8 {
-		t.Fatalf("unexpected token analytics: %+v", snap)
-	}
-	if snap.RateLimits == nil || snap.RateLimits.Primary == nil || snap.RateLimits.Primary.UsedPercent == nil || *snap.RateLimits.Primary.UsedPercent != 42.5 {
-		t.Fatalf("expected provider rate limits captured from headers, got %+v", snap.RateLimits)
+	if snap.RequestsDispatched != 1 || snap.ResponsesCompleted != 1 ||
+		snap.UsageStatus != execution.UsageUnavailable || snap.InputTokens != nil || snap.RateLimits != nil {
+		t.Fatalf("guard-only call should record transport counts and leave token/rate-limit analytics to native Codex notifications: %+v", snap)
 	}
 }
 
 func TestInferenceQuotaExhaustionInsideHTTP200Stream(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		sseBody   string
-		wantCode  string
-		wantUsage bool
+		name     string
+		sseBody  string
+		wantCode string
 	}{
 		{
 			name: "response.failed subscription_sharing_usage_limit_exceeded",
@@ -232,10 +222,9 @@ func TestInferenceQuotaExhaustionInsideHTTP200Stream(t *testing.T) {
 			wantCode: "subscription_sharing_usage_limit_exceeded",
 		},
 		{
-			name:      "response.failed insufficient_quota with partial usage",
-			sseBody:   "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_q2\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exceeded\"},\"usage\":{\"input_tokens\":500,\"input_tokens_details\":{\"cached_tokens\":400},\"output_tokens\":0,\"total_tokens\":500}}}\n\n",
-			wantCode:  "insufficient_quota",
-			wantUsage: true,
+			name:     "response.failed insufficient_quota",
+			sseBody:  "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_q2\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exceeded\"}}}\n\n",
+			wantCode: "insufficient_quota",
 		},
 		{
 			name:     "top-level error event subscription_sharing_usage_limit_exceeded",
@@ -282,17 +271,9 @@ func TestInferenceQuotaExhaustionInsideHTTP200Stream(t *testing.T) {
 			}
 			snap := gate.tracker().snapshot()
 			if snap.RequestsDispatched != 1 || snap.ResponsesFailed != 1 || snap.ResponsesCompleted != 0 ||
-				snap.Retries != 0 || snap.QuotaErrorCode != tc.wantCode {
+				snap.Retries != 0 || snap.QuotaErrorCode != tc.wantCode ||
+				snap.InputTokens != nil || snap.UsageStatus != execution.UsageUnavailable {
 				t.Fatalf("unexpected exhaustion analytics: %+v", snap)
-			}
-			if tc.wantUsage {
-				if snap.InputTokens == nil || *snap.InputTokens != 500 || snap.UsageStatus != execution.UsageComplete {
-					t.Fatalf("expected partial/reported usage preserved on quota error, got %+v", snap)
-				}
-			} else {
-				if snap.InputTokens != nil || snap.UsageStatus != execution.UsageUnavailable {
-					t.Fatalf("expected unavailable usage when omitted on quota failure, got %+v", snap)
-				}
 			}
 			if len(usages) == 0 || usages[len(usages)-1].QuotaErrorCode != tc.wantCode {
 				t.Fatalf("usage observer did not persist final exhaustion snapshot: %+v", usages)
@@ -317,7 +298,7 @@ func TestInferenceTransientStreamErrorPreservesNativeRetries(t *testing.T) {
 			), nil
 		default:
 			return inferenceResponse(http.StatusOK,
-				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"input_tokens\":600,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens\":100,\"total_tokens\":700}}}\n\n",
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\"}}\n\n",
 			), nil
 		}
 	})
@@ -333,13 +314,19 @@ func TestInferenceTransientStreamErrorPreservesNativeRetries(t *testing.T) {
 	if err := gate.result(nil); err != nil {
 		t.Fatalf("expected recovery after transient stream errors, got %v", err)
 	}
+	// Simulate the native Codex notification emitted for the successful response.
+	gate.tracker().recordCodexTokenUsage(gate.observe,
+		codexTokenBreakdown{TotalTokens: 700, InputTokens: 600, CachedInputTokens: 300, OutputTokens: 100},
+		codexTokenBreakdown{TotalTokens: 700, InputTokens: 600, CachedInputTokens: 300, OutputTokens: 100},
+		nil,
+	)
 	snap := gate.tracker().snapshot()
 	if hits != 3 || snap.RequestsDispatched != 3 || snap.ResponsesInterrupted != 2 || snap.ResponsesCompleted != 1 || snap.Retries != 2 {
 		t.Fatalf("unexpected retry analytics: hits=%d snap=%+v", hits, snap)
 	}
-	// Two transient streams lacked usage -> status must honestly be partial!
-	if snap.UsageStatus != execution.UsagePartial || snap.ResponsesWithUsage != 1 || snap.ResponsesWithoutUsage != 2 {
-		t.Fatalf("expected partial usage status after missing-usage retries, got %+v", snap)
+	// Two transient streams were interrupted -> status must honestly be partial!
+	if snap.UsageStatus != execution.UsagePartial {
+		t.Fatalf("expected partial usage status after interrupted retries, got %+v", snap)
 	}
 	if snap.InputTokens == nil || *snap.InputTokens != 600 || snap.ReasoningTokens != nil {
 		t.Fatalf("unexpected token breakdown (reasoning should stay nil when omitted): %+v", snap)
@@ -357,46 +344,31 @@ func TestUsageTrackerDeduplicationCompactionAndMissingData(t *testing.T) {
 	tr := newUsageTracker("gpt-6.2-sol")
 	ctx := t.Context()
 
-	// Before any response reports usage: explicitly unavailable, nil token pointers.
+	// Before Codex emits any token update: explicitly unavailable, nil token pointers.
 	if s := tr.snapshot(); s.UsageStatus != execution.UsageUnavailable || s.InputTokens != nil || s.OutputTokens != nil || s.TotalTokens != nil {
 		t.Fatalf("initial usage must be unavailable with nil pointers: %+v", s)
 	}
 
-	req1 := tr.recordDispatch(ctx, "medium")
-	i64 := func(v int64) *int64 { return &v }
-	u1 := &providerTokenUsage{
-		InputTokens:       i64(10000),
-		CachedInputTokens: i64(8000),
-		OutputTokens:      i64(500),
-		ReasoningTokens:   i64(150),
-		TotalTokens:       i64(10500),
-	}
-	tr.recordResponseOutcome(ctx, req1, "completed", "resp_1", u1, false, "", false)
-	// Duplicate response_id must not double-count tokens!
-	tr.recordResponseOutcome(ctx, req1, "completed", "resp_1", u1, false, "", false)
-
-	// Codex emits thread/tokenUsage/updated with cumulative total AND modelContextWindow.
-	// Provider SSE totals must NOT be double-counted or overwritten by Codex's cumulative total!
 	win := int64(272000)
-	codexTotal := codexTokenBreakdown{TotalTokens: 10500, InputTokens: 10000, CachedInputTokens: 8000, OutputTokens: 500, ReasoningOutputTokens: 150}
-	codexLast1 := codexTokenBreakdown{TotalTokens: 10500, InputTokens: 10000, CachedInputTokens: 8000, OutputTokens: 500}
-	tr.recordCodexTokenUsage(ctx, codexTotal, codexLast1, &win)
-	// Duplicate identical Codex notification is a no-op.
-	tr.recordCodexTokenUsage(ctx, codexTotal, codexLast1, &win)
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	codex1 := codexTokenBreakdown{TotalTokens: 10500, InputTokens: 10000, CachedInputTokens: 8000, OutputTokens: 500, ReasoningOutputTokens: 150}
+	tr.recordCodexTokenUsage(ctx, codex1, codex1, &win)
+	// Duplicate identical Codex notification must not double-count or advance tokenUpdates.
+	tr.recordCodexTokenUsage(ctx, codex1, codex1, &win)
 
 	// Second request grows context to 90,000, then compaction drops current context to 25,000.
-	req2 := tr.recordDispatch(ctx, "medium")
-	u2 := &providerTokenUsage{
-		InputTokens:       i64(88000),
-		CachedInputTokens: i64(70000),
-		OutputTokens:      i64(2000),
-		ReasoningTokens:   i64(600),
-		TotalTokens:       i64(90000),
-	}
-	tr.recordResponseOutcome(ctx, req2, "completed", "resp_2", u2, false, "", false)
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	codexTotal2 := codexTokenBreakdown{TotalTokens: 100500, InputTokens: 98000, CachedInputTokens: 78000, OutputTokens: 2500, ReasoningOutputTokens: 750}
+	codexLast2 := codexTokenBreakdown{TotalTokens: 90000, InputTokens: 88000, CachedInputTokens: 70000, OutputTokens: 2000, ReasoningOutputTokens: 600}
+	tr.recordCodexTokenUsage(ctx, codexTotal2, codexLast2, &win)
 	tr.recordCompaction(ctx)
 	codexLastAfterCompact := codexTokenBreakdown{TotalTokens: 25000, InputTokens: 24000, CachedInputTokens: 0, OutputTokens: 1000}
-	tr.recordCodexTokenUsage(ctx, codexTokenBreakdown{TotalTokens: 100500, InputTokens: 98000, OutputTokens: 2500}, codexLastAfterCompact, &win)
+	tr.recordCodexTokenUsage(ctx, codexTotal2, codexLastAfterCompact, &win)
+
+	// Guard against synthetic fill_to_context_window reset overwriting cumulative totals.
+	tr.recordCodexTokenUsage(ctx, codexTokenBreakdown{TotalTokens: win, InputTokens: 0, OutputTokens: 0}, codexLastAfterCompact, &win)
 
 	s := tr.snapshot()
 	if s.UsageStatus != execution.UsageComplete {
@@ -404,7 +376,7 @@ func TestUsageTrackerDeduplicationCompactionAndMissingData(t *testing.T) {
 	}
 	if *s.InputTokens != 98000 || *s.CachedInputTokens != 78000 || *s.UncachedInputTokens != 20000 ||
 		*s.OutputTokens != 2500 || *s.ReasoningTokens != 750 || *s.TotalTokens != 100500 {
-		t.Fatalf("unexpected summed tokens (possible double-counting): %+v", s)
+		t.Fatalf("unexpected cumulative tokens: %+v", s)
 	}
 	if s.CurrentContextTokens == nil || *s.CurrentContextTokens != 25000 ||
 		s.PeakContextTokens == nil || *s.PeakContextTokens != 90000 ||
@@ -418,15 +390,21 @@ func TestUsageTrackerDeduplicationCompactionAndMissingData(t *testing.T) {
 			s.CurrentContextUtilization, s.PeakContextUtilization)
 	}
 
-	// Explicit zero reporting must stay 0 (non-nil), distinct from unavailable.
+	// Extra completed response without a matching token update marks status partial.
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	if sp := tr.snapshot(); sp.UsageStatus != execution.UsagePartial {
+		t.Fatalf("expected partial status when completed responses exceed token updates: %+v", sp)
+	}
+
+	// Explicit zero reporting must stay 0 (non-nil), while reasoning/hit-rate stay nil.
 	trZero := newUsageTracker("gpt-6.2-sol")
-	r0 := trZero.recordDispatch(ctx, "")
-	trZero.recordResponseOutcome(ctx, r0, "completed", "resp_zero", &providerTokenUsage{
-		InputTokens: i64(0), OutputTokens: i64(0), TotalTokens: i64(0),
-	}, false, "", false)
+	trZero.recordDispatch(ctx, "")
+	trZero.recordOutcome(ctx, "completed", false, "")
+	trZero.recordCodexTokenUsage(ctx, codexTokenBreakdown{}, codexTokenBreakdown{}, nil)
 	sz := trZero.snapshot()
 	if sz.UsageStatus != execution.UsageComplete || sz.InputTokens == nil || *sz.InputTokens != 0 ||
-		sz.CachedInputTokens != nil || sz.ReasoningTokens != nil || sz.InputCacheHitRate != nil {
+		sz.ReasoningTokens != nil || sz.InputCacheHitRate != nil {
 		t.Fatalf("explicit zero vs omitted detail mismatch: %+v", sz)
 	}
 }

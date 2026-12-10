@@ -17,24 +17,21 @@ const (
 	UsageComplete    UsageStatus = "complete"
 )
 
-// RateLimitWindow represents one provider-reported quota/rate-limit window
-// (for example, Codex primary 5-hour or secondary weekly rolling windows).
+// RateLimitWindow represents one provider-reported quota window forwarded by Codex.
 type RateLimitWindow struct {
 	UsedPercent   *float64 `json:"used_percent,omitempty"`
 	WindowMinutes *int64   `json:"window_minutes,omitempty"`
 	ResetsAt      *int64   `json:"resets_at,omitempty"`
 }
 
-// CreditsSnapshot holds provider-reported credit metadata when supplied by the
-// provider, without inferring billing or currency values.
+// CreditsSnapshot holds provider-reported credit metadata when reported by Codex.
 type CreditsSnapshot struct {
-	HasCredits *bool  `json:"has_credits,omitempty"`
-	Unlimited  *bool  `json:"unlimited,omitempty"`
+	HasCredits bool   `json:"has_credits"`
+	Unlimited  bool   `json:"unlimited"`
 	Balance    string `json:"balance,omitempty"`
 }
 
-// ProviderRateLimits holds provider-reported quota or rate-limit metadata
-// observed from response headers, SSE events, or Codex app-server updates.
+// ProviderRateLimits mirrors Codex's native account/rateLimits/updated snapshot.
 type ProviderRateLimits struct {
 	LimitID              string           `json:"limit_id,omitempty"`
 	LimitName            string           `json:"limit_name,omitempty"`
@@ -43,21 +40,13 @@ type ProviderRateLimits struct {
 	Secondary            *RateLimitWindow `json:"secondary,omitempty"`
 	Credits              *CreditsSnapshot `json:"credits,omitempty"`
 	RateLimitReachedType string           `json:"rate_limit_reached_type,omitempty"`
-	LimitRequests        *int64           `json:"limit_requests,omitempty"`
-	RemainingRequests    *int64           `json:"remaining_requests,omitempty"`
-	ResetRequests        string           `json:"reset_requests,omitempty"`
-	LimitTokens          *int64           `json:"limit_tokens,omitempty"`
-	RemainingTokens      *int64           `json:"remaining_tokens,omitempty"`
-	ResetTokens          string           `json:"reset_tokens,omitempty"`
 	UpdatedAt            time.Time        `json:"updated_at,omitzero"`
 }
 
 // InferenceUsage captures durable, secret-free per-job inference analytics.
-// Pointer fields distinguish omitted/unavailable metrics (nil) from explicit
-// provider-reported zero values.
+// Pointer fields distinguish omitted/unavailable metrics (nil) from explicit zeros.
 type InferenceUsage struct {
 	Model           string `json:"model,omitempty"`
-	ServerModel     string `json:"server_model,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
 	RequestsDispatched   int `json:"requests_dispatched"`
@@ -66,9 +55,7 @@ type InferenceUsage struct {
 	ResponsesInterrupted int `json:"responses_interrupted"`
 	Retries              int `json:"retries"`
 
-	UsageStatus           UsageStatus `json:"usage_status"`
-	ResponsesWithUsage    int         `json:"responses_with_usage"`
-	ResponsesWithoutUsage int         `json:"responses_without_usage,omitempty"`
+	UsageStatus UsageStatus `json:"usage_status"`
 
 	InputTokens         *int64   `json:"input_tokens,omitempty"`
 	CachedInputTokens   *int64   `json:"cached_input_tokens,omitempty"`
@@ -89,74 +76,56 @@ type InferenceUsage struct {
 	RateLimits     *ProviderRateLimits `json:"rate_limits,omitempty"`
 }
 
-// Clone returns a deep copy of u safe for concurrent retention or persistence.
 func (u *InferenceUsage) Clone() *InferenceUsage {
 	if u == nil {
 		return nil
 	}
 	cp := *u
-	cp.InputTokens = cloneInt64Ptr(u.InputTokens)
-	cp.CachedInputTokens = cloneInt64Ptr(u.CachedInputTokens)
-	cp.UncachedInputTokens = cloneInt64Ptr(u.UncachedInputTokens)
-	cp.OutputTokens = cloneInt64Ptr(u.OutputTokens)
-	cp.ReasoningTokens = cloneInt64Ptr(u.ReasoningTokens)
-	cp.TotalTokens = cloneInt64Ptr(u.TotalTokens)
-	cp.InputCacheHitRate = cloneFloat64Ptr(u.InputCacheHitRate)
-	cp.ContextWindowTokens = cloneInt64Ptr(u.ContextWindowTokens)
-	cp.CurrentContextTokens = cloneInt64Ptr(u.CurrentContextTokens)
-	cp.PeakContextTokens = cloneInt64Ptr(u.PeakContextTokens)
-	cp.CurrentContextUtilization = cloneFloat64Ptr(u.CurrentContextUtilization)
-	cp.PeakContextUtilization = cloneFloat64Ptr(u.PeakContextUtilization)
+	cp.InputTokens = copyPtr(u.InputTokens)
+	cp.CachedInputTokens = copyPtr(u.CachedInputTokens)
+	cp.UncachedInputTokens = copyPtr(u.UncachedInputTokens)
+	cp.OutputTokens = copyPtr(u.OutputTokens)
+	cp.ReasoningTokens = copyPtr(u.ReasoningTokens)
+	cp.TotalTokens = copyPtr(u.TotalTokens)
+	cp.InputCacheHitRate = copyPtr(u.InputCacheHitRate)
+	cp.ContextWindowTokens = copyPtr(u.ContextWindowTokens)
+	cp.CurrentContextTokens = copyPtr(u.CurrentContextTokens)
+	cp.PeakContextTokens = copyPtr(u.PeakContextTokens)
+	cp.CurrentContextUtilization = copyPtr(u.CurrentContextUtilization)
+	cp.PeakContextUtilization = copyPtr(u.PeakContextUtilization)
 	cp.RateLimits = u.RateLimits.Clone()
 	return &cp
 }
 
-// Clone returns a deep copy of r.
 func (r *ProviderRateLimits) Clone() *ProviderRateLimits {
 	if r == nil {
 		return nil
 	}
 	cp := *r
-	if r.Primary != nil {
-		w := *r.Primary
-		w.UsedPercent = cloneFloat64Ptr(r.Primary.UsedPercent)
-		w.WindowMinutes = cloneInt64Ptr(r.Primary.WindowMinutes)
-		w.ResetsAt = cloneInt64Ptr(r.Primary.ResetsAt)
-		cp.Primary = &w
-	}
-	if r.Secondary != nil {
-		w := *r.Secondary
-		w.UsedPercent = cloneFloat64Ptr(r.Secondary.UsedPercent)
-		w.WindowMinutes = cloneInt64Ptr(r.Secondary.WindowMinutes)
-		w.ResetsAt = cloneInt64Ptr(r.Secondary.ResetsAt)
-		cp.Secondary = &w
-	}
-	if r.Credits != nil {
-		c := *r.Credits
-		c.HasCredits = cloneBoolPtr(r.Credits.HasCredits)
-		c.Unlimited = cloneBoolPtr(r.Credits.Unlimited)
-		cp.Credits = &c
-	}
-	cp.LimitRequests = cloneInt64Ptr(r.LimitRequests)
-	cp.RemainingRequests = cloneInt64Ptr(r.RemainingRequests)
-	cp.LimitTokens = cloneInt64Ptr(r.LimitTokens)
-	cp.RemainingTokens = cloneInt64Ptr(r.RemainingTokens)
+	cp.Primary = cloneWindow(r.Primary)
+	cp.Secondary = cloneWindow(r.Secondary)
+	cp.Credits = copyPtr(r.Credits)
 	return &cp
 }
 
-// Valid checks that persisted usage analytics stay bounded, non-negative, and
-// free of control characters or invalid floating-point values.
+func cloneWindow(w *RateLimitWindow) *RateLimitWindow {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	cp.UsedPercent, cp.WindowMinutes, cp.ResetsAt = copyPtr(w.UsedPercent), copyPtr(w.WindowMinutes), copyPtr(w.ResetsAt)
+	return &cp
+}
+
 func (u *InferenceUsage) Valid() bool {
 	if u == nil {
 		return true
 	}
-	if !safeShortText(u.Model, 200) || !safeShortText(u.ServerModel, 200) ||
-		!safeShortText(u.ReasoningEffort, 64) || !safeShortText(u.QuotaErrorCode, 128) {
+	if !safeShortText(u.Model, 200) || !safeShortText(u.ReasoningEffort, 64) || !safeShortText(u.QuotaErrorCode, 128) {
 		return false
 	}
 	if u.RequestsDispatched < 0 || u.ResponsesCompleted < 0 || u.ResponsesFailed < 0 ||
-		u.ResponsesInterrupted < 0 || u.Retries < 0 || u.ResponsesWithUsage < 0 ||
-		u.ResponsesWithoutUsage < 0 || u.ContextCompactions < 0 {
+		u.ResponsesInterrupted < 0 || u.Retries < 0 || u.ContextCompactions < 0 {
 		return false
 	}
 	switch u.UsageStatus {
@@ -184,14 +153,12 @@ func (u *InferenceUsage) Valid() bool {
 	return u.RateLimits.Valid()
 }
 
-// Valid checks that provider rate-limit metadata is bounded and well-formed.
 func (r *ProviderRateLimits) Valid() bool {
 	if r == nil {
 		return true
 	}
 	if !safeShortText(r.LimitID, 128) || !safeShortText(r.LimitName, 128) ||
-		!safeShortText(r.PlanType, 64) || !safeShortText(r.RateLimitReachedType, 128) ||
-		!safeShortText(r.ResetRequests, 64) || !safeShortText(r.ResetTokens, 64) {
+		!safeShortText(r.PlanType, 64) || !safeShortText(r.RateLimitReachedType, 128) {
 		return false
 	}
 	for _, w := range []*RateLimitWindow{r.Primary, r.Secondary} {
@@ -201,48 +168,18 @@ func (r *ProviderRateLimits) Valid() bool {
 		if w.UsedPercent != nil && (math.IsNaN(*w.UsedPercent) || math.IsInf(*w.UsedPercent, 0) || *w.UsedPercent < 0) {
 			return false
 		}
-		if w.WindowMinutes != nil && *w.WindowMinutes < 0 {
-			return false
-		}
-		if w.ResetsAt != nil && *w.ResetsAt < 0 {
+		if (w.WindowMinutes != nil && *w.WindowMinutes < 0) || (w.ResetsAt != nil && *w.ResetsAt < 0) {
 			return false
 		}
 	}
-	if r.Credits != nil && !safeShortText(r.Credits.Balance, 64) {
-		return false
-	}
-	for _, p := range []*int64{r.LimitRequests, r.RemainingRequests, r.LimitTokens, r.RemainingTokens} {
-		if p != nil && *p < 0 {
-			return false
-		}
-	}
-	return true
+	return r.Credits == nil || safeShortText(r.Credits.Balance, 64)
 }
 
 func safeShortText(s string, maxLen int) bool {
-	if len(s) > maxLen {
-		return false
-	}
-	return !strings.ContainsAny(s, "\r\n\x00")
+	return len(s) <= maxLen && !strings.ContainsAny(s, "\r\n\x00")
 }
 
-func cloneInt64Ptr(p *int64) *int64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneFloat64Ptr(p *float64) *float64 {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneBoolPtr(p *bool) *bool {
+func copyPtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}
