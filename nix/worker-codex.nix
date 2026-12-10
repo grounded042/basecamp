@@ -45,6 +45,37 @@
 in {
   imports = [./worker-job.nix];
 
+  # The executor and NixOS login shells both use /run/current-system/sw/bin.
+  # Keep these in the system profile as well as in the image closure.
+  environment.systemPackages = with pkgs; [
+    gitMinimal
+    ripgrep
+    python3
+    go
+    stdenv.cc
+    binutils
+    gnumake
+    curl
+    file
+    jq
+    util-linux
+  ];
+
+  # Exercise Basecamp's fixed trusted-side Git path and the existing test
+  # fixtures in this NixOS guest, where /usr/bin normally only has env.
+  systemd.tmpfiles.rules =
+    [
+      "L /bin/cat - - - - ${pkgs.coreutils}/bin/cat"
+      "L /usr/bin/git - - - - ${pkgs.gitMinimal}/bin/git"
+    ]
+    ++ map (name: "L /usr/bin/${name} - - - - ${pkgs.coreutils}/bin/${name}") [
+      "false"
+      "id"
+      "printenv"
+      "touch"
+      "true"
+    ];
+
   image.repart.name = lib.mkForce "basecamp-worker-codex";
   systemd.services.basecamp-job.requires = lib.mkForce ["dev-vdb.device"];
   systemd.services.basecamp-job.after = lib.mkForce ["local-fs.target" "dev-vdb.device"];

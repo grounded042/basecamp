@@ -85,6 +85,10 @@ func run(git, executor, shell string) (resultErr error) {
 	cmd.Env = []string{
 		"HOME=" + home, "CODEX_HOME=" + home, "SHELL=" + shell,
 		"PATH=/run/current-system/sw/bin:/usr/bin:/bin",
+		// Go needs writable caches outside the exported workspace and must
+		// use the toolchain and dependencies already available in the VM.
+		"GOCACHE=/tmp/basecamp-go-build", "GOPATH=/tmp/basecamp-go",
+		"GOTOOLCHAIN=local", "GOPROXY=off",
 	}
 	cmd.Dir = repo.Workspace
 	cmd.Stdout, cmd.Stderr = diagnostic, diagnostic
