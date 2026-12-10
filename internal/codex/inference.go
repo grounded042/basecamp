@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,9 +20,24 @@ import (
 	"github.com/grounded042/basecamp/internal/siwc"
 )
 
-const (
-	inferencePath = "/v1/responses"
-)
+const inferencePath = "/v1/responses"
+
+// safeOutboundHeaders preserves Codex session, cache-routing, and protocol
+// headers (along with any X-Codex-* header) while stripping credentials,
+// cookies, and tenant overrides.
+var safeOutboundHeaders = []string{
+	"Session-Id", "Thread-Id", "X-Client-Request-Id",
+	"X-Openai-Internal-Codex-Responses-Lite", "X-Openai-Subagent",
+	"X-Responsesapi-Include-Timing-Metrics", "Openai-Beta", "Originator",
+	"User-Agent", "Traceparent", "Tracestate",
+}
+
+// safeInboundHeaders forwards reasoning-accounting, correlation, and retry
+// headers (along with X-Codex-* and X-Ratelimit-* headers) back to Codex.
+var safeInboundHeaders = []string{
+	"X-Reasoning-Included", "Openai-Model", "X-Openai-Model",
+	"X-Request-Id", "X-Models-Etag", "Retry-After",
+}
 
 type inference struct {
 	host, path        string
@@ -33,6 +50,7 @@ type inference struct {
 	maxRequests       int // 0 = unset (no arbitrary cap)
 	now               func() time.Time
 	transport         http.RoundTripper
+	usage             *usageTracker
 	mu                sync.Mutex
 	started, finished int
 	interrupted       int
@@ -48,6 +66,15 @@ func (g *inference) currentTime() time.Time {
 		return g.now()
 	}
 	return time.Now()
+}
+
+func (g *inference) tracker() *usageTracker {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.usage == nil {
+		g.usage = newUsageTracker(g.model)
+	}
+	return g.usage
 }
 
 func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -69,8 +96,6 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	case g.active:
-		// A reconnect can arrive while the preceding handler is unwinding.
-		// Keep one body and one upstream request in flight per job.
 		g.mu.Unlock()
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -95,10 +120,10 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "request denied", http.StatusBadRequest)
 		return
 	}
-	body, size, err := g.stageRequest(r.Body)
+	body, size, effort, err := g.stageRequest(r.Body)
 	if err != nil {
 		if r.Context().Err() != nil {
-			return // The local connection broke before provider dispatch.
+			return
 		}
 		g.failWith(execution.RequestDenied, 0, err)
 		http.Error(w, "request denied", http.StatusBadRequest)
@@ -119,8 +144,11 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
+	copySafeHeaders(req.Header, r.Header, safeOutboundHeaders, "x-codex-")
+	if req.Header.Get("Originator") == "" {
+		req.Header.Set("Originator", "basecamp")
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Originator", "basecamp")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.ContentLength = size
@@ -139,21 +167,24 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	g.started++
 	g.mu.Unlock()
+	tracker := g.tracker()
+	tracker.recordDispatch(g.observe, effort)
 
 	// One POST per accounting event. RoundTrip cannot follow redirects.
 	resp, err := g.transport.RoundTrip(req)
 	if err != nil {
-		if g.observe != nil {
-			execution.Detail(g.observe, "Inference transport", err.Error(), token, g.localToken)
-		}
+		execution.Detail(g.observe, "Inference transport", err.Error(), token, g.localToken)
 		switch {
 		case g.observe != nil && g.observe.Err() != nil:
+			tracker.recordOutcome(g.observe, "interrupted", false, "")
 			g.failWith(execution.ProviderUnavailable, 0, context.Cause(g.observe))
 		case !connected.Load():
+			tracker.recordOutcome(g.observe, "interrupted", true, "")
 			g.interrupt(execution.ProviderConnectFailed, 0, errors.New("subscription provider connection failed before sending the request"), false)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		default:
+			tracker.recordOutcome(g.observe, "failed", false, "")
 			g.failWith(execution.ProviderUnavailable, 0, errors.New("subscription provider connection ended without a response; upstream request outcome unknown"))
 		}
 		w.WriteHeader(http.StatusBadGateway)
@@ -161,11 +192,10 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		g.rejectResponse(w, resp.StatusCode)
+		g.rejectResponse(w, resp)
 		return
 	}
-	// Codex owns SSE parsing and retry behavior. The provider sometimes
-	// omits Content-Type, so supply the requested protocol as the default.
+
 	media := resp.Header.Get("Content-Type")
 	if media == "" {
 		media = "text/event-stream"
@@ -174,18 +204,51 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" {
 		w.Header().Set("Content-Encoding", encoding)
 	}
+	copySafeHeaders(w.Header(), resp.Header, safeInboundHeaders, "x-codex-", "x-ratelimit-")
 	w.WriteHeader(http.StatusOK)
-	n, err := streamResponse(w, resp.Body)
-	if err != nil && r.Context().Err() == nil && g.observe != nil {
+
+	// Stream bytes directly to Codex while watching only for terminal provider
+	// refusal codes (such as subscription_sharing_usage_limit_exceeded) in SSE.
+	var streamErrKind providerErrorKind
+	var streamErrCode string
+	scanner := &streamErrorScanner{onError: func(kind providerErrorKind, code string) {
+		streamErrKind, streamErrCode = kind, code
+		switch kind {
+		case errQuotaExhausted:
+			g.failWith(execution.ProviderUsageExhausted, http.StatusOK,
+				fmt.Errorf("subscription provider usage limit reached (%s); check ChatGPT Settings -> Usage", code))
+		case errCredential:
+			g.failWith(execution.ProviderCredential, http.StatusOK,
+				fmt.Errorf("subscription provider rejected credentials (%s)", code))
+		case errRejected:
+			g.failWith(execution.ProviderRejected, http.StatusOK,
+				fmt.Errorf("subscription provider rejected inference (%s)", code))
+		}
+	}}
+	n, err := streamResponse(w, resp.Body, scanner)
+	scanner.flush()
+	if err != nil && r.Context().Err() == nil {
 		execution.Detail(g.observe, "Inference stream", err.Error(), token, g.localToken)
 	}
+
 	switch {
 	case g.observe != nil && g.observe.Err() != nil:
+		tracker.recordOutcome(g.observe, "interrupted", false, "")
 		g.failWith(execution.StreamInvalid, 0, context.Cause(g.observe))
+	case streamErrKind == errQuotaExhausted:
+		tracker.recordOutcome(g.observe, "failed", false, streamErrCode)
+		execution.Progress(g.observe, fmt.Sprintf("Subscription usage limit reached (%s). Further inference blocked; check ChatGPT Settings -> Usage.", streamErrCode))
+	case streamErrKind == errCredential || streamErrKind == errRejected:
+		tracker.recordOutcome(g.observe, "failed", false, "")
+	case streamErrKind == errTransient:
+		tracker.recordOutcome(g.observe, "interrupted", true, "")
+		msg := "subscription provider returned a transient stream error"
+		if streamErrCode != "" {
+			msg = fmt.Sprintf("subscription provider returned transient stream error (%s)", streamErrCode)
+		}
+		g.interrupt(execution.ProviderStreamTransient, http.StatusOK, errors.New(msg), n > 0)
 	case err == nil || (r.Context().Err() != nil && n > 0):
-		// Codex closes the body after the terminal event, even if the
-		// provider keeps the connection open. Forwarded is transport
-		// evidence; the app-server separately confirms turn completion.
+		tracker.recordOutcome(g.observe, "completed", false, "")
 		g.mu.Lock()
 		g.finished++
 		g.streamed = g.streamed || n > 0
@@ -194,23 +257,67 @@ func (g *inference) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		g.mu.Unlock()
 	default:
+		tracker.recordOutcome(g.observe, "interrupted", true, "")
 		g.interrupt(execution.StreamInterrupted, 0, errors.New("subscription event stream interrupted after HTTP 200"), n > 0)
 	}
 }
 
-func (g *inference) rejectResponse(w http.ResponseWriter, status int) {
+func copySafeHeaders(dst, src http.Header, names []string, prefixes ...string) {
+	for _, name := range names {
+		for _, v := range src.Values(name) {
+			if v != "" {
+				dst.Add(name, v)
+			}
+		}
+	}
+	for name, vals := range src {
+		lower := strings.ToLower(name)
+		for _, p := range prefixes {
+			if strings.HasPrefix(lower, p) {
+				for _, v := range vals {
+					if v != "" {
+						dst.Add(name, v)
+					}
+				}
+				break
+			}
+		}
+	}
+}
+
+func (g *inference) rejectResponse(w http.ResponseWriter, resp *http.Response) {
+	status := resp.StatusCode
+	errKind, errCode := parseBoundedErrorCode(resp.Body)
+	tracker := g.tracker()
+
 	reason := execution.ProviderRejected
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		reason = execution.ProviderCredential
+		if errKind == errRejected {
+			reason = execution.ProviderRejected
+		}
 	case http.StatusTooManyRequests:
-		reason = execution.ProviderUsageExhausted
+		code := errCode
+		if code == "" {
+			code = "http_429"
+		}
+		tracker.recordOutcome(g.observe, "failed", false, code)
+		execution.Progress(g.observe, fmt.Sprintf("Subscription usage limit reached (%s). Further inference blocked; check ChatGPT Settings -> Usage.", code))
+		g.failWith(execution.ProviderUsageExhausted, status, fmt.Errorf("subscription provider usage limit reached (HTTP %d, %s); check ChatGPT Settings -> Usage", status, code))
+		w.WriteHeader(http.StatusBadGateway)
+		return
 	case http.StatusRequestTimeout, http.StatusInternalServerError, http.StatusBadGateway,
 		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		tracker.recordOutcome(g.observe, "interrupted", true, "")
+		if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
 		g.interrupt(execution.ProviderTransient, status, fmt.Errorf("subscription provider temporarily unavailable (HTTP %d)", status), false)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	tracker.recordOutcome(g.observe, "failed", false, "")
 	g.failWith(reason, status, fmt.Errorf("subscription provider rejected inference (HTTP %d)", status))
 	w.WriteHeader(http.StatusBadGateway)
 }
@@ -221,17 +328,12 @@ func (g *inference) interrupt(reason execution.Reason, status int, cause error, 
 	g.interrupted++
 	g.streamed = g.streamed || streamed
 	g.lastInterruption = cause
-	if g.observe != nil {
-		execution.Detail(g.observe, "Inference", cause.Error())
-	}
+	execution.Detail(g.observe, "Inference", cause.Error())
 	if err := g.record(execution.Event{Stage: execution.Provider, Outcome: execution.Recoverable, Reason: reason, HTTPStatus: status}); err != nil {
 		g.failure = err
 	}
 }
 
-// ensureAccessToken verifies that the current upstream SIWC access token is
-// usable before dispatching an inference request, renewing through the durable
-// SIWC credential lifecycle when the token approaches expiry.
 func (g *inference) ensureAccessToken(ctx context.Context, token string, exp time.Time) (string, error) {
 	if exp.IsZero() {
 		return token, nil
@@ -248,11 +350,8 @@ func (g *inference) ensureAccessToken(ctx context.Context, token string, exp tim
 		g.failWith(execution.ProviderCredential, 0, err)
 		return "", err
 	}
-
 	refreshed, err := g.refresher(ctx)
 	if err != nil {
-		// Respect OpenAI's earliest_refresh_at restriction while the existing
-		// access token remains validly usable.
 		if errors.Is(err, siwc.ErrRenewalNotReady) && exp.After(g.currentTime().Add(minUsableAccessLifetime)) {
 			return token, nil
 		}
@@ -267,8 +366,7 @@ func (g *inference) ensureAccessToken(ctx context.Context, token string, exp tim
 		return "", err
 	}
 	g.mu.Lock()
-	g.accessToken = refreshed
-	g.tokenExp = newExp
+	g.accessToken, g.tokenExp = refreshed, newExp
 	if err := g.record(execution.Event{Stage: execution.SubscriptionRenewal, Outcome: execution.Passed}); err != nil {
 		if g.failure == nil {
 			g.failure = err
@@ -292,200 +390,182 @@ func (g *inference) failSubscriptionRenewal(reason execution.Reason, httpStatus 
 	}
 }
 
-func (g *inference) stageRequest(body io.Reader) (_ *os.File, size int64, err error) {
+// stageRequest spools the request body verbatim into an unlinked private file
+// while streaming JSON validation across authority and SIWC invariants.
+func (g *inference) stageRequest(body io.Reader) (_ *os.File, size int64, effort string, err error) {
 	file, err := os.CreateTemp("", "basecamp-inference-")
 	if err != nil {
-		return nil, 0, fmt.Errorf("create private inference spool: %w", err)
+		return nil, 0, "", fmt.Errorf("create private inference spool: %w", err)
 	}
 	defer func() {
 		if err != nil {
 			file.Close()
 		}
 	}()
-	// Keep the file accessible only through this fd, including after a crash.
 	if err := os.Remove(file.Name()); err != nil {
-		return nil, 0, err
+		return nil, 0, "", err
 	}
-	if err := g.normalizeRequest(execution.WorkFile{File: file}, body); err != nil {
-		return nil, 0, err
+	effort, err = g.validateRequest(io.TeeReader(body, execution.WorkFile{File: file}))
+	if err != nil {
+		return nil, 0, "", err
 	}
 	size, err = file.Seek(0, io.SeekCurrent)
 	if err == nil {
 		_, err = file.Seek(0, io.SeekStart)
 	}
-	return file, size, err
+	return file, size, effort, err
 }
 
-func (g *inference) normalizeRequest(out io.Writer, body io.Reader) error {
-	// Stage the validated request before sending the credential upstream.
-	// Decode and canonicalize one item at a time so duplicate keys cannot
-	// make the provider interpret a different request from the guard.
-	// The native decoder retains one value and may allocate additional
-	// objects for its nested members. Size the decode window from the
-	// memory the OS can reclaim, reserving room for that amplification.
+func (g *inference) validateRequest(body io.Reader) (string, error) {
 	window, err := requestDecodeWindow()
 	if err != nil {
-		return err
+		return "", err
 	}
 	input := &io.LimitedReader{R: body, N: window}
-	decoder := json.NewDecoder(input)
-	decoder.UseNumber()
+	dec := json.NewDecoder(input)
+	dec.UseNumber()
 	endOffset := window
 	reset := func() {
-		// The decoder can read ahead into the next value. Account for
-		// those bytes in the new read window as well.
-		nextEnd := decoder.InputOffset() + window
+		nextEnd := dec.InputOffset() + window
 		input.N += nextEnd - endOffset
 		endOffset = nextEnd
 	}
-	token := func() (json.Token, error) {
+	tok := func() (json.Token, error) {
 		reset()
-		return decoder.Token()
+		return dec.Token()
 	}
-	encode := json.NewEncoder(out)
-	open, err := token()
-	if err != nil || open != json.Delim('{') {
-		return errors.New("subscription request must be a JSON object")
+
+	if open, err := tok(); err != nil || open != json.Delim('{') {
+		return "", errors.New("subscription request must be a JSON object")
 	}
-	if _, err := io.WriteString(out, "{"); err != nil {
-		return err
-	}
-	fields := make(map[string]bool)
-	wroteField := false
-	for reset(); decoder.More(); reset() {
-		key, err := token()
+	seen := make(map[string]bool)
+	var effort string
+	for reset(); dec.More(); reset() {
+		key, err := tok()
 		field, ok := key.(string)
-		if err != nil || !ok || fields[field] {
-			return errors.New("subscription request contains an invalid or repeated field")
+		if err != nil || !ok || seen[field] {
+			return "", errors.New("subscription request contains an invalid or repeated field")
 		}
-		fields[field] = true
-		switch field {
-		case "model", "stream", "store", "input", "tool_choice", "parallel_tool_calls", "reasoning", "include", "text", "client_metadata", "prompt_cache_key":
-		default:
-			return errors.New("subscription request contains an unsupported field")
-		}
-		skip := field == "client_metadata" || field == "prompt_cache_key"
-		if !skip {
-			prefix := ""
-			if wroteField {
-				prefix = ","
-			}
-			if _, err := fmt.Fprintf(out, "%s%q:", prefix, field); err != nil {
-				return err
-			}
-			wroteField = true
-		}
-		if field == "input" {
-			if err := normalizeInput(out, decoder, reset); err != nil {
-				return err
-			}
-			continue
-		}
-		var value any
-		reset()
-		if err := decoder.Decode(&value); err != nil {
-			return errors.New("subscription request has invalid JSON or exceeded the available request decoding memory")
-		}
+		seen[field] = true
 		switch field {
 		case "model":
-			if value != g.model {
-				return errors.New("subscription request selected a different model")
+			if v, err := tok(); err != nil || v != g.model {
+				return "", errors.New("subscription request selected a different model")
 			}
 		case "stream", "store":
-			if value != (field == "stream") {
-				return errors.New("subscription requires a stateless stream")
+			if v, err := tok(); err != nil || v != (field == "stream") {
+				return "", errors.New("subscription requires a stateless stream")
 			}
-		case "tool_choice":
-			if value != "auto" {
-				return errors.New("subscription requires automatic tool choice")
+		case "service_tier":
+			if v, err := tok(); err != nil || (v != nil && v != "default" && v != "auto") {
+				return "", errors.New("subscription does not permit priority or alternate service tiers")
 			}
-		case "parallel_tool_calls":
-			if value != false {
-				return errors.New("subscription requires sequential tool calls")
+		case "background":
+			if v, err := tok(); err != nil || (v != nil && v != false) {
+				return "", errors.New("subscription does not permit background execution")
+			}
+		case "previous_response_id", "conversation":
+			if v, err := tok(); err != nil || (v != nil && v != "") {
+				return "", errors.New("subscription does not permit server-side conversation continuation")
+			}
+		case "tools":
+			v, err := decodeStrictJSON(dec, reset, 16)
+			if err != nil || (v != nil && !allowedTools(v)) {
+				return "", errors.New("subscription request declares an unapproved tool")
+			}
+		case "input":
+			if err := validateInputArray(dec, reset); err != nil {
+				return "", err
 			}
 		case "reasoning":
-			if reasoning, ok := value.(map[string]any); !ok || reasoning["effort"] != "low" {
-				return errors.New("subscription requires low reasoning effort")
+			v, err := decodeStrictJSON(dec, reset, 8)
+			if err != nil {
+				return "", errors.New("subscription request has invalid reasoning field")
 			}
-		}
-		if !skip {
-			if err := encode.Encode(value); err != nil {
-				return err
+			if m, ok := v.(map[string]any); ok {
+				if e, ok := m["effort"].(string); ok {
+					effort = sanitizeSafeID(e, 64)
+				}
+			}
+		default:
+			if err := skipJSON(dec, reset); err != nil {
+				return "", errors.New("subscription request has invalid JSON or exceeded the available request decoding memory")
 			}
 		}
 	}
-	end, err := token()
-	_, trailing := token()
+	end, err := tok()
+	_, trailing := tok()
 	if err != nil || end != json.Delim('}') || trailing != io.EOF || input.N == 0 ||
-		!fields["model"] || !fields["stream"] || !fields["store"] || !fields["input"] || !fields["reasoning"] {
-		return errors.New("subscription request is incomplete or has trailing data")
+		!seen["model"] || !seen["stream"] || !seen["store"] || !seen["input"] {
+		return "", errors.New("subscription request is incomplete or has trailing data")
 	}
-	_, err = io.WriteString(out, "}")
-	return err
+	return effort, nil
 }
 
-func normalizeInput(out io.Writer, decoder *json.Decoder, reset func()) error {
+func validateInputArray(dec *json.Decoder, reset func()) error {
 	reset()
-	open, err := decoder.Token()
-	if err != nil || open != json.Delim('[') {
+	if open, err := dec.Token(); err != nil || open != json.Delim('[') {
 		return errors.New("subscription requires an input array")
 	}
-	if _, err := io.WriteString(out, "["); err != nil {
-		return err
-	}
-	encoder := json.NewEncoder(out)
-	first, declared := true, false
-	for reset(); decoder.More(); reset() {
-		var item map[string]any
-		if err := decoder.Decode(&item); err != nil || item == nil || item["role"] == "system" {
-			return errors.New("subscription input is unsupported or exceeded the available request decoding memory")
+	for reset(); dec.More(); reset() {
+		reset()
+		if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+			return errors.New("subscription input item must be a JSON object")
 		}
-		if item["type"] == "additional_tools" {
-			if declared || !workerTools(item) {
-				return errors.New("subscription request declares an unapproved tool")
+		seen := make(map[string]bool)
+		for reset(); dec.More(); reset() {
+			reset()
+			k, err := dec.Token()
+			field, ok := k.(string)
+			if err != nil || !ok || seen[field] {
+				return errors.New("subscription input item contains an invalid or repeated field")
 			}
-			declared = true
-		}
-		if !first {
-			if _, err := io.WriteString(out, ","); err != nil {
-				return err
+			seen[field] = true
+			if field == "tools" {
+				v, err := decodeStrictJSON(dec, reset, 16)
+				if err != nil || !allowedTools(v) {
+					return errors.New("subscription request declares an unapproved tool")
+				}
+			} else if err := skipJSON(dec, reset); err != nil {
+				return errors.New("subscription input is unsupported or exceeded the available request decoding memory")
 			}
 		}
-		first = false
-		if err := encoder.Encode(item); err != nil {
-			return err
+		reset()
+		if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+			return errors.New("subscription request has an incomplete input item")
 		}
 	}
 	reset()
-	end, err := decoder.Token()
-	if err != nil || end != json.Delim(']') {
+	if end, err := dec.Token(); err != nil || end != json.Delim(']') {
 		return errors.New("subscription request has an incomplete input array")
 	}
-	_, err = io.WriteString(out, "]")
-	return err
+	return nil
 }
 
-func workerTools(item map[string]any) bool {
-	namespaces, ok := item["tools"].([]any)
-	if !ok || len(namespaces) != 1 || item["role"] != "developer" {
-		return false
-	}
-	namespace, ok := namespaces[0].(map[string]any)
-	if !ok || namespace["type"] != "namespace" || namespace["name"] != "functions" {
-		return false
-	}
-	tools, ok := namespace["tools"].([]any)
+// allowedTools enforces external service and host isolation boundaries without
+// policing ordinary worker tool selection: only client-defined tools ("function",
+// "custom", and non-code_mode "namespace" groups) are permitted, rejecting all
+// OpenAI provider-hosted tools (web_search, code_interpreter, mcp, tool_search,
+// file_search, image_generation, etc.) and host-side Code Mode.
+func allowedTools(raw any) bool {
+	entries, ok := raw.([]any)
 	if !ok {
 		return false
 	}
-	for _, value := range tools {
-		tool, ok := value.(map[string]any)
+	for _, entry := range entries {
+		tool, ok := entry.(map[string]any)
 		if !ok {
 			return false
 		}
-		switch {
-		case tool["type"] == "function" && (tool["name"] == "exec_command" || tool["name"] == "write_stdin"):
-		case tool["type"] == "custom" && tool["name"] == "apply_patch":
+		switch tool["type"] {
+		case "function", "custom":
+			if name, _ := tool["name"].(string); name == "" || name == "exec" {
+				return false
+			}
+		case "namespace":
+			if tool["name"] == "code_mode" || !allowedTools(tool["tools"]) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -493,13 +573,251 @@ func workerTools(item map[string]any) bool {
 	return true
 }
 
+func decodeStrictJSON(dec *json.Decoder, reset func(), maxDepth int) (any, error) {
+	if maxDepth <= 0 {
+		return nil, errors.New("JSON nesting depth exceeded")
+	}
+	reset()
+	t, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := t.(json.Delim)
+	if !ok {
+		return t, nil
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for reset(); dec.More(); reset() {
+			reset()
+			k, err := dec.Token()
+			key, ok := k.(string)
+			if err != nil || !ok {
+				return nil, errors.New("invalid JSON object key")
+			}
+			if _, dup := obj[key]; dup {
+				return nil, errors.New("duplicate JSON key")
+			}
+			if obj[key], err = decodeStrictJSON(dec, reset, maxDepth-1); err != nil {
+				return nil, err
+			}
+		}
+		reset()
+		if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+			return nil, errors.New("unterminated JSON object")
+		}
+		return obj, nil
+	case '[':
+		arr := make([]any, 0)
+		for reset(); dec.More(); reset() {
+			v, err := decodeStrictJSON(dec, reset, maxDepth-1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, v)
+		}
+		reset()
+		if end, err := dec.Token(); err != nil || end != json.Delim(']') {
+			return nil, errors.New("unterminated JSON array")
+		}
+		return arr, nil
+	default:
+		return nil, errors.New("unexpected JSON delimiter")
+	}
+}
+
+func skipJSON(dec *json.Decoder, reset func()) error {
+	reset()
+	t, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := t.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if delim != '{' && delim != '[' {
+		return errors.New("unexpected JSON delimiter")
+	}
+	stack := []json.Delim{delim}
+	for len(stack) > 0 {
+		if len(stack) > 256 {
+			return errors.New("JSON nesting depth exceeded")
+		}
+		top := stack[len(stack)-1]
+		reset()
+		if !dec.More() {
+			reset()
+			end, err := dec.Token()
+			if err != nil || (top == '{' && end != json.Delim('}')) || (top == '[' && end != json.Delim(']')) {
+				return errors.New("mismatched JSON delimiter")
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if top == '{' {
+			reset()
+			if k, err := dec.Token(); err != nil {
+				return err
+			} else if _, ok := k.(string); !ok {
+				return errors.New("invalid JSON object key")
+			}
+		}
+		reset()
+		v, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := v.(json.Delim); ok {
+			if d != '{' && d != '[' {
+				return errors.New("unexpected JSON delimiter")
+			}
+			stack = append(stack, d)
+		}
+	}
+	return nil
+}
+
+type providerErrorKind int
+
+const (
+	errNone providerErrorKind = iota
+	errTransient
+	errQuotaExhausted
+	errCredential
+	errRejected
+)
+
+func classifyProviderError(code string) (providerErrorKind, string) {
+	switch c := strings.ToLower(strings.TrimSpace(code)); c {
+	case "subscription_sharing_usage_limit_exceeded", "insufficient_quota", "usage_not_included",
+		"credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded",
+		"usage_limit_reached":
+		return errQuotaExhausted, c
+	case "subscription_sharing_invalid_user", "chatpass_v2_scope_not_authorized",
+		"chatpass_v2_invalid_authorization_context", "invalid_api_key", "invalid_token":
+		return errCredential, c
+	case "subscription_sharing_user_not_eligible", "subscription_sharing_unsupported_capability",
+		"subscription_sharing_route_not_supported", "model_not_found", "invalid_prompt",
+		"content_policy_violation":
+		return errRejected, c
+	case "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable",
+		"server_is_overloaded", "policy_capacity_unavailable", "rate_limit_exceeded", "slow_down":
+		return errTransient, c
+	default:
+		return errTransient, ""
+	}
+}
+
+func parseBoundedErrorCode(r io.Reader) (providerErrorKind, string) {
+	if r == nil {
+		return errNone, ""
+	}
+	data, err := io.ReadAll(io.LimitReader(r, 16<<10))
+	if err != nil || len(data) == 0 {
+		return errNone, ""
+	}
+	return parseErrorEnvelope(data)
+}
+
+func parseErrorEnvelope(data []byte) (providerErrorKind, string) {
+	var env struct {
+		Type     string                       `json:"type"`
+		Code     string                       `json:"code"`
+		Error    *struct{ Code, Type string } `json:"error"`
+		Response *struct {
+			Error *struct{ Code, Type string } `json:"error"`
+		} `json:"response"`
+	}
+	if json.Unmarshal(data, &env) != nil {
+		return errNone, ""
+	}
+	code := env.Code
+	if env.Response != nil && env.Response.Error != nil {
+		if code = env.Response.Error.Code; code == "" {
+			code = env.Response.Error.Type
+		}
+	} else if env.Error != nil {
+		if code = env.Error.Code; code == "" {
+			code = env.Error.Type
+		}
+	}
+	if env.Type != "" && env.Type != "response.failed" && env.Type != "error" {
+		return errNone, ""
+	}
+	if code == "" && env.Type == "" {
+		return errNone, ""
+	}
+	return classifyProviderError(code)
+}
+
+// streamErrorScanner watches HTTP 200 SSE data lines solely for response.failed
+// and error events so terminal quota refusals stop retries immediately while
+// discarding non-error lines in O(1) memory.
+type streamErrorScanner struct {
+	buf     []byte
+	drop    bool
+	onError func(providerErrorKind, string)
+}
+
+func (s *streamErrorScanner) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			s.append(p)
+			break
+		}
+		s.append(p[:i])
+		s.finishLine()
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+func (s *streamErrorScanner) append(chunk []byte) {
+	const maxErrorLine = 64 << 10
+	if s.drop {
+		return
+	}
+	if len(s.buf)+len(chunk) > maxErrorLine {
+		s.buf, s.drop = s.buf[:0], true
+		return
+	}
+	s.buf = append(s.buf, chunk...)
+	if len(s.buf) >= 256 && (!bytes.HasPrefix(s.buf, []byte("data:")) ||
+		(!bytes.Contains(s.buf, []byte("response.failed")) && !bytes.Contains(s.buf, []byte(`"type":"error"`)) && !bytes.Contains(s.buf, []byte(`"type": "error"`)))) {
+		s.buf, s.drop = s.buf[:0], true
+	}
+}
+
+func (s *streamErrorScanner) finishLine() {
+	line, dropped := bytes.TrimSuffix(s.buf, []byte{'\r'}), s.drop
+	s.buf, s.drop = s.buf[:0], false
+	if dropped || !bytes.HasPrefix(line, []byte("data:")) {
+		return
+	}
+	payload := bytes.TrimSpace(line[len("data:"):])
+	if !bytes.Contains(payload, []byte("response.failed")) && !bytes.Contains(payload, []byte(`"type":"error"`)) && !bytes.Contains(payload, []byte(`"type": "error"`)) {
+		return
+	}
+	if kind, code := parseErrorEnvelope(payload); kind != errNone && s.onError != nil {
+		s.onError(kind, code)
+	}
+}
+
+func (s *streamErrorScanner) flush() {
+	if len(s.buf) > 0 || s.drop {
+		s.finishLine()
+	}
+}
+
 func (g *inference) failWith(reason execution.Reason, status int, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.failure == nil {
-		if g.observe != nil {
-			execution.Detail(g.observe, "Inference", err.Error(), g.accessToken, g.localToken)
-		}
+		execution.Detail(g.observe, "Inference", err.Error(), g.accessToken, g.localToken)
 		e := execution.Failure(execution.Provider, reason, err)
 		e.HTTPStatus = status
 		g.failure = errors.Join(err, g.record(e))
@@ -516,6 +834,9 @@ func (g *inference) record(e execution.Event) error {
 func (g *inference) result(audit io.Writer) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.usage != nil {
+		_ = execution.RecordUsage(g.observe, g.usage.snapshot())
+	}
 	if audit != nil {
 		var err error
 		if g.maxRequests > 0 {
@@ -542,12 +863,15 @@ func (g *inference) result(audit io.Writer) error {
 	return nil
 }
 
-func streamResponse(w http.ResponseWriter, body io.Reader) (int64, error) {
+func streamResponse(w http.ResponseWriter, body io.Reader, observer io.Writer) (int64, error) {
 	if err := http.NewResponseController(w).Flush(); err != nil {
 		return 0, err
 	}
-	// Suppress any source WriterTo method so the copy uses our fixed buffer.
-	return io.CopyBuffer(flushingWriter{w}, struct{ io.Reader }{body}, make([]byte, 32<<10))
+	dst := io.Writer(flushingWriter{w})
+	if observer != nil {
+		dst = io.MultiWriter(dst, observer)
+	}
+	return io.CopyBuffer(dst, struct{ io.Reader }{body}, make([]byte, 32<<10))
 }
 
 type flushingWriter struct{ http.ResponseWriter }

@@ -69,18 +69,27 @@ func TestInferencePolicy(t *testing.T) {
 func TestInferenceRejectsUnsupportedBody(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"wrong model", strings.Replace(requestBody, "reviewed", "other", 1)},
-		{"hosted tools", strings.Replace(requestBody, "exec_command", "web_search", 1)},
+		{"duplicate model key", `{"model":"reviewed","model":"other","stream":true,"store":false,"input":[]}`},
+		{"hosted tools in additional_tools", strings.Replace(requestBody, `{"type":"function","name":"exec_command"}`, `{"type":"web_search"}`, 1)},
+		{"hosted tools top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"web_search"}],"input":[]}`},
+		{"hosted code_interpreter top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"code_interpreter"}],"input":[]}`},
+		{"hosted mcp top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"mcp","server_label":"x"}],"input":[]}`},
+		{"tool_search top level", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"tool_search"}],"input":[]}`},
 		{"host code mode", strings.Replace(requestBody, "functions", "code_mode", 1)},
-		{"system role", strings.Replace(requestBody, `"role":"user"`, `"role":"system"`, 1)},
+		{"host code mode exec tool", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"function","name":"exec"}],"input":[]}`},
+		{"duplicate key in tool object", `{"model":"reviewed","stream":true,"store":false,"tools":[{"type":"function","type":"web_search","name":"exec_command"}],"input":[]}`},
+		{"duplicate key in input item", `{"model":"reviewed","stream":true,"store":false,"input":[{"type":"message","type":"additional_tools","role":"developer","tools":[{"type":"web_search"}]}]}`},
+		{"tools field on non-additional_tools input", `{"model":"reviewed","stream":true,"store":false,"input":[{"type":"message","role":"developer","tools":[{"type":"web_search"}]}]}`},
 		{"storage", strings.Replace(requestBody, `"store":false`, `"store":true`, 1)},
+		{"non-streaming", strings.Replace(requestBody, `"stream":true`, `"stream":false`, 1)},
 		{"fast tier", strings.Replace(requestBody, `"stream":true`, `"stream":true,"service_tier":"priority"`, 1)},
+		{"flex tier", strings.Replace(requestBody, `"stream":true`, `"stream":true,"service_tier":"flex"`, 1)},
 		{"background", strings.Replace(requestBody, `"stream":true`, `"stream":true,"background":true`, 1)},
 		{"continuation", strings.Replace(requestBody, `"stream":true`, `"stream":true,"previous_response_id":"other"`, 1)},
-		{"parallel", strings.Replace(requestBody, `"parallel_tool_calls":false`, `"parallel_tool_calls":true`, 1)},
-		{"reasoning", strings.Replace(requestBody, "low", "high", 1)},
+		{"conversation", strings.Replace(requestBody, `"stream":true`, `"stream":true,"conversation":"conv_123"`, 1)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := testInference(nil).normalizeRequest(io.Discard, strings.NewReader(tc.body)); err == nil {
+			if _, err := testInference(nil).validateRequest(strings.NewReader(tc.body)); err == nil {
 				t.Fatal("unexpected request was permitted")
 			}
 		})
@@ -91,12 +100,312 @@ func TestInferenceAllowsToolFreeCompaction(t *testing.T) {
 	const compactRequest = `{"model":"reviewed","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,
 	"reasoning":{"effort":"low"},"input":[{"type":"message","role":"user","content":"Summarize the conversation."}]}`
 	gate := testInference(nil)
-	if err := gate.normalizeRequest(io.Discard, strings.NewReader(compactRequest)); err != nil {
+	if _, err := gate.validateRequest(strings.NewReader(compactRequest)); err != nil {
 		t.Fatalf("tool-free Responses Lite request denied: %v", err)
 	}
 	hosted := strings.Replace(compactRequest, `"stream":true`, `"stream":true,"tools":[{"type":"web_search"}]`, 1)
-	if err := gate.normalizeRequest(io.Discard, strings.NewReader(hosted)); err == nil {
+	if _, err := gate.validateRequest(strings.NewReader(hosted)); err == nil {
 		t.Fatal("tool-free compaction permitted a hosted tool")
+	}
+}
+
+func TestInferencePreservesNativeRequestSemanticsAndCachingHeaders(t *testing.T) {
+	// Native Codex request with high reasoning, parallel tool calls, explicit
+	// prompt_cache_key, client_metadata, instructions, top-level worker tools,
+	// custom tool_choice, and specific field ordering.
+	nativeBody := `{"model":"reviewed","stream":true,"store":false,"instructions":"native instructions","tool_choice":"required","parallel_tool_calls":true,"reasoning":{"effort":"high","summary":"auto"},"prompt_cache_key":"thr_abc123","client_metadata":{"codex_turn_state":"ts-1"},"tools":[{"type":"function","name":"exec_command"},{"type":"function","name":"update_plan"},{"type":"custom","name":"apply_patch"},{"type":"namespace","name":"clock","tools":[{"type":"function","name":"curr_time"}]}],"input":[{"type":"message","role":"user","content":"implement feature"}]}`
+
+	var gotBody string
+	var gotReqHeaders http.Header
+	gate := testInference(func(r *http.Request) (*http.Response, error) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		gotBody = string(b)
+		gotReqHeaders = r.Header.Clone()
+		resp := inferenceResponse(http.StatusOK,
+			"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_native_1\"}}\n\n"+
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_native_1\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":800},\"output_tokens\":200,\"output_tokens_details\":{\"reasoning_tokens\":50},\"total_tokens\":1200}}}\n\n",
+		)
+		resp.Header.Set("X-Codex-Turn-State", "sticky-state-token-42")
+		resp.Header.Set("X-Reasoning-Included", "true")
+		resp.Header.Set("Openai-Model", "reviewed-2026-12")
+		resp.Header.Set("X-Request-Id", "req_abc123")
+		resp.Header.Set("X-Codex-Primary-Used-Percent", "42.5")
+		resp.Header.Set("X-Codex-Primary-Window-Minutes", "300")
+		resp.Header.Set("X-Codex-Primary-Reset-At", "1796850000")
+		resp.Header.Set("Set-Cookie", "secret-cookie")
+		resp.Header.Set("X-Private-Upstream", "must-not-leak")
+		return resp, nil
+	})
+
+	req := httptest.NewRequest(http.MethodPost, gate.path+inferencePath, strings.NewReader(nativeBody))
+	req.Host = gate.host
+	req.Header.Set("Authorization", gate.localBearer)
+	req.Header.Set("Session-Id", "sess_001")
+	req.Header.Set("Thread-Id", "thr_abc123")
+	req.Header.Set("X-Client-Request-Id", "thr_abc123")
+	req.Header.Set("X-Codex-Turn-State", "prior-sticky-state")
+	req.Header.Set("X-Openai-Internal-Codex-Responses-Lite", "true")
+	req.Header.Set("User-Agent", "basecamp/0.1.0 (codex 0.169.0)")
+	req.Header.Set("Originator", "basecamp")
+	req.Header.Set("Cookie", "must-strip")
+	req.Header.Set("Chatgpt-Account-Id", "must-strip")
+	req.Header.Set("Openai-Organization", "must-strip")
+
+	w := httptest.NewRecorder()
+	gate.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("native request denied: HTTP %d (%s)", w.Code, w.Body.String())
+	}
+	if gotBody != nativeBody {
+		t.Fatalf("request body was mutated:\ngot:  %s\nwant: %s", gotBody, nativeBody)
+	}
+	for k, want := range map[string]string{
+		"Session-Id":                             "sess_001",
+		"Thread-Id":                              "thr_abc123",
+		"X-Client-Request-Id":                    "thr_abc123",
+		"X-Codex-Turn-State":                     "prior-sticky-state",
+		"X-Openai-Internal-Codex-Responses-Lite": "true",
+		"User-Agent":                             "basecamp/0.1.0 (codex 0.169.0)",
+		"Originator":                             "basecamp",
+		"Authorization":                          "Bearer synthetic",
+	} {
+		if got := gotReqHeaders.Get(k); got != want {
+			t.Errorf("outbound header %s = %q, want %q", k, got, want)
+		}
+	}
+	for _, stripped := range []string{"Cookie", "Chatgpt-Account-Id", "Openai-Organization"} {
+		if got := gotReqHeaders.Get(stripped); got != "" {
+			t.Errorf("sensitive outbound header %s leaked: %q", stripped, got)
+		}
+	}
+	for k, want := range map[string]string{
+		"X-Codex-Turn-State":             "sticky-state-token-42",
+		"X-Reasoning-Included":           "true",
+		"Openai-Model":                   "reviewed-2026-12",
+		"X-Request-Id":                   "req_abc123",
+		"X-Codex-Primary-Used-Percent":   "42.5",
+		"X-Codex-Primary-Window-Minutes": "300",
+	} {
+		if got := w.Header().Get(k); got != want {
+			t.Errorf("inbound response header %s = %q, want %q", k, got, want)
+		}
+	}
+	for _, stripped := range []string{"Set-Cookie", "X-Private-Upstream"} {
+		if got := w.Header().Get(stripped); got != "" {
+			t.Errorf("unsafe response header %s leaked: %q", stripped, got)
+		}
+	}
+
+	snap := gate.tracker().snapshot()
+	if snap.Model != "reviewed" || snap.ReasoningEffort != "high" {
+		t.Fatalf("unexpected model/effort analytics: %+v", snap)
+	}
+	if snap.RequestsDispatched != 1 || snap.ResponsesCompleted != 1 ||
+		snap.UsageStatus != execution.UsageUnavailable || snap.InputTokens != nil || snap.RateLimits != nil {
+		t.Fatalf("guard-only call should record transport counts and leave token/rate-limit analytics to native Codex notifications: %+v", snap)
+	}
+}
+
+func TestInferenceQuotaExhaustionInsideHTTP200Stream(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sseBody  string
+		wantCode string
+	}{
+		{
+			name: "response.failed subscription_sharing_usage_limit_exceeded",
+			sseBody: "event: response.failed\n" +
+				"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_q1\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Usage limit reached\"}}}\n\n",
+			wantCode: "subscription_sharing_usage_limit_exceeded",
+		},
+		{
+			name:     "response.failed insufficient_quota",
+			sseBody:  "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_q2\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"Quota exceeded\"}}}\n\n",
+			wantCode: "insufficient_quota",
+		},
+		{
+			name:     "top-level error event subscription_sharing_usage_limit_exceeded",
+			sseBody:  "data: {\"type\":\"error\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Limit exceeded\"}}\n\n",
+			wantCode: "subscription_sharing_usage_limit_exceeded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events []execution.Event
+			var usages []execution.InferenceUsage
+			var hits int
+			gate := testInference(func(*http.Request) (*http.Response, error) {
+				hits++
+				return inferenceResponse(http.StatusOK, tc.sseBody), nil
+			})
+			ctx := execution.WithObserver(t.Context(), func(e execution.Event) error {
+				events = append(events, e)
+				return nil
+			})
+			ctx = execution.WithUsageObserver(ctx, func(u execution.InferenceUsage) error {
+				usages = append(usages, u)
+				return nil
+			})
+			gate.observe = ctx
+
+			w1 := inferenceCall(gate)
+			if w1.Code != http.StatusOK || hits != 1 {
+				t.Fatalf("first call: code=%d hits=%d", w1.Code, hits)
+			}
+			// Subsequent native Codex retry MUST be blocked immediately with zero upstream dispatch!
+			w2 := inferenceCall(gate)
+			if w2.Code != http.StatusForbidden || hits != 1 {
+				t.Fatalf("retry after in-stream quota exhaustion reached upstream: code=%d hits=%d", w2.Code, hits)
+			}
+			if err := gate.result(nil); err == nil || !strings.Contains(err.Error(), tc.wantCode) {
+				t.Fatalf("expected quota exhaustion error with %q, got %v", tc.wantCode, err)
+			}
+			wantFail := execution.Event{
+				Stage: execution.Provider, Outcome: execution.Failed,
+				Reason: execution.ProviderUsageExhausted, HTTPStatus: http.StatusOK,
+			}
+			if !slices.Contains(events, wantFail) {
+				t.Fatalf("missing provider_usage_limit_reached event: %+v", events)
+			}
+			snap := gate.tracker().snapshot()
+			if snap.RequestsDispatched != 1 || snap.ResponsesFailed != 1 || snap.ResponsesCompleted != 0 ||
+				snap.Retries != 0 || snap.QuotaErrorCode != tc.wantCode ||
+				snap.InputTokens != nil || snap.UsageStatus != execution.UsageUnavailable {
+				t.Fatalf("unexpected exhaustion analytics: %+v", snap)
+			}
+			if len(usages) == 0 || usages[len(usages)-1].QuotaErrorCode != tc.wantCode {
+				t.Fatalf("usage observer did not persist final exhaustion snapshot: %+v", usages)
+			}
+		})
+	}
+}
+
+func TestInferenceTransientStreamErrorPreservesNativeRetries(t *testing.T) {
+	var events []execution.Event
+	var hits int
+	gate := testInference(func(*http.Request) (*http.Response, error) {
+		hits++
+		switch hits {
+		case 1:
+			return inferenceResponse(http.StatusOK,
+				"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_t1\",\"error\":{\"code\":\"subscription_sharing_usage_unavailable\",\"message\":\"try again\"}}}\n\n",
+			), nil
+		case 2:
+			return inferenceResponse(http.StatusOK,
+				"data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_t2\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}}\n\n",
+			), nil
+		default:
+			return inferenceResponse(http.StatusOK,
+				"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\"}}\n\n",
+			), nil
+		}
+	})
+	gate.observe = execution.WithObserver(t.Context(), func(e execution.Event) error {
+		events = append(events, e)
+		return nil
+	})
+	for i := range 3 {
+		if w := inferenceCall(gate); w.Code != http.StatusOK {
+			t.Fatalf("call %d returned HTTP %d", i+1, w.Code)
+		}
+	}
+	if err := gate.result(nil); err != nil {
+		t.Fatalf("expected recovery after transient stream errors, got %v", err)
+	}
+	// Simulate the native Codex notification emitted for the successful response.
+	gate.tracker().recordCodexTokenUsage(gate.observe,
+		codexTokenBreakdown{TotalTokens: 700, InputTokens: 600, CachedInputTokens: 300, OutputTokens: 100},
+		codexTokenBreakdown{TotalTokens: 700, InputTokens: 600, CachedInputTokens: 300, OutputTokens: 100},
+		nil,
+	)
+	snap := gate.tracker().snapshot()
+	if hits != 3 || snap.RequestsDispatched != 3 || snap.ResponsesInterrupted != 2 || snap.ResponsesCompleted != 1 || snap.Retries != 2 {
+		t.Fatalf("unexpected retry analytics: hits=%d snap=%+v", hits, snap)
+	}
+	// Two transient streams were interrupted -> status must honestly be partial!
+	if snap.UsageStatus != execution.UsagePartial {
+		t.Fatalf("expected partial usage status after interrupted retries, got %+v", snap)
+	}
+	if snap.InputTokens == nil || *snap.InputTokens != 600 || snap.ReasoningTokens != nil {
+		t.Fatalf("unexpected token breakdown (reasoning should stay nil when omitted): %+v", snap)
+	}
+	wantRec := execution.Event{
+		Stage: execution.Provider, Outcome: execution.Recoverable,
+		Reason: execution.ProviderStreamTransient, HTTPStatus: http.StatusOK,
+	}
+	if !slices.Contains(events, wantRec) {
+		t.Fatalf("expected recoverable provider_stream_transient_error event, got %+v", events)
+	}
+}
+
+func TestUsageTrackerDeduplicationCompactionAndMissingData(t *testing.T) {
+	tr := newUsageTracker("gpt-6.2-sol")
+	ctx := t.Context()
+
+	// Before Codex emits any token update: explicitly unavailable, nil token pointers.
+	if s := tr.snapshot(); s.UsageStatus != execution.UsageUnavailable || s.InputTokens != nil || s.OutputTokens != nil || s.TotalTokens != nil {
+		t.Fatalf("initial usage must be unavailable with nil pointers: %+v", s)
+	}
+
+	win := int64(272000)
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	codex1 := codexTokenBreakdown{TotalTokens: 10500, InputTokens: 10000, CachedInputTokens: 8000, OutputTokens: 500, ReasoningOutputTokens: 150}
+	tr.recordCodexTokenUsage(ctx, codex1, codex1, &win)
+	// Duplicate identical Codex notification must not double-count or advance tokenUpdates.
+	tr.recordCodexTokenUsage(ctx, codex1, codex1, &win)
+
+	// Second request grows context to 90,000, then compaction drops current context to 25,000.
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	codexTotal2 := codexTokenBreakdown{TotalTokens: 100500, InputTokens: 98000, CachedInputTokens: 78000, OutputTokens: 2500, ReasoningOutputTokens: 750}
+	codexLast2 := codexTokenBreakdown{TotalTokens: 90000, InputTokens: 88000, CachedInputTokens: 70000, OutputTokens: 2000, ReasoningOutputTokens: 600}
+	tr.recordCodexTokenUsage(ctx, codexTotal2, codexLast2, &win)
+	tr.recordCompaction(ctx)
+	codexLastAfterCompact := codexTokenBreakdown{TotalTokens: 25000, InputTokens: 24000, CachedInputTokens: 0, OutputTokens: 1000}
+	tr.recordCodexTokenUsage(ctx, codexTotal2, codexLastAfterCompact, &win)
+
+	// Guard against synthetic fill_to_context_window reset overwriting cumulative totals.
+	tr.recordCodexTokenUsage(ctx, codexTokenBreakdown{TotalTokens: win, InputTokens: 0, OutputTokens: 0}, codexLastAfterCompact, &win)
+
+	s := tr.snapshot()
+	if s.UsageStatus != execution.UsageComplete {
+		t.Fatalf("expected complete status, got %s", s.UsageStatus)
+	}
+	if *s.InputTokens != 98000 || *s.CachedInputTokens != 78000 || *s.UncachedInputTokens != 20000 ||
+		*s.OutputTokens != 2500 || *s.ReasoningTokens != 750 || *s.TotalTokens != 100500 {
+		t.Fatalf("unexpected cumulative tokens: %+v", s)
+	}
+	if s.CurrentContextTokens == nil || *s.CurrentContextTokens != 25000 ||
+		s.PeakContextTokens == nil || *s.PeakContextTokens != 90000 ||
+		s.ContextWindowTokens == nil || *s.ContextWindowTokens != 272000 ||
+		s.ContextCompactions != 1 {
+		t.Fatalf("unexpected context/compaction tracking: %+v", s)
+	}
+	if s.PeakContextUtilization == nil || s.CurrentContextUtilization == nil ||
+		*s.PeakContextUtilization <= *s.CurrentContextUtilization {
+		t.Fatalf("expected peak utilization > current utilization after compaction: cur=%v peak=%v",
+			s.CurrentContextUtilization, s.PeakContextUtilization)
+	}
+
+	// Extra completed response without a matching token update marks status partial.
+	tr.recordDispatch(ctx, "medium")
+	tr.recordOutcome(ctx, "completed", false, "")
+	if sp := tr.snapshot(); sp.UsageStatus != execution.UsagePartial {
+		t.Fatalf("expected partial status when completed responses exceed token updates: %+v", sp)
+	}
+
+	// Explicit zero reporting must stay 0 (non-nil), while reasoning/hit-rate stay nil.
+	trZero := newUsageTracker("gpt-6.2-sol")
+	trZero.recordDispatch(ctx, "")
+	trZero.recordOutcome(ctx, "completed", false, "")
+	trZero.recordCodexTokenUsage(ctx, codexTokenBreakdown{}, codexTokenBreakdown{}, nil)
+	sz := trZero.snapshot()
+	if sz.UsageStatus != execution.UsageComplete || sz.InputTokens == nil || *sz.InputTokens != 0 ||
+		sz.ReasoningTokens != nil || sz.InputCacheHitRate != nil {
+		t.Fatalf("explicit zero vs omitted detail mismatch: %+v", sz)
 	}
 }
 

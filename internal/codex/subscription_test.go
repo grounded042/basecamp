@@ -3,8 +3,11 @@ package codex
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -12,10 +15,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/execution"
 )
 
 func syntheticPlanToken(changes map[string]any) string {
@@ -64,18 +71,38 @@ func TestPlanTokenPreflight(t *testing.T) {
 	}
 }
 
-const nativeModelFixture = `{"models":[{"slug":"gpt-6.2-sol","context_window":272000,
-"truncation_policy":{"mode":"tokens","limit":10000}}]}`
+const nativeModelFixture = `{"models":[
+  {
+    "slug":"gpt-6.1-sol",
+    "display_name":"GPT-6.1-Sol",
+    "priority":1,
+    "default_reasoning_level":"medium",
+    "supported_reasoning_levels":[{"effort":"low","description":"Fast"},{"effort":"medium","description":"Balanced"},{"effort":"high","description":"Deep"}],
+    "shell_type":"unified_exec",
+    "support_verbosity":true,
+    "default_verbosity":"low",
+    "tool_mode":"code_mode_only",
+    "use_responses_lite":true,
+    "apply_patch_tool_type":"freeform",
+    "supports_search_tool":true,
+    "default_service_tier":"priority",
+    "experimental_supported_tools":["send_user_message_async","clock"],
+    "model_messages":{"instructions_template":"Native GPT-6.1 instructions"},
+    "context_window":272000,
+    "truncation_policy":{"mode":"tokens","limit":10000}
+  }
+]}`
 
 func TestSubscriptionModelConsistency(t *testing.T) {
-	for _, model := range []string{"gpt-6.2-sol", "custom-approved-model"} {
+	for _, model := range []string{"gpt-6.1-sol", "gpt-6.2-sol", "custom-approved-model"} {
 		t.Run(model, func(t *testing.T) {
 			agent, err := NewSubscription("/reviewed/bin/codex", model, strings.NewReader(syntheticPlanToken(nil)), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			home := t.TempDir()
-			if err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability", []byte(nativeModelFixture)); err != nil {
+			ctxWindow, err := agent.subscription.writeProfile(home, "http://127.0.0.1:9999/private", "127.0.0.1:8888", "synthetic-capability", []byte(nativeModelFixture))
+			if err != nil {
 				t.Fatal(err)
 			}
 
@@ -87,28 +114,33 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 			if !strings.Contains(configText, `model = "`+model+`"`) {
 				t.Fatalf("config.toml did not bind configured model %q:\n%s", model, configText)
 			}
-			if strings.Contains(configText, "gpt-6.1-sol") {
-				t.Fatalf("config.toml still contains hardcoded legacy model:\n%s", configText)
+			if strings.Contains(configText, `model_reasoning_effort = "low"`) {
+				t.Fatalf("config.toml still forces low reasoning effort:\n%s", configText)
 			}
 
 			catalogBytes, err := os.ReadFile(filepath.Join(home, "models.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(string(catalogBytes), "gpt-6.1-sol") {
-				t.Fatalf("models.json still contains hardcoded legacy model:\n%s", catalogBytes)
-			}
 			var parsed struct {
 				Models []struct {
-					Slug                  string `json:"slug"`
-					DisplayName           string `json:"display_name"`
-					ToolMode              string `json:"tool_mode"`
-					UseResponsesLite      bool   `json:"use_responses_lite"`
-					ApplyPatchToolType    string `json:"apply_patch_tool_type"`
-					ShellType             string `json:"shell_type"`
-					DefaultReasoningLevel string `json:"default_reasoning_level"`
-					ContextWindow         int    `json:"context_window"`
-					Truncation            struct {
+					Slug                     string   `json:"slug"`
+					DisplayName              string   `json:"display_name"`
+					ToolMode                 string   `json:"tool_mode"`
+					UseResponsesLite         bool     `json:"use_responses_lite"`
+					ApplyPatchToolType       string   `json:"apply_patch_tool_type"`
+					ShellType                string   `json:"shell_type"`
+					DefaultReasoningLevel    string   `json:"default_reasoning_level"`
+					SupportedReasoningLevels []any    `json:"supported_reasoning_levels"`
+					SupportVerbosity         bool     `json:"support_verbosity"`
+					SupportsSearchTool       bool     `json:"supports_search_tool"`
+					DefaultServiceTier       string   `json:"default_service_tier"`
+					ExperimentalTools        []string `json:"experimental_supported_tools"`
+					ContextWindow            int64    `json:"context_window"`
+					ModelMessages            struct {
+						InstructionsTemplate string `json:"instructions_template"`
+					} `json:"model_messages"`
+					Truncation struct {
 						Limit int `json:"limit"`
 					} `json:"truncation_policy"`
 				} `json:"models"`
@@ -117,18 +149,28 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				t.Fatalf("invalid models.json: err=%v raw=%s", err, catalogBytes)
 			}
 			entry := parsed.Models[0]
-			if (model == "gpt-6.2-sol") != (entry.ContextWindow == 272000) || entry.Truncation.Limit != 10000 {
-				t.Fatalf("unexpected native context metadata: %+v", entry)
+			wantCtx := int64(0)
+			if model == "gpt-6.1-sol" {
+				wantCtx = 272000
 			}
-			if entry.Slug != model || entry.DisplayName != model || entry.ToolMode != "direct" ||
+			if entry.ContextWindow != wantCtx || ctxWindow != wantCtx || entry.Truncation.Limit != 10000 {
+				t.Fatalf("unexpected native context metadata: entry=%+v ctxWindow=%d", entry, ctxWindow)
+			}
+			if entry.Slug != model || entry.ToolMode != "direct" ||
 				!entry.UseResponsesLite || entry.ApplyPatchToolType != "freeform" ||
-				entry.ShellType != "shell_command" || entry.DefaultReasoningLevel != "low" {
+				entry.ShellType != "unified_exec" || entry.DefaultReasoningLevel != "medium" ||
+				len(entry.SupportedReasoningLevels) != 3 || !entry.SupportVerbosity ||
+				entry.SupportsSearchTool || entry.DefaultServiceTier != "" ||
+				entry.ModelMessages.InstructionsTemplate != "Native GPT-6.1 instructions" {
 				t.Fatalf("unexpected models.json entry: %+v", entry)
+			}
+			if !slices.Equal(entry.ExperimentalTools, []string{"send_user_message_async", "clock"}) {
+				t.Fatalf("native experimental_supported_tools was modified: %+v", entry.ExperimentalTools)
 			}
 
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			gate, _, closeGate, err := agent.subscription.startInference(ctx)
+			gate, _, closeGate, err := agent.subscription.startInference(ctx, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -137,12 +179,12 @@ func TestSubscriptionModelConsistency(t *testing.T) {
 				t.Fatalf("inference guard model=%q want=%q", gate.model, model)
 			}
 			allowedBody := strings.Replace(requestBody, "reviewed", model, 1)
-			if err := gate.normalizeRequest(io.Discard, strings.NewReader(allowedBody)); err != nil {
+			if _, err := gate.validateRequest(strings.NewReader(allowedBody)); err != nil {
 				t.Fatalf("inference guard rejected configured model %q: %v", model, err)
 			}
-			for _, wrong := range []string{"gpt-6.1-sol", "other-model"} {
+			for _, wrong := range []string{"other-model", "gpt-5.5"} {
 				rejectedBody := strings.Replace(requestBody, "reviewed", wrong, 1)
-				if err := gate.normalizeRequest(io.Discard, strings.NewReader(rejectedBody)); err == nil {
+				if _, err := gate.validateRequest(strings.NewReader(rejectedBody)); err == nil {
 					t.Fatalf("inference guard accepted mismatched model %q when configured for %q", wrong, model)
 				}
 			}
@@ -172,7 +214,7 @@ func TestSubscriptionTransportDecodesGzip(t *testing.T) {
 	s := subscription{target: upstream.URL + inferencePath, model: "reviewed", accessToken: "synthetic-upstream"}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	gate, baseURL, closeGate, err := s.startInference(ctx)
+	gate, baseURL, closeGate, err := s.startInference(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +296,7 @@ func TestLiveSubscriptionHost(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability", bundle); err != nil {
+		if _, err := (&subscription{model: wantModel}).writeProfile(modelHome, "http://127.0.0.1:9", "127.0.0.1:9", "synthetic-capability", bundle); err != nil {
 			t.Fatal(err)
 		}
 		app, err := startRPC(ctx, hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(modelHome, binary),
@@ -279,7 +321,7 @@ func TestLiveSubscriptionHost(t *testing.T) {
 		}
 		found := false
 		for _, entry := range listed.Data {
-			if (entry.ID == wantModel || entry.Model == wantModel) && entry.DefaultReasoningEffort == "low" {
+			if (entry.ID == wantModel || entry.Model == wantModel) && entry.DefaultReasoningEffort != "" {
 				found = true
 				break
 			}
@@ -324,7 +366,7 @@ func TestLiveSubscriptionRedirect(t *testing.T) {
 	s := subscription{target: approved.URL + inferencePath, model: testModel, accessToken: "synthetic", transport: approved.Client().Transport}
 	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
 	defer done()
-	gate, baseURL, closeGate, err := s.startInference(ctx)
+	gate, baseURL, closeGate, err := s.startInference(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,4 +402,258 @@ func TestLiveSubscriptionRedirect(t *testing.T) {
 	if _, err := probe(strings.TrimPrefix(unapproved.URL, "https://")); err == nil || unapprovedHits.Load() != 1 {
 		t.Fatal("sandbox allowed a direct connection around the guard")
 	}
+}
+
+func TestLiveSubscriptionCodexRoundTrip(t *testing.T) {
+	binary := nativeCodex(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// Start a sandboxed local codex exec-server so the real pinned app-server
+	// exercises the exact worker-environment + inference guard path locally
+	// with zero live network or subscription usage.
+	execHome := privateTemp(t)
+	workspace := privateTemp(t)
+	capToken := randomHex()
+	capSum := sha256.Sum256([]byte(capToken))
+	capHex := hex.EncodeToString(capSum[:])
+
+	// Find a free loopback port for exec-server.
+	probeLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execAddr := probeLn.Addr().String()
+	probeLn.Close()
+
+	execCmd := hostCommand(exec.CommandContext(ctx, binary, "exec-server",
+		"--listen", "ws://"+execAddr,
+		"--ws-auth", "capability-token",
+		"--ws-token-sha256", capHex,
+	), execHome, "")
+	if err := execCmd.Start(); err != nil {
+		t.Fatalf("start local exec-server: %v", err)
+	}
+	defer func() {
+		_ = execCmd.Process.Kill()
+		_ = execCmd.Wait()
+	}()
+	// Wait briefly for exec-server TCP listener.
+	ready := false
+	for range 50 {
+		conn, dialErr := net.DialTimeout("tcp4", execAddr, 100*time.Millisecond)
+		if dialErr == nil {
+			conn.Close()
+			ready = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("local exec-server did not become ready")
+	}
+
+	runCase := func(t *testing.T, model string, quotaExhaust bool) {
+		t.Helper()
+		var mu sync.Mutex
+		var seenBodies []map[string]any
+		var seenTurnStates []string
+		var seenCacheKeys []string
+		var hits atomic.Int32
+
+		upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hit := hits.Add(1)
+			rawBody, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read upstream body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(rawBody, &decoded); err != nil {
+				t.Errorf("unmarshal upstream body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			seenBodies = append(seenBodies, decoded)
+			seenTurnStates = append(seenTurnStates, r.Header.Get("X-Codex-Turn-State"))
+			if k, _ := decoded["prompt_cache_key"].(string); k != "" {
+				seenCacheKeys = append(seenCacheKeys, k)
+			}
+			mu.Unlock()
+
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("X-Codex-Turn-State", "turn-state-sticky-99")
+			w.Header().Set("X-Codex-Primary-Used-Percent", "38")
+			w.Header().Set("X-Codex-Primary-Window-Minutes", "300")
+			w.Header().Set("X-Request-Id", fmt.Sprintf("req_live_%d", hit))
+
+			if quotaExhaust {
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_q\"}}\n\n")
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"resp_q\",\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"Subscription usage limit reached\"}}}\n\n")
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+			if hit == 1 {
+				// Trigger one real tool call (`update_plan` or `exec_command`) so
+				// Codex makes a second request in the same turn and echoes X-Codex-Turn-State!
+				args, _ := json.Marshal(map[string]any{"cmd": "echo OK", "workdir": workspace, "yield_time_ms": 1000})
+				item, _ := json.Marshal(map[string]any{
+					"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": string(args),
+				})
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\n", item)
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":1200,\"input_tokens_details\":{\"cached_tokens\":200},\"output_tokens\":100,\"output_tokens_details\":{\"reasoning_tokens\":20},\"total_tokens\":1300}}}\n\n")
+				return
+			}
+			doneItem, _ := json.Marshal(fixtureDone())
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\"}}\n\n")
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.output_item.done\",\"item\":%s}\n\n", doneItem)
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"usage\":{\"input_tokens\":1800,\"input_tokens_details\":{\"cached_tokens\":1100},\"output_tokens\":150,\"output_tokens_details\":{\"reasoning_tokens\":30},\"total_tokens\":1950}}}\n\n")
+		}))
+		defer upstream.Close()
+
+		home := privateTemp(t)
+		bundle, err := bundledCatalog(ctx, binary, home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var events []execution.Event
+		var lastUsage execution.InferenceUsage
+		var gotUsage bool
+		var evMu sync.Mutex
+		obsCtx := execution.WithObserver(ctx, func(e execution.Event) error {
+			evMu.Lock()
+			events = append(events, e)
+			evMu.Unlock()
+			return nil
+		})
+		obsCtx = execution.WithUsageObserver(obsCtx, func(u execution.InferenceUsage) error {
+			evMu.Lock()
+			lastUsage = u
+			gotUsage = true
+			evMu.Unlock()
+			return nil
+		})
+
+		tracker := newUsageTracker(model)
+		s := subscription{
+			model:       model,
+			target:      upstream.URL + inferencePath,
+			accessToken: syntheticPlanToken(nil),
+			transport:   upstream.Client().Transport,
+		}
+		gate, baseURL, closeGate, err := s.startInference(obsCtx, tracker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeGate()
+		ctxWindow, err := s.writeProfile(home, baseURL, execAddr, capToken, bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ctxWindow > 0 {
+			tracker.setContextWindow(obsCtx, ctxWindow)
+		}
+
+		cmd := hostCommand(exec.Command("/usr/bin/sandbox-exec", "-p", sandbox(home, binary, gate.host, execAddr),
+			binary, "app-server", "--listen", "stdio://"), home, "")
+		cmd.Env = append(cmd.Env, subscriptionTokenEnv+"="+gate.localToken)
+		app, err := startRPC(obsCtx, cmd, capToken, gate.localToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.usage = tracker
+		defer app.close()
+
+		if err := initialize(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+		var selected struct {
+			CWD             string `json:"cwd"`
+			Model           string `json:"model"`
+			ReasoningEffort string `json:"reasoningEffort"`
+			Thread          struct {
+				ID string `json:"id"`
+			} `json:"thread"`
+		}
+		if err := app.call(ctx, "thread/start", map[string]any{
+			"cwd": workspace, "runtimeWorkspaceRoots": []string{workspace},
+			"environments": []any{map[string]any{"environmentId": "worker", "cwd": workspace, "runtimeWorkspaceRoots": []string{workspace}}},
+		}, &selected); err != nil {
+			t.Fatalf("thread/start: %v", err)
+		}
+		tracker.setModelAndEffort(obsCtx, selected.Model, selected.ReasoningEffort)
+
+		var started struct {
+			Turn turn `json:"turn"`
+		}
+		if err := app.call(ctx, "turn/start", map[string]any{
+			"threadId": selected.Thread.ID,
+			"input":    []any{map[string]any{"type": "text", "text": "Run echo OK and finish.", "textElements": []any{}}},
+		}, &started); err != nil {
+			t.Fatalf("turn/start: %v", err)
+		}
+		turnErr := app.waitTurn(ctx, selected.Thread.ID, started.Turn.ID)
+		closeGate()
+		gateErr := gate.result(nil)
+
+		evMu.Lock()
+		defer evMu.Unlock()
+		if quotaExhaust {
+			if hits.Load() != 1 {
+				t.Fatalf("quota exhaustion inside HTTP 200 stream allowed retries: upstream hits=%d, want 1", hits.Load())
+			}
+			if gateErr == nil || !strings.Contains(gateErr.Error(), "subscription_sharing_usage_limit_exceeded") {
+				t.Fatalf("expected quota exhaustion error, got turnErr=%v gateErr=%v", turnErr, gateErr)
+			}
+			wantFail := execution.Event{Stage: execution.Provider, Outcome: execution.Failed, Reason: execution.ProviderUsageExhausted, HTTPStatus: http.StatusOK}
+			if !slices.Contains(events, wantFail) {
+				t.Fatalf("missing provider_usage_limit_reached event: %+v", events)
+			}
+			if !gotUsage || lastUsage.QuotaErrorCode != "subscription_sharing_usage_limit_exceeded" || lastUsage.ResponsesFailed != 1 {
+				t.Fatalf("unexpected exhaustion analytics: got=%t usage=%+v", gotUsage, lastUsage)
+			}
+			return
+		}
+
+		if turnErr != nil || gateErr != nil {
+			t.Fatalf("live Codex round trip failed: turnErr=%v gateErr=%v events=%+v", turnErr, gateErr, events)
+		}
+		if hits.Load() != 2 {
+			t.Fatalf("expected 2 upstream inference requests, got %d", hits.Load())
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenCacheKeys) != 2 || seenCacheKeys[0] == "" || seenCacheKeys[0] != seenCacheKeys[1] {
+			t.Fatalf("prompt_cache_key was not preserved across requests: %+v", seenCacheKeys)
+		}
+		if len(seenTurnStates) != 2 || seenTurnStates[1] != "turn-state-sticky-99" {
+			t.Fatalf("X-Codex-Turn-State sticky routing header was not echoed on 2nd request: %+v", seenTurnStates)
+		}
+		// Verify exact non-double-counted provider usage totals!
+		if !gotUsage || lastUsage.UsageStatus != execution.UsageComplete ||
+			lastUsage.InputTokens == nil || *lastUsage.InputTokens != 3000 ||
+			lastUsage.CachedInputTokens == nil || *lastUsage.CachedInputTokens != 1300 ||
+			lastUsage.UncachedInputTokens == nil || *lastUsage.UncachedInputTokens != 1700 ||
+			lastUsage.OutputTokens == nil || *lastUsage.OutputTokens != 250 ||
+			lastUsage.ReasoningTokens == nil || *lastUsage.ReasoningTokens != 50 ||
+			lastUsage.TotalTokens == nil || *lastUsage.TotalTokens != 3250 ||
+			lastUsage.RateLimits == nil || lastUsage.RateLimits.Primary == nil || *lastUsage.RateLimits.Primary.UsedPercent != 38 {
+			t.Fatalf("unexpected live Codex analytics: got=%t usage=%+v", gotUsage, lastUsage)
+		}
+	}
+
+	t.Run("bundled model gpt-6.1-sol caching and analytics", func(t *testing.T) {
+		runCase(t, "gpt-6.1-sol", false)
+	})
+	t.Run("unlisted SIWC model gpt-6.2-sol caching and analytics", func(t *testing.T) {
+		runCase(t, "gpt-6.2-sol", false)
+	})
+	t.Run("HTTP 200 SSE quota exhaustion blocks retries", func(t *testing.T) {
+		runCase(t, "gpt-6.2-sol", true)
+	})
 }

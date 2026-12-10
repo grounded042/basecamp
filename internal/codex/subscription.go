@@ -194,75 +194,120 @@ type subscription struct {
 	transport   http.RoundTripper // synthetic TLS fixture
 }
 
-// Keep the approved model's Responses Lite wire format and expose direct worker tools.
-// Inference eligibility for this slug comes from the user's SIWC model list.
-func subscriptionCatalogJSON(model string, native []byte) (string, error) {
+// subscriptionCatalogJSON derives a single-model Codex catalog entry from the
+// pinned binary's bundled catalog, preserving native model instructions,
+// reasoning defaults, verbosity, truncation, tools, and context metadata.
+// Only minimal trust-boundary, spending, and accounting overrides are applied:
+//   - tool_mode = "direct" (host isolation: disables host-side Code Mode)
+//   - delete default_service_tier (owner spending: prevents silent priority tier)
+//   - supports_search_tool = false (external authority / SIWC: disables hosted tool_search)
+//   - delete multi_agent_version / multi_agent_reasoning_effort (single in-flight accounting)
+func subscriptionCatalogJSON(model string, native []byte) (string, int64, error) {
 	if err := validateSubscriptionModel(model); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	var bundled struct {
 		Models []map[string]json.RawMessage `json:"models"`
 	}
 	if err := json.Unmarshal(native, &bundled); err != nil || len(bundled.Models) == 0 {
-		return "", errors.New("Codex returned no bundled model metadata")
+		return "", 0, errors.New("Codex returned no bundled model metadata")
 	}
-	entry := map[string]any{
-		"slug":                    model,
-		"display_name":            model,
-		"default_reasoning_level": "low",
-		"supported_reasoning_levels": []map[string]string{{
-			"effort":      "low",
-			"description": "Supervised test",
-		}},
-		"shell_type":                      "shell_command",
-		"visibility":                      "list",
-		"supported_in_api":                true,
-		"priority":                        1,
-		"support_verbosity":               false,
-		"tool_mode":                       "direct",
-		"use_responses_lite":              true,
-		"apply_patch_tool_type":           "freeform",
-		"experimental_supported_tools":    []string{},
-		"include_apps_usage_instructions": false,
-		"model_messages": map[string]string{
-			"instructions_template": "Complete the narrowly scoped task in the selected worker workspace using its direct tools. Keep the response brief.",
-		},
-	}
-	// The schema requires a tool-output policy even for SIWC models whose
-	// exact catalog entry is newer than the pinned binary. Use the bundled
-	// default policy in that case, without inventing a context window.
-	entry["truncation_policy"] = bundled.Models[0]["truncation_policy"]
+
+	var matched map[string]json.RawMessage
+	var template map[string]json.RawMessage
+	bestPriority := int(^uint(0) >> 1)
 	for _, candidate := range bundled.Models {
 		var slug string
 		_ = json.Unmarshal(candidate["slug"], &slug)
 		if slug == model {
-			for _, key := range []string{"truncation_policy", "context_window", "max_context_window",
-				"auto_compact_token_limit", "effective_context_window_percent"} {
-				if value, ok := candidate[key]; ok {
-					entry[key] = value
-				}
-			}
+			matched = candidate
 			break
 		}
+		var lite bool
+		_ = json.Unmarshal(candidate["use_responses_lite"], &lite)
+		priority := bestPriority - 1
+		if rawPri, ok := candidate["priority"]; ok {
+			_ = json.Unmarshal(rawPri, &priority)
+		}
+		if template == nil || (lite && priority < bestPriority) {
+			template = candidate
+			if lite {
+				bestPriority = priority
+			}
+		}
 	}
-	if len(entry["truncation_policy"].(json.RawMessage)) == 0 {
-		return "", errors.New("bundled Codex catalog omitted its tool output policy")
+	if template == nil {
+		template = bundled.Models[0]
 	}
-	catalog := map[string]any{"models": []map[string]any{entry}}
+
+	entry := make(map[string]json.RawMessage)
+	source := matched
+	if source == nil {
+		source = template
+	}
+	for k, v := range source {
+		entry[k] = v
+	}
+
+	if matched == nil {
+		// Unlisted SIWC-entitled model newer than the pinned Codex binary:
+		// reuse native template instructions/capabilities without inventing
+		// model-specific context window limits.
+		slugJSON, _ := json.Marshal(model)
+		entry["slug"] = slugJSON
+		entry["display_name"] = slugJSON
+		delete(entry, "context_window")
+		delete(entry, "max_context_window")
+		delete(entry, "auto_compact_token_limit")
+		delete(entry, "effective_context_window_percent")
+		delete(entry, "upgrade")
+		delete(entry, "availability_nux")
+		if _, ok := entry["use_responses_lite"]; !ok {
+			entry["use_responses_lite"] = json.RawMessage(`true`)
+		}
+		if _, ok := entry["apply_patch_tool_type"]; !ok {
+			entry["apply_patch_tool_type"] = json.RawMessage(`"freeform"`)
+		}
+		if _, ok := entry["shell_type"]; !ok {
+			entry["shell_type"] = json.RawMessage(`"unified_exec"`)
+		}
+	}
+
+	if len(entry["truncation_policy"]) == 0 {
+		entry["truncation_policy"] = bundled.Models[0]["truncation_policy"]
+	}
+	if len(entry["truncation_policy"]) == 0 {
+		return "", 0, errors.New("bundled Codex catalog omitted its tool output policy")
+	}
+
+	// Minimal trust-boundary, spending, and accounting overrides.
+	entry["visibility"] = json.RawMessage(`"list"`)
+	entry["supported_in_api"] = json.RawMessage(`true`)
+	entry["tool_mode"] = json.RawMessage(`"direct"`)
+	entry["supports_search_tool"] = json.RawMessage(`false`)
+	delete(entry, "default_service_tier")
+	delete(entry, "multi_agent_version")
+	delete(entry, "multi_agent_reasoning_effort")
+
+	var contextWindow int64
+	if rawCtx, ok := entry["context_window"]; ok {
+		_ = json.Unmarshal(rawCtx, &contextWindow)
+	}
+
+	catalog := map[string]any{"models": []map[string]json.RawMessage{entry}}
 	data, err := json.Marshal(catalog)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return string(data), nil
+	return string(data), contextWindow, nil
 }
 
-func (s *subscription) writeProfile(home, baseURL, execAddr, token string, native []byte) error {
-	catalog, err := subscriptionCatalogJSON(s.model, native)
+func (s *subscription) writeProfile(home, baseURL, execAddr, token string, native []byte) (int64, error) {
+	catalog, contextWindow, err := subscriptionCatalogJSON(s.model, native)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	config := "model_reasoning_effort = \"low\"\n" +
-		profileConfig(s.model, subscriptionProvider) + fmt.Sprintf(`
+	config := profileConfig(s.model, subscriptionProvider) + fmt.Sprintf(`
 use_agent_identity = false
 code_mode_only = false
 image_generation = false
@@ -284,10 +329,10 @@ wire_api = "responses"
 supports_websockets = false
 requires_openai_auth = false
 `, baseURL+"/v1")
-	return writeConfig(home, config, execAddr, token, catalog)
+	return contextWindow, writeConfig(home, config, execAddr, token, catalog)
 }
 
-func (s *subscription) startInference(ctx context.Context) (*inference, string, func(), error) {
+func (s *subscription) startInference(ctx context.Context, tracker *usageTracker) (*inference, string, func(), error) {
 	if err := validateSubscriptionModel(s.model); err != nil {
 		return nil, "", nil, err
 	}
@@ -317,12 +362,16 @@ func (s *subscription) startInference(ctx context.Context) (*inference, string, 
 	if localToken == "" {
 		localToken = randomHex()
 	}
+	if tracker == nil {
+		tracker = newUsageTracker(s.model)
+	}
 	gate := &inference{
 		host:        addr,
 		path:        "/" + randomHex(),
 		target:      s.target,
 		model:       s.model,
 		transport:   transport,
+		usage:       tracker,
 		observe:     ctx,
 		localToken:  localToken,
 		localBearer: "Bearer " + localToken,

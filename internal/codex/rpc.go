@@ -37,6 +37,7 @@ type rpc struct {
 	stderr      io.WriteCloser
 	terminalLog io.WriteCloser
 	logCtx      context.Context
+	usage       *usageTracker
 	secrets     []string
 }
 
@@ -143,6 +144,66 @@ func (r *rpc) send(ctx context.Context, method string, id int, params any) error
 	return nil
 }
 
+func parseCodexRateLimitNotification(params json.RawMessage) *execution.ProviderRateLimits {
+	type rpcWindow struct {
+		UsedPercent       *float64 `json:"usedPercent"`
+		WindowDurationMin *int64   `json:"windowDurationMins"`
+		ResetsAt          *int64   `json:"resetsAt"`
+	}
+	var notice struct {
+		RateLimits struct {
+			LimitID              string     `json:"limitId"`
+			LimitName            string     `json:"limitName"`
+			PlanType             string     `json:"planType"`
+			Primary              *rpcWindow `json:"primary"`
+			Secondary            *rpcWindow `json:"secondary"`
+			RateLimitReachedType string     `json:"rateLimitReachedType"`
+			Credits              *struct {
+				HasCredits bool   `json:"hasCredits"`
+				Unlimited  bool   `json:"unlimited"`
+				Balance    string `json:"balance"`
+			} `json:"credits"`
+		} `json:"rateLimits"`
+	}
+	if json.Unmarshal(params, &notice) != nil {
+		return nil
+	}
+	src := notice.RateLimits
+	toWindow := func(w *rpcWindow) *execution.RateLimitWindow {
+		if w == nil || (w.UsedPercent == nil && w.WindowDurationMin == nil && w.ResetsAt == nil) {
+			return nil
+		}
+		return &execution.RateLimitWindow{
+			UsedPercent:   w.UsedPercent,
+			WindowMinutes: w.WindowDurationMin,
+			ResetsAt:      w.ResetsAt,
+		}
+	}
+	rl := &execution.ProviderRateLimits{
+		LimitID:              sanitizeSafeID(src.LimitID, 128),
+		LimitName:            sanitizeSafeID(src.LimitName, 128),
+		PlanType:             sanitizeSafeID(src.PlanType, 64),
+		Primary:              toWindow(src.Primary),
+		Secondary:            toWindow(src.Secondary),
+		RateLimitReachedType: sanitizeSafeID(src.RateLimitReachedType, 128),
+		UpdatedAt:            time.Now().UTC(),
+	}
+	if src.Credits != nil {
+		rl.Credits = &execution.CreditsSnapshot{
+			HasCredits: src.Credits.HasCredits,
+			Unlimited:  src.Credits.Unlimited,
+			Balance:    sanitizeSafeID(src.Credits.Balance, 64),
+		}
+	}
+	if rl.Primary == nil && rl.Secondary == nil && rl.Credits == nil && rl.RateLimitReachedType == "" && rl.PlanType == "" {
+		return nil
+	}
+	if !rl.Valid() {
+		return nil
+	}
+	return rl
+}
+
 func (r *rpc) next(ctx context.Context) (rpcMessage, error) {
 	select {
 	case m, ok := <-r.messages:
@@ -247,6 +308,27 @@ func (r *rpc) observe(m rpcMessage) {
 		return
 	}
 	switch m.Method {
+	case "thread/tokenUsage/updated":
+		if r.usage == nil {
+			return
+		}
+		var notice struct {
+			TokenUsage struct {
+				Total              codexTokenBreakdown `json:"total"`
+				Last               codexTokenBreakdown `json:"last"`
+				ModelContextWindow *int64              `json:"modelContextWindow"`
+			} `json:"tokenUsage"`
+		}
+		if json.Unmarshal(m.Params, &notice) == nil {
+			r.usage.recordCodexTokenUsage(r.logCtx, notice.TokenUsage.Total, notice.TokenUsage.Last, notice.TokenUsage.ModelContextWindow)
+		}
+	case "account/rateLimits/updated":
+		if r.usage == nil {
+			return
+		}
+		if rl := parseCodexRateLimitNotification(m.Params); rl != nil {
+			r.usage.recordRateLimits(r.logCtx, rl)
+		}
 	case "error":
 		var notice struct {
 			Error struct {
@@ -312,6 +394,9 @@ func (r *rpc) observe(m rpcMessage) {
 		case "contextCompaction":
 			if !start {
 				execution.Progress(r.logCtx, "Codex compacted its context.")
+				if r.usage != nil {
+					r.usage.recordCompaction(r.logCtx)
+				}
 			}
 		}
 	}

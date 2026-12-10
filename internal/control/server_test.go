@@ -687,3 +687,165 @@ func TestSubmitStructuredAuthorizationErrors(t *testing.T) {
 		t.Fatalf("rejected submissions unexpectedly queued jobs: %+v", jobs)
 	}
 }
+
+type usageTestRunner struct {
+	run func(ctx context.Context, j Job) (*Review, error)
+}
+
+func (r usageTestRunner) Profile(string, string) (Profile, error) {
+	return Profile{Pin: "pin-usage", Mode: "standing", Repository: "owner/repo", RepositoryID: 1, TargetBranch: "main", Model: "gpt-6.2-sol", Allowed: true, AttemptLimit: 10, AttemptsRemaining: 10}, nil
+}
+
+func (r usageTestRunner) Run(ctx context.Context, _ Project, j Job, _ func(string) error) (*Review, error) {
+	return r.run(ctx, j)
+}
+
+func TestInferenceAnalyticsRetentionAcrossFailureCancelAndRestart(t *testing.T) {
+	dir := shortTestDir(t)
+	i64 := func(v int64) *int64 { return &v }
+	f64 := func(v float64) *float64 { return &v }
+
+	mode := "complete"
+	inFlight := make(chan struct{})
+	release := make(chan struct{})
+	runner := usageTestRunner{run: func(ctx context.Context, _ Job) (*Review, error) {
+		_ = execution.Mark(ctx, execution.Admission, execution.Passed)
+		switch mode {
+		case "complete":
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched})
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Forwarded})
+			_ = execution.RecordUsage(ctx, execution.InferenceUsage{
+				Model:                "gpt-6.2-sol",
+				ReasoningEffort:      "medium",
+				RequestsDispatched:   2,
+				ResponsesCompleted:   2,
+				UsageStatus:          execution.UsageComplete,
+				InputTokens:          i64(20000),
+				CachedInputTokens:    i64(15000),
+				UncachedInputTokens:  i64(5000),
+				OutputTokens:         i64(1000),
+				ReasoningTokens:      i64(250),
+				TotalTokens:          i64(21000),
+				InputCacheHitRate:    f64(0.75),
+				ContextWindowTokens:  i64(272000),
+				CurrentContextTokens: i64(12000),
+				PeakContextTokens:    i64(18000),
+				RateLimits: &execution.ProviderRateLimits{
+					LimitID: "codex",
+					Primary: &execution.RateLimitWindow{UsedPercent: f64(32.0), WindowMinutes: i64(300)},
+				},
+			})
+			return &Review{Kind: "draft", URL: "https://github.com/owner/repo/pull/42"}, nil
+		case "quota":
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched})
+			_ = execution.RecordUsage(ctx, execution.InferenceUsage{
+				Model:               "gpt-6.2-sol",
+				RequestsDispatched:  2,
+				ResponsesCompleted:  1,
+				ResponsesFailed:     1,
+				UsageStatus:         execution.UsagePartial,
+				InputTokens:         i64(8000),
+				CachedInputTokens:   i64(4000),
+				UncachedInputTokens: i64(4000),
+				OutputTokens:        i64(400),
+				TotalTokens:         i64(8400),
+				InputCacheHitRate:   f64(0.5),
+				PeakContextTokens:   i64(8400),
+				QuotaErrorCode:      "subscription_sharing_usage_limit_exceeded",
+			})
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Failed, Reason: execution.ProviderUsageExhausted, HTTPStatus: 200})
+			return nil, errors.New("subscription provider usage limit reached")
+		case "cancel":
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched})
+			// 2 dispatched, 1 completed (1 still in flight when canceled)
+			_ = execution.RecordUsage(ctx, execution.InferenceUsage{
+				Model:               "gpt-6.2-sol",
+				RequestsDispatched:  2,
+				ResponsesCompleted:  1,
+				UsageStatus:         execution.UsageComplete,
+				InputTokens:         i64(5000),
+				CachedInputTokens:   i64(2500),
+				UncachedInputTokens: i64(2500),
+				OutputTokens:        i64(200),
+				TotalTokens:         i64(5200),
+				InputCacheHitRate:   f64(0.5),
+			})
+			close(inFlight)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case "interrupt":
+			_ = execution.Record(ctx, execution.Event{Stage: execution.Provider, Outcome: execution.Dispatched})
+			_ = execution.RecordUsage(ctx, execution.InferenceUsage{
+				Model:              "gpt-6.2-sol",
+				RequestsDispatched: 2,
+				ResponsesCompleted: 1,
+				UsageStatus:        execution.UsageComplete,
+				InputTokens:        i64(4000),
+				OutputTokens:       i64(100),
+				TotalTokens:        i64(4100),
+			})
+			close(release)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return nil, nil
+	}}
+
+	stop := startControl(t, dir, runner)
+	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+
+	// 1. Successful job persists full analytics and duration.
+	j1 := request[Job](t, dir, "POST", "/projects/demo/jobs", map[string]string{"task": "complete task"})
+	waitStatus(t, dir, "/projects/demo/jobs/"+j1.ID, Succeeded)
+	j1 = request[Job](t, dir, "GET", "/projects/demo/jobs/"+j1.ID, nil)
+	if j1.Inference == nil || j1.Inference.UsageStatus != execution.UsageComplete || *j1.Inference.TotalTokens != 21000 || j1.DurationSeconds == nil {
+		t.Fatalf("unexpected completed job analytics: %+v", j1)
+	}
+
+	// 2. Quota-exhausted job preserves failure reason, quota code, and partial tokens.
+	mode = "quota"
+	j2 := request[Job](t, dir, "POST", "/projects/demo/jobs", map[string]string{"task": "quota task"})
+	waitStatus(t, dir, "/projects/demo/jobs/"+j2.ID, Failed)
+	j2 = request[Job](t, dir, "GET", "/projects/demo/jobs/"+j2.ID, nil)
+	if j2.Failure == nil || j2.Failure.Reason != execution.ProviderUsageExhausted ||
+		j2.Inference == nil || j2.Inference.QuotaErrorCode != "subscription_sharing_usage_limit_exceeded" ||
+		*j2.Inference.TotalTokens != 8400 || j2.Inference.UsageStatus != execution.UsagePartial {
+		t.Fatalf("unexpected quota-exhausted job analytics: %+v", j2)
+	}
+
+	// 3. Canceled job mid-flight retains tokens and downgrades in-flight complete status to partial.
+	mode = "cancel"
+	j3 := request[Job](t, dir, "POST", "/projects/demo/jobs", map[string]string{"task": "cancel task"})
+	<-inFlight
+	request[Job](t, dir, "POST", "/projects/demo/jobs/"+j3.ID+"/cancel", nil)
+	waitStatus(t, dir, "/projects/demo/jobs/"+j3.ID, Canceled)
+	j3 = request[Job](t, dir, "GET", "/projects/demo/jobs/"+j3.ID, nil)
+	if j3.Inference == nil || *j3.Inference.TotalTokens != 5200 || j3.Inference.UsageStatus != execution.UsagePartial {
+		t.Fatalf("canceled job did not retain partial analytics: %+v", j3.Inference)
+	}
+
+	// 4. Daemon restart during active job preserves analytics and marks interrupted job partial.
+	mode = "interrupt"
+	j4 := request[Job](t, dir, "POST", "/projects/demo/jobs", map[string]string{"task": "restart task"})
+	<-release
+	stop()
+
+	stop = startControl(t, dir, runner)
+	defer stop()
+	j4After := request[Job](t, dir, "GET", "/projects/demo/jobs/"+j4.ID, nil)
+	if j4After.Status != Interrupted || j4After.Inference == nil || *j4After.Inference.TotalTokens != 4100 ||
+		j4After.Inference.UsageStatus != execution.UsagePartial {
+		t.Fatalf("restarted job did not preserve partial analytics: %+v", j4After)
+	}
+
+	// 5. Project inspect aggregates all retained jobs honestly.
+	pv := request[ProjectView](t, dir, "GET", "/projects/demo", nil)
+	if pv.Usage == nil || pv.Usage.JobsTotal != 4 || pv.Usage.JobsWithInference != 4 ||
+		pv.Usage.RequestsDispatched != 8 || pv.Usage.ResponsesCompleted != 5 || pv.Usage.ResponsesFailed != 1 ||
+		pv.Usage.TotalTokens == nil || *pv.Usage.TotalTokens != 38700 ||
+		pv.Usage.PeakContextTokens == nil || *pv.Usage.PeakContextTokens != 18000 ||
+		pv.Usage.UsageStatus != execution.UsagePartial ||
+		pv.Usage.LatestRateLimits == nil || pv.Usage.LatestRateLimits.Primary == nil || *pv.Usage.LatestRateLimits.Primary.UsedPercent != 32.0 {
+		t.Fatalf("unexpected project aggregate usage: %+v", pv.Usage)
+	}
+}

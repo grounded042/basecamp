@@ -126,12 +126,36 @@ type Project struct {
 	Paused  bool      `json:"paused"`
 }
 
+type ProjectUsage struct {
+	JobsTotal               int                           `json:"jobs_total"`
+	JobsWithInference       int                           `json:"jobs_with_inference"`
+	JobsWithTokenUsage      int                           `json:"jobs_with_token_usage"`
+	JobsWithIncompleteUsage int                           `json:"jobs_with_incomplete_usage,omitempty"`
+	UsageStatus             execution.UsageStatus         `json:"usage_status"`
+	RequestsDispatched      int                           `json:"requests_dispatched"`
+	ResponsesCompleted      int                           `json:"responses_completed"`
+	ResponsesFailed         int                           `json:"responses_failed"`
+	ResponsesInterrupted    int                           `json:"responses_interrupted"`
+	Retries                 int                           `json:"retries"`
+	InputTokens             *int64                        `json:"input_tokens,omitempty"`
+	CachedInputTokens       *int64                        `json:"cached_input_tokens,omitempty"`
+	UncachedInputTokens     *int64                        `json:"uncached_input_tokens,omitempty"`
+	OutputTokens            *int64                        `json:"output_tokens,omitempty"`
+	ReasoningTokens         *int64                        `json:"reasoning_tokens,omitempty"`
+	TotalTokens             *int64                        `json:"total_tokens,omitempty"`
+	InputCacheHitRate       *float64                      `json:"input_cache_hit_rate,omitempty"`
+	PeakContextTokens       *int64                        `json:"peak_context_tokens,omitempty"`
+	TotalDurationSeconds    float64                       `json:"total_duration_seconds,omitempty"`
+	LatestRateLimits        *execution.ProviderRateLimits `json:"latest_rate_limits,omitempty"`
+}
+
 type ProjectView struct {
 	Project
-	Profile        *Profile `json:"profile,omitempty"`
-	Blocked        string   `json:"blocked,omitempty"`
-	BlockedReasons []string `json:"blocked_reasons,omitempty"`
-	Hint           string   `json:"hint,omitempty"`
+	Profile        *Profile      `json:"profile,omitempty"`
+	Blocked        string        `json:"blocked,omitempty"`
+	BlockedReasons []string      `json:"blocked_reasons,omitempty"`
+	Hint           string        `json:"hint,omitempty"`
+	Usage          *ProjectUsage `json:"usage,omitempty"`
 }
 
 type Event struct {
@@ -149,24 +173,26 @@ type Review struct {
 }
 
 type Job struct {
-	ID                  string           `json:"id"`
-	Project             string           `json:"project"`
-	Task                string           `json:"task,omitempty"`
-	Status              string           `json:"status"`
-	Standing            bool             `json:"standing,omitempty"`
-	Repository          string           `json:"repository,omitempty"`
-	RepositoryID        int64            `json:"repository_id,omitempty"`
-	TargetBranch        string           `json:"target_branch,omitempty"`
-	PublishBranch       string           `json:"publish_branch,omitempty"`
-	Created             time.Time        `json:"created_at"`
-	Started             time.Time        `json:"started_at,omitzero"`
-	Ended               time.Time        `json:"ended_at,omitzero"`
-	Events              []Event          `json:"events,omitempty"`
-	Failure             *execution.Event `json:"failure,omitempty"`
-	Review              *Review          `json:"review,omitempty"`
-	Budget              Budget           `json:"budget"`
-	InferenceDispatched int              `json:"inference_dispatched,omitempty"`
-	InferenceForwarded  int              `json:"inference_forwarded,omitempty"`
+	ID                  string                    `json:"id"`
+	Project             string                    `json:"project"`
+	Task                string                    `json:"task,omitempty"`
+	Status              string                    `json:"status"`
+	Standing            bool                      `json:"standing,omitempty"`
+	Repository          string                    `json:"repository,omitempty"`
+	RepositoryID        int64                     `json:"repository_id,omitempty"`
+	TargetBranch        string                    `json:"target_branch,omitempty"`
+	PublishBranch       string                    `json:"publish_branch,omitempty"`
+	Created             time.Time                 `json:"created_at"`
+	Started             time.Time                 `json:"started_at,omitzero"`
+	Ended               time.Time                 `json:"ended_at,omitzero"`
+	DurationSeconds     *float64                  `json:"duration_seconds,omitempty"`
+	Events              []Event                   `json:"events,omitempty"`
+	Failure             *execution.Event          `json:"failure,omitempty"`
+	Review              *Review                   `json:"review,omitempty"`
+	Budget              Budget                    `json:"budget"`
+	InferenceDispatched int                       `json:"inference_dispatched,omitempty"`
+	InferenceForwarded  int                       `json:"inference_forwarded,omitempty"`
+	Inference           *execution.InferenceUsage `json:"inference,omitempty"`
 }
 
 type Runner interface {
@@ -311,7 +337,9 @@ func load(dir string) (snapshot, error) {
 			return s, errors.New("invalid saved job publishing branch")
 		}
 		if len(job.Events) > maxExecutionEvents+4 || (job.Failure != nil &&
-			(!job.Failure.Valid() || job.Failure.Outcome != execution.Failed)) {
+			(!job.Failure.Valid() || job.Failure.Outcome != execution.Failed)) ||
+			(job.Inference != nil && !job.Inference.Valid()) ||
+			(job.DurationSeconds != nil && *job.DurationSeconds < 0) {
 			return s, errors.New("invalid saved job evidence")
 		}
 		for _, event := range job.Events {
@@ -357,6 +385,16 @@ func recoverJobs(dir string, s snapshot) error {
 		}
 		changed = true
 		j.Status, j.Ended = Interrupted, time.Now().UTC()
+		if !j.Started.IsZero() {
+			d := max(0.0, j.Ended.Sub(j.Started).Seconds())
+			j.DurationSeconds = &d
+		}
+		if j.Inference != nil && j.Inference.UsageStatus == execution.UsageComplete &&
+			j.Inference.RequestsDispatched > j.Inference.ResponsesCompleted+j.Inference.ResponsesFailed+j.Inference.ResponsesInterrupted {
+			inf := j.Inference.Clone()
+			inf.UsageStatus = execution.UsagePartial
+			j.Inference = inf
+		}
 		addEvent(&j, "Daemon restarted during execution. Verify attempt ledger, worker cleanup and publishing before resuming.")
 		s.Jobs[id] = j
 		p := s.Projects[j.Project]

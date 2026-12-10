@@ -19,12 +19,18 @@ func WithDiagnostics(ctx context.Context, progress, detail func(string)) context
 }
 
 func Progress(ctx context.Context, message string) {
+	if ctx == nil {
+		return
+	}
 	if sinks, ok := ctx.Value(diagnosticKey{}).([2]func(string)); ok && sinks[0] != nil {
 		sinks[0](message)
 	}
 }
 
 func Detail(ctx context.Context, source, message string, secrets ...string) {
+	if ctx == nil {
+		return
+	}
 	if sinks, ok := ctx.Value(diagnosticKey{}).([2]func(string)); ok && sinks[1] != nil && message != "" {
 		if inherited, ok := ctx.Value(diagnosticSecretsKey{}).([]string); ok {
 			secrets = append(secrets, inherited...)

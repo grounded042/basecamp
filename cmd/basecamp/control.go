@@ -394,6 +394,17 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 		time    time.Time
 		message string
 	}
+	type watchUsageKey struct {
+		completed   int
+		failed      int
+		interrupted int
+		retries     int
+		tokens      int64
+		hasTokens   bool
+		quotaCode   string
+	}
+	var lastUsage watchUsageKey
+	var printedUsage bool
 	seen := make(map[eventKey]bool)
 	for {
 		raw, err := control.Request(ctx, dir, "GET", path, nil)
@@ -423,6 +434,25 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 			}
 		}
 		seen = current
+		if !jsonLines && j.Inference != nil {
+			cur := watchUsageKey{
+				completed:   j.Inference.ResponsesCompleted,
+				failed:      j.Inference.ResponsesFailed,
+				interrupted: j.Inference.ResponsesInterrupted,
+				retries:     j.Inference.Retries,
+				quotaCode:   j.Inference.QuotaErrorCode,
+			}
+			if j.Inference.TotalTokens != nil {
+				cur.tokens = *j.Inference.TotalTokens
+				cur.hasTokens = true
+			}
+			meaningful := cur.completed > 0 || cur.failed > 0 || cur.interrupted > 0 || cur.hasTokens || cur.quotaCode != ""
+			if meaningful && (!printedUsage || cur != lastUsage) {
+				fmt.Printf("%s %s\n", time.Now().UTC().Format(time.RFC3339), formatWatchUsageLine(j.Inference))
+				lastUsage = cur
+				printedUsage = true
+			}
+		}
 		switch j.Status {
 		case control.Queued, control.Checking, control.Running, control.Canceling:
 		default:
@@ -433,6 +463,14 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 				return nil
 			}
 			if j.Failure != nil {
+				if j.Failure.Reason == execution.ProviderUsageExhausted {
+					code := ""
+					if j.Inference != nil && j.Inference.QuotaErrorCode != "" {
+						code = " [" + j.Inference.QuotaErrorCode + "]"
+					}
+					return fmt.Errorf("job ended with status %s: subscription usage limit reached%s. Check ChatGPT Settings -> Usage before retrying. See %s",
+						j.Status, code, op.routine("job", "logs", j.Project, j.ID))
+				}
 				return fmt.Errorf("job ended with status %s (%s). See %s", j.Status, j.Failure.String(), op.routine("job", "logs", j.Project, j.ID))
 			}
 			return fmt.Errorf("job ended with status %s", j.Status)
@@ -678,6 +716,9 @@ func formatProjectInspectText(w io.Writer, pv control.ProjectView, now time.Time
 			fmt.Fprintf(w, "  limits:         %s\n", formatBudgetSummary(p.Budget))
 		}
 	}
+	if pv.Usage != nil && pv.Usage.JobsTotal > 0 {
+		writeProjectUsageText(w, pv.Usage)
+	}
 	if len(pv.BlockedReasons) > 0 {
 		fmt.Fprintf(w, "  blocked:        %s\n", strings.Join(pv.BlockedReasons, ", "))
 	}
@@ -799,11 +840,23 @@ func formatJobInspectText(w io.Writer, j control.Job, op operatorCommands) error
 	if !j.Ended.IsZero() {
 		fmt.Fprintf(w, "  ended:      %s\n", j.Ended.UTC().Format(time.RFC3339))
 	}
-	if j.Standing || j.InferenceDispatched > 0 || j.InferenceForwarded > 0 {
-		fmt.Fprintf(w, "  inference:  %d dispatched, %d forwarded\n", j.InferenceDispatched, j.InferenceForwarded)
+	if j.DurationSeconds != nil {
+		dur := formatJobDuration(*j.DurationSeconds)
+		if j.Ended.IsZero() {
+			dur += " (running)"
+		}
+		fmt.Fprintf(w, "  duration:   %s\n", dur)
+	}
+	if j.Inference != nil {
+		writeJobInferenceText(w, j.Inference)
+	} else if j.Standing || j.InferenceDispatched > 0 || j.InferenceForwarded > 0 {
+		fmt.Fprintf(w, "  inference:  %d dispatched, %d forwarded (token usage unavailable)\n", j.InferenceDispatched, j.InferenceForwarded)
 	}
 	if j.Failure != nil {
 		fmt.Fprintf(w, "  failure:    %s\n", j.Failure.String())
+		if j.Failure.Reason == execution.ProviderUsageExhausted {
+			fmt.Fprintf(w, "  next:       check ChatGPT Settings -> Usage (https://chatgpt.com/settings/usage) before retrying\n")
+		}
 	}
 	if j.Review != nil {
 		url := j.Review.URL
@@ -920,4 +973,177 @@ func formatCompactDuration(d time.Duration) string {
 		return fmt.Sprintf("%dd", days)
 	}
 	return fmt.Sprintf("%dd%dh", days, hours)
+}
+
+func formatJobDuration(seconds float64) string {
+	if seconds < 1 {
+		return fmt.Sprintf("%.2fs", max(0.0, seconds))
+	}
+	return (time.Duration(seconds * float64(time.Second)).Round(time.Second)).String()
+}
+
+func formatTokenSummary(status execution.UsageStatus, input, cached, uncached, output, reasoning, total *int64, hitRate *float64, partialNote string) string {
+	if status == execution.UsageUnavailable || (input == nil && output == nil && total == nil) {
+		return "unavailable"
+	}
+	var parts []string
+	if total != nil {
+		parts = append(parts, fmt.Sprintf("total %d", *total))
+	}
+	if input != nil {
+		s := fmt.Sprintf("in %d", *input)
+		if cached != nil && uncached != nil {
+			s += fmt.Sprintf(" (%d cached / %d uncached", *cached, *uncached)
+			if hitRate != nil {
+				s += fmt.Sprintf(", %.1f%% hit", *hitRate*100)
+			}
+			s += ")"
+		}
+		parts = append(parts, s)
+	}
+	if output != nil {
+		s := fmt.Sprintf("out %d", *output)
+		if reasoning != nil {
+			s += fmt.Sprintf(" (reasoning %d)", *reasoning)
+		}
+		parts = append(parts, s)
+	}
+	tag := string(status)
+	if status == execution.UsagePartial && partialNote != "" {
+		tag = "partial: " + partialNote
+	}
+	return strings.Join(parts, " | ") + " [" + tag + "]"
+}
+
+func writeJobInferenceText(w io.Writer, u *execution.InferenceUsage) {
+	if u.Model != "" || u.ReasoningEffort != "" {
+		effort := u.ReasoningEffort
+		if effort == "" {
+			effort = "default"
+		}
+		fmt.Fprintf(w, "  model:      %s (effort: %s)\n", u.Model, effort)
+	}
+	fmt.Fprintf(w, "  inference:  %d dispatched, %d completed, %d failed, %d interrupted, %d retries\n",
+		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)
+	fmt.Fprintf(w, "  tokens:     %s\n", formatTokenSummary(
+		u.UsageStatus, u.InputTokens, u.CachedInputTokens, u.UncachedInputTokens,
+		u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate, "",
+	))
+	if u.CurrentContextTokens != nil || u.PeakContextTokens != nil {
+		var parts []string
+		fmtCtx := func(label string, tok *int64, util *float64) {
+			if tok == nil {
+				return
+			}
+			s := fmt.Sprintf("%s %d", label, *tok)
+			if u.ContextWindowTokens != nil && util != nil {
+				s += fmt.Sprintf("/%d (%.1f%%)", *u.ContextWindowTokens, *util*100)
+			}
+			parts = append(parts, s)
+		}
+		fmtCtx("current", u.CurrentContextTokens, u.CurrentContextUtilization)
+		fmtCtx("peak", u.PeakContextTokens, u.PeakContextUtilization)
+		if u.ContextWindowTokens == nil {
+			parts = append(parts, "window unavailable")
+		}
+		if u.ContextCompactions > 0 {
+			parts = append(parts, fmt.Sprintf("%d compaction(s)", u.ContextCompactions))
+		}
+		fmt.Fprintf(w, "  context:    %s\n", strings.Join(parts, ", "))
+	}
+	var q []string
+	if u.QuotaErrorCode != "" {
+		q = append(q, fmt.Sprintf("exhausted (%s)", u.QuotaErrorCode))
+	}
+	if rl := formatRateLimitsText(u.RateLimits); rl != "" {
+		q = append(q, rl)
+	}
+	if len(q) > 0 {
+		fmt.Fprintf(w, "  quota:      %s\n", strings.Join(q, "; "))
+	}
+}
+
+func writeProjectUsageText(w io.Writer, u *control.ProjectUsage) {
+	dur := ""
+	if u.TotalDurationSeconds > 0 {
+		dur = ", duration " + formatJobDuration(u.TotalDurationSeconds)
+	}
+	fmt.Fprintf(w, "  usage:          %d job(s) (%d with inference%s)\n", u.JobsTotal, u.JobsWithInference, dur)
+	if u.JobsWithInference == 0 && u.RequestsDispatched == 0 {
+		return
+	}
+	fmt.Fprintf(w, "    requests:     %d dispatched, %d completed, %d failed, %d interrupted, %d retries\n",
+		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)
+	note := ""
+	if u.JobsWithIncompleteUsage > 0 {
+		note = fmt.Sprintf("%d/%d jobs with token usage", u.JobsWithTokenUsage, u.JobsWithTokenUsage+u.JobsWithIncompleteUsage)
+	}
+	fmt.Fprintf(w, "    tokens:       %s\n", formatTokenSummary(
+		u.UsageStatus, u.InputTokens, u.CachedInputTokens, u.UncachedInputTokens,
+		u.OutputTokens, u.ReasoningTokens, u.TotalTokens, u.InputCacheHitRate, note,
+	))
+	if u.PeakContextTokens != nil {
+		fmt.Fprintf(w, "    peak context: %d tokens\n", *u.PeakContextTokens)
+	}
+	if rl := formatRateLimitsText(u.LatestRateLimits); rl != "" {
+		fmt.Fprintf(w, "    quota:        %s\n", rl)
+	}
+}
+
+func formatWatchUsageLine(u *execution.InferenceUsage) string {
+	parts := []string{fmt.Sprintf("Usage: %d req (%d ok, %d failed, %d interrupted, %d retries)",
+		u.RequestsDispatched, u.ResponsesCompleted, u.ResponsesFailed, u.ResponsesInterrupted, u.Retries)}
+	if u.UsageStatus != execution.UsageUnavailable && u.InputTokens != nil && u.OutputTokens != nil {
+		tok := fmt.Sprintf("tokens: %d in", *u.InputTokens)
+		if u.InputCacheHitRate != nil {
+			tok += fmt.Sprintf(" (%.1f%% cached)", *u.InputCacheHitRate*100)
+		}
+		tok += fmt.Sprintf(", %d out", *u.OutputTokens)
+		if u.ReasoningTokens != nil && *u.ReasoningTokens > 0 {
+			tok += fmt.Sprintf(" (%d reasoning)", *u.ReasoningTokens)
+		}
+		parts = append(parts, tok)
+	} else {
+		parts = append(parts, "tokens: unavailable")
+	}
+	if u.CurrentContextTokens != nil {
+		s := fmt.Sprintf("ctx: %d", *u.CurrentContextTokens)
+		if u.ContextWindowTokens != nil && u.CurrentContextUtilization != nil {
+			s += fmt.Sprintf("/%d (%.1f%%)", *u.ContextWindowTokens, *u.CurrentContextUtilization*100)
+		}
+		parts = append(parts, s)
+	}
+	if u.QuotaErrorCode != "" {
+		parts = append(parts, "quota: "+u.QuotaErrorCode)
+	}
+	return strings.Join(parts, " | ")
+}
+
+func formatRateLimitsText(rl *execution.ProviderRateLimits) string {
+	if rl == nil {
+		return ""
+	}
+	var parts []string
+	addWin := func(label string, win *execution.RateLimitWindow) {
+		if win == nil || win.UsedPercent == nil {
+			return
+		}
+		s := fmt.Sprintf("%s: %.1f%% used", label, *win.UsedPercent)
+		if win.WindowMinutes != nil && *win.WindowMinutes > 0 {
+			s += fmt.Sprintf(" (%dm)", *win.WindowMinutes)
+		}
+		if win.ResetsAt != nil && *win.ResetsAt > 0 {
+			s += " resets " + time.Unix(*win.ResetsAt, 0).UTC().Format(time.RFC3339)
+		}
+		parts = append(parts, s)
+	}
+	addWin("primary", rl.Primary)
+	addWin("secondary", rl.Secondary)
+	if rl.RateLimitReachedType != "" {
+		parts = append(parts, "state: "+rl.RateLimitReachedType)
+	}
+	if rl.Credits != nil && rl.Credits.Balance != "" {
+		parts = append(parts, "credits: "+rl.Credits.Balance)
+	}
+	return strings.Join(parts, "; ")
 }
