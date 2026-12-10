@@ -174,6 +174,11 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### GitHub commit traceability · 2026-12-10
+
+- New commits retain the existing subject and GitHub App attribution defaults and add `Basecamp-Repository` and `Basecamp-Job` trailers from the immutable task assignment. Reconciliation continues to use the recorded commit SHA. Meaningful subjects remain deferred until engineering summaries are retained.
+- Regression tests covered the exact commit request for two repositories and recovery of the recorded commit without creating a replacement. `go test -race -count=1 ./...`, `go vet ./...`, and `CGO_ENABLED=0 go build ./...` passed in the offline Linux worker. GitHub's rendering of attribution and trailers on a live commit remains unverified.
+
 ### Guest local development in the offline Codex worker · 2026-12-10
 
 - The owner reported that production job `8b688869c9daf438ef163a88` published [draft PR #22](https://github.com/grounded042/basecamp/pull/22) without operator intervention. The deployed image from PR #21 built Basecamp, passed vet and focused publishing race tests, but could not run the full race suite.

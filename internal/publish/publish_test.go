@@ -353,8 +353,9 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "POST " + repo + "/git/commits":
 					writes = append(writes, "commits")
 					jsonFixture(t, req, map[string]any{
-						"message": "chore(basecamp): publish approved job test-job",
-						"tree":    prepared.resultTree, "parents": []string{base},
+						"message": "chore(basecamp): publish approved job test-job\n\n" +
+							"Basecamp-Repository: https://github.com/owner/repo\nBasecamp-Job: test-job\n",
+						"tree": prepared.resultTree, "parents": []string{base},
 					})
 					return jsonReply(201, fmt.Sprintf(`{"sha":%q,"tree":{"sha":%q},"parents":[{"sha":%q}]}`, newCommit, prepared.resultTree, base)), nil
 				case "POST " + repo + "/git/refs":
@@ -1260,6 +1261,21 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 			var commitProbes, refProbes, cleanupChecks int
 			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 				switch req.Method + " " + req.URL.Path {
+				case "POST " + repo + "/git/commits":
+					if tc.name == "canceled" {
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						req.Body.Close()
+						req.Body = io.NopCloser(bytes.NewReader(body))
+						jsonFixture(t, req, map[string]any{
+							"message": "chore(basecamp): publish approved job canceled\n\n" +
+								"Basecamp-Repository: https://github.com/owner/repo\nBasecamp-Job: canceled\n",
+							"tree": trees["c1"], "parents": []string{b0},
+						})
+						req.Body = io.NopCloser(bytes.NewReader(body))
+					}
 				case "GET " + repo + "/git/commits/" + c1:
 					commitProbes++
 					if tc.name == "wrong-tree" {
@@ -1335,7 +1351,8 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 				res, err = api.publish(t.Context(), git, Request{
 					TaskRecordPath: recPath, ReconcileOnly: true, AppID: 5, InstallationID: 6, KeyDir: keyDir,
 				})
-				if err != nil || res != (Result{branch, c1, 1}) || cleanupChecks != 2 || st.refCreates != 1 || st.prCreates != 1 {
+				if err != nil || res != (Result{branch, rec.PendingIntent.CommitSHA, 1}) ||
+					cleanupChecks != 2 || st.treeCreates != 1 || st.commitCreates != 1 || st.refCreates != 1 || st.prCreates != 1 {
 					t.Fatalf("explicit reconciliation after cancellation failed: res=%+v err=%v", res, err)
 				}
 			}
@@ -1488,10 +1505,14 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		}
 	})
 
-	t.Run("interrupted with unknown remote commit refuses adoption", func(t *testing.T) {
+	t.Run("interrupted with same tree and parent but unknown commit refuses adoption", func(t *testing.T) {
 		recPath, st, api := newFixture(t, "int-unknown")
+		// Matching contents and ancestry are insufficient if the ref points
+		// to a different commit object (for example, with different metadata).
 		st.onPostRef = func(_, _ string) error {
-			st.refs["basecamp/int-unknown"] = strings.Repeat("7", 40)
+			unknown := strings.Repeat("7", 40)
+			st.commits[unknown] = syntheticCommit{sha: unknown, tree: trees["c1"], parents: []string{b0}}
+			st.refs["basecamp/int-unknown"] = unknown
 			return io.ErrUnexpectedEOF
 		}
 		if _, err := api.publish(t.Context(), git, Request{
@@ -2357,18 +2378,19 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 	}
 
 	const (
-		repo         = "/repos/owner/repo"
-		branch       = "basecamp/repo-wide-job"
-		token        = "synthetic-repo-wide-token"
-		permissions  = `"metadata":"read","contents":"write","pull_requests":"write"`
-		repositories = `"repositories":[{"id":7,"full_name":"owner/repo"}]`
+		repository     = "Another-Org/Second_Repo.v2"
+		repo           = "/repos/" + repository
+		branch         = "basecamp/repo-wide-job"
+		token          = "synthetic-repo-wide-token"
+		permissions    = `"metadata":"read","contents":"write","pull_requests":"write"`
+		repositoryJSON = `{"id":7,"full_name":"` + repository + `"}`
 	)
 	newCommit := strings.Repeat("c", 40)
 
 	t.Run("publishes multi-file source, test, deletion, rename, script, and config draft PR with minimal App permissions", func(t *testing.T) {
 		taskDir := privateTaskDir(t)
 		recordPath := filepath.Join(taskDir, "task.json")
-		assignment, err := NewTaskAssignment("repo-wide-job", "owner/repo", 7, "main", base)
+		assignment, err := NewTaskAssignment("repo-wide-job", repository, 7, "main", base)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2413,9 +2435,9 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 				if revoked {
 					return jsonReply(401, `{}`), nil
 				}
-				return jsonReply(200, `{"total_count":1,`+repositories+`}`), nil
+				return jsonReply(200, `{"total_count":1,"repositories":[`+repositoryJSON+`]}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo:
-				return jsonReply(200, `{"id":7,"full_name":"owner/repo","default_branch":"main"}`), nil
+				return jsonReply(200, `{"id":7,"full_name":"`+repository+`","default_branch":"main"}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/ref/heads/main":
 				return jsonReply(200, `{"ref":"refs/heads/main","object":{"type":"commit","sha":"`+base+`"}}`), nil
 			case req.Method == http.MethodGet && req.URL.Path == repo+"/git/commits/"+base:
@@ -2441,6 +2463,11 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 				uploadedTree = body.Tree
 				return jsonReply(201, `{"sha":"`+prepared.resultTree+`"}`), nil
 			case req.Method == http.MethodPost && req.URL.Path == repo+"/git/commits":
+				jsonFixture(t, req, map[string]any{
+					"message": "chore(basecamp): publish approved job repo-wide-job\n\n" +
+						"Basecamp-Repository: https://github.com/Another-Org/Second_Repo.v2\nBasecamp-Job: repo-wide-job\n",
+					"tree": prepared.resultTree, "parents": []string{base},
+				})
 				return jsonReply(201, `{"sha":"`+newCommit+`","tree":{"sha":"`+prepared.resultTree+`"},"parents":[{"sha":"`+base+`"}]}`), nil
 			case req.Method == http.MethodPost && req.URL.Path == repo+"/git/refs":
 				jsonFixture(t, req, map[string]string{"ref": "refs/heads/" + branch, "sha": newCommit})
@@ -2454,7 +2481,7 @@ func TestPublishRepositoryWideChangesAgainstSyntheticGitHub(t *testing.T) {
 				if prReq["head"] != branch || prReq["base"] != "main" || prReq["draft"] != true {
 					t.Fatalf("unexpected PR payload: %+v", prReq)
 				}
-				return jsonReply(201, `{"number":21,"state":"open","draft":true,"merged":false,"head":{"ref":"`+branch+`","sha":"`+newCommit+`","repo":{"id":7,"full_name":"owner/repo"}},"base":{"ref":"main","sha":"`+base+`","repo":{"id":7,"full_name":"owner/repo"}}}`), nil
+				return jsonReply(201, `{"number":21,"state":"open","draft":true,"merged":false,"head":{"ref":"`+branch+`","sha":"`+newCommit+`","repo":`+repositoryJSON+`},"base":{"ref":"main","sha":"`+base+`","repo":`+repositoryJSON+`}}`), nil
 			case req.Method == http.MethodDelete && req.URL.Path == "/installation/token":
 				revoked = true
 				return jsonReply(204, ""), nil
