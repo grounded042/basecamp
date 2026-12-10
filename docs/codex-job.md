@@ -52,6 +52,22 @@ Checks that need macOS ACLs, APFS, Keychain, the host sandbox or dedicated macOS
 
 The standing deployment already references the Codex image from the same flake. Nix evaluation and image builds stay on the deployment side; the worker has no Nix daemon. An ordinary owner-reviewed nix-darwin rebuild installs the updated image for subsequent jobs. The tool and test check above is acceptance evidence to collect from a subsequent job; there is no separate setup step.
 
+### Deployed worker results after PR #23
+
+On 2026-12-10, `sh tests/worker/check-development` ran to completion and exited `0` in a deployed Codex worker after [PR #23](https://github.com/grounded042/basecamp/pull/23). The worker reported Linux ARM64 and Go `1.27.3`. It ran as a non-root user with `NoNewPrivs: 1`, and `lo` was the only visible network interface. No fallback checks, fixture changes, or security setting changes were needed.
+
+| Check | Observed result |
+| --- | --- |
+| Tools | All 17 required PATH lookups and all seven fixed executable path checks passed. Separate PATH lookups also found `file` and `jq`. |
+| Git | Detached `HEAD` at one synthetic commit (`0a3022b`, `Basecamp source snapshot`), no remotes, and a clean checkout before and after the script. `git diff --exit-code HEAD --` passed, and `git show HEAD:go.mod` matched the working file and expected module path. |
+| Local sockets | Unix stream sockets and a Unix socketpair exchanged data. IPv4 and IPv6 loopback both exchanged data over TCP and UDP. |
+| External routes | After the loopback checks passed, UDP `connect` returned `ENETUNREACH` for both IPv4 probes (`192.0.2.1`, `192.168.64.1`) and the IPv6 probe (`2001:db8::1`). These probes select routes without sending packets. |
+| Offline compilation | The worker defaults were `GOPROXY=off` and `GOTOOLCHAIN=local`. `CGO_ENABLED=0 go build ./...` passed with fresh temporary build and module caches. |
+| Go race suite | `CGO_ENABLED=1 go test -race -count=1 ./...` passed with the normal test gates, including `cmd/basecamp`, `internal/control`, `internal/codex`, `internal/publish`, `internal/egress`, `internal/siwc`, and `tests/egress`, which had failed on the earlier worker. |
+| Vet | `CGO_ENABLED=1 go vet ./...` passed. |
+
+No failures remain in the checks exercised by this run. The earlier socket denials and private-store fixture failures did not recur, consistent with PR #23 running remote guest commands without the extra Codex sandbox. The route results cover the tested destinations from the job shell. This run did not independently verify the deployed image digest or host revision, the Mac sandbox, Tart's outer network isolation and vsock controls, VM cleanup, or tests that require Mac or live service fixtures. Keep those gates open and run the [synthetic Tart lifecycle and host profile checks](#verification) against the matching reviewed adapter and image on approved infrastructure.
+
 ## Build and run
 
 Use the existing trusted ARM64 builder to build `packages.aarch64-linux.worker-codex-image`. The image contains the official Codex 0.169.0 ARM64 executor from the checksum-pinned release. The host `codex` executable must also be the reviewed version 0.169.0. [Builder procedure](worker-image.md#build-and-record-the-smoke-image) · [Pinned release assets](https://github.com/openai/codex/releases/expanded_assets/rust-v0.169.0)
