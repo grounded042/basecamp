@@ -23,7 +23,7 @@ test -z "$status"
 git diff --exit-code HEAD --
 git show HEAD:go.mod | cmp - go.mod
 rg -q '^module github\.com/grounded042/basecamp$' go.mod
-python3 -c 'import pathlib; assert pathlib.Path("go.mod").is_file()'
+python3 -I tests/worker/check-sockets.py
 
 test "$(go env GOPROXY GOTOOLCHAIN)" = "$(printf '%s\n' off local)"
 scratch=$(mktemp -d)
