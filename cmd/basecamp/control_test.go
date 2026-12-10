@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -22,6 +23,169 @@ import (
 	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
 )
+
+type watchProgressRunner func(context.Context) error
+
+func (watchProgressRunner) Profile(_, _ string) (control.Profile, error) {
+	return control.Profile{Pin: "fixture", Mode: "mock", Allowed: true}, nil
+}
+
+func (run watchProgressRunner) Run(ctx context.Context, _ control.Project, _ control.Job, _ func(string) error) (*control.Review, error) {
+	return nil, run(ctx)
+}
+
+type watchOutput func(string)
+
+func (write watchOutput) Write(p []byte) (int, error) {
+	write(string(p))
+	return len(p), nil
+}
+
+func TestJobWatchShowsCommentaryLiveAndAfterReconnect(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "bc-watch-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	report, compact, compacted, complete := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	const message = "Codex commentary: I isolated the failure. agent_turn passed [redacted]"
+	runner := watchProgressRunner(func(ctx context.Context) error {
+		select {
+		case <-report:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		execution.ProgressText(ctx, "Codex commentary", "I isolated the failure.\nagent_turn passed\x1b\u202e Bearer demo-token")
+		select {
+		case <-compact:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		for range 520 {
+			execution.Progress(ctx, "Worker command started.")
+		}
+		close(compacted)
+		select {
+		case <-complete:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- control.Serve(ctx, dir, runner) }()
+	defer func() {
+		cancel()
+		if err := <-serverDone; err != nil {
+			t.Error(err)
+		}
+	}()
+	for {
+		if _, err := control.Request(ctx, dir, "GET", "/status", nil); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("control socket did not become ready")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	request := func(method, path string, body any) json.RawMessage {
+		t.Helper()
+		b, err := control.Request(ctx, dir, method, path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	request("POST", "/projects", map[string]string{"id": "demo"})
+	var job control.Job
+	if err := json.Unmarshal(request("POST", "/projects/demo/jobs", map[string]string{"task": "Report live progress"}), &job); err != nil {
+		t.Fatal(err)
+	}
+	path := "/projects/demo/jobs/" + job.ID
+	startWatch := func(jsonLines bool) (next func() string, stop func()) {
+		watchCtx, stopWatch := context.WithCancel(ctx)
+		lines, done := make(chan string, 16), make(chan error, 1)
+		go func() {
+			out := watchOutput(func(s string) {
+				select {
+				case lines <- s:
+				case <-watchCtx.Done():
+				}
+			})
+			done <- watchJob(watchCtx, out, dir, "-state", path, jsonLines, operatorCommands{})
+		}()
+		return func() string {
+				t.Helper()
+				select {
+				case line := <-lines:
+					return line
+				case <-ctx.Done():
+					t.Fatal("watch did not print an event while the job was active")
+					return ""
+				}
+			}, func() {
+				stopWatch()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("watch ended with %v, want client cancellation", err)
+				}
+			}
+	}
+	next, disconnect := startWatch(false)
+	for !strings.HasSuffix(next(), " Execution started.\n") {
+	}
+	close(report)
+	if line := next(); !strings.HasSuffix(line, " "+message+"\n") || strings.Count(line, "\n") != 1 {
+		t.Fatalf("unexpected live commentary line: %q", line)
+	}
+	disconnect()
+
+	next, disconnect = startWatch(true)
+	for {
+		var event control.Event
+		if err := json.Unmarshal([]byte(next()), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Message == message {
+			if !event.Progress || event.Execution != nil || event.Diagnostic {
+				t.Fatalf("commentary changed the JSON evidence shape: %+v", event)
+			}
+			break
+		}
+	}
+	disconnect()
+
+	// Prove the saved log can replay the message independently of live events.
+	close(compact)
+	select {
+	case <-compacted:
+	case <-ctx.Done():
+		t.Fatal("live progress did not compact")
+	}
+	if err := json.Unmarshal(request("GET", path, nil), &job); err != nil {
+		t.Fatal(err)
+	}
+	hasCommentary := func(event control.Event) bool { return event.Message == message }
+	if job.Status != control.Running || job.Failure != nil || slices.ContainsFunc(job.Events, hasCommentary) {
+		t.Fatalf("expected an active job with commentary evicted from the live view, got status %s", job.Status)
+	}
+	var log bytes.Buffer
+	if err := control.StreamLogs(ctx, dir, path+"/logs", func(r io.Reader) error {
+		return printJobLogStream(&log, r)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(log.String(), message+"\n") != 1 {
+		t.Fatal("saved commentary is missing or duplicated")
+	}
+	close(complete)
+	if err := watchJob(ctx, io.Discard, dir, "-state", path, false, operatorCommands{}); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestControlStandingGrantAndLedger(t *testing.T) {
 	root := t.TempDir()

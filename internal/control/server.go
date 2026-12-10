@@ -647,28 +647,33 @@ func (s *server) runNext(ctx context.Context) bool {
 		current.Inference = usage.Clone()
 		return s.setJob(current)
 	})
-	jobCtx = execution.WithDiagnostics(jobCtx, func(message string) {
-		event := Event{Time: now(), Message: message, Progress: true}
-		_ = s.appendDiagnostic(j.ID, event)
+	reportDiagnostic := func(message string, progress bool) {
+		event := Event{Time: now(), Message: message, Progress: progress, Diagnostic: !progress}
+		err := s.appendDiagnostic(j.ID, event)
+		if !progress && err == nil {
+			return
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		current := s.state.Jobs[j.ID]
-		if len(current.Events) >= maxExecutionEvents {
-			current.Events = compactEvents(current.Events)
+		if progress {
+			if len(current.Events) >= maxExecutionEvents {
+				current.Events = compactEvents(current.Events)
+			}
+			current.Events = append(slices.Clone(current.Events), event)
 		}
-		current.Events = append(slices.Clone(current.Events), event)
-		s.state.Jobs[j.ID] = current
-	}, func(message string) {
-		if err := s.appendDiagnostic(j.ID, Event{Time: now(), Message: message, Diagnostic: true}); err != nil {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			current := s.state.Jobs[j.ID]
+		if err != nil {
 			const lost = "Job diagnostics could not be saved."
 			if !slices.ContainsFunc(current.Events, func(ev Event) bool { return ev.Message == lost }) {
 				addEvent(&current, lost)
-				s.state.Jobs[j.ID] = current
 			}
 		}
+		s.state.Jobs[j.ID] = current
+	}
+	jobCtx = execution.WithDiagnostics(jobCtx, func(message string) {
+		reportDiagnostic(message, true)
+	}, func(message string) {
+		reportDiagnostic(message, false)
 	})
 	review, err := s.runner.Run(jobCtx, p, j, func(message string) error {
 		s.mu.Lock()

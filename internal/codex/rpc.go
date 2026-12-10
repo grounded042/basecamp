@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"time"
 
@@ -92,6 +93,8 @@ func (r *rpc) read(output io.Reader) {
 			}
 			continue
 		case "item/agentMessage/delta":
+			// Deltas have no phase and may split credentials across messages.
+			// Observe the full text once the individual item completes.
 			continue
 		}
 		select {
@@ -339,10 +342,41 @@ func (r *rpc) observe(m rpcMessage) {
 		if json.Unmarshal(m.Params, &notice) == nil {
 			r.detail("Codex notification", notice.Error.Message+"\n"+notice.Error.AdditionalDetails)
 		}
+	case "turn/plan/updated":
+		var notice struct {
+			Explanation string `json:"explanation"`
+			Plan        []struct {
+				Step   string `json:"step"`
+				Status string `json:"status"`
+			} `json:"plan"`
+		}
+		if json.Unmarshal(m.Params, &notice) != nil {
+			return
+		}
+		parts := []string{}
+		if strings.TrimSpace(notice.Explanation) != "" {
+			parts = append(parts, notice.Explanation)
+		}
+		for _, step := range notice.Plan {
+			if strings.TrimSpace(step.Step) == "" {
+				continue
+			}
+			switch step.Status {
+			case "completed":
+				parts = append(parts, "completed: "+step.Step)
+			case "inProgress":
+				parts = append(parts, "in progress: "+step.Step)
+			case "pending":
+				parts = append(parts, "pending: "+step.Step)
+			}
+		}
+		execution.ProgressText(r.logCtx, "Codex plan", strings.Join(parts, " | "), r.secrets...)
 	case "item/started", "item/completed":
 		var notice struct {
 			Item struct {
 				Type             string     `json:"type"`
+				Phase            string     `json:"phase"`
+				Text             string     `json:"text"`
 				Status           string     `json:"status"`
 				ExitCode         *int       `json:"exitCode"`
 				AggregatedOutput string     `json:"aggregatedOutput"`
@@ -357,6 +391,10 @@ func (r *rpc) observe(m rpcMessage) {
 		}
 		start := m.Method == "item/started"
 		switch notice.Item.Type {
+		case "agentMessage":
+			if !start && notice.Item.Phase == "commentary" {
+				execution.ProgressText(r.logCtx, "Codex commentary", notice.Item.Text, r.secrets...)
+			}
 		case "commandExecution":
 			action := "Worker command"
 			if len(notice.Item.CommandActions) == 1 {
@@ -389,7 +427,7 @@ func (r *rpc) observe(m rpcMessage) {
 			}
 		case "plan":
 			if !start {
-				execution.Progress(r.logCtx, "Codex updated its plan.")
+				execution.ProgressText(r.logCtx, "Codex plan", notice.Item.Text, r.secrets...)
 			}
 		case "contextCompaction":
 			if !start {

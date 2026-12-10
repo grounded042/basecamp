@@ -4,7 +4,19 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func TestProgressTextRedactsBeforeTruncating(t *testing.T) {
+	var got string
+	ctx := WithDiagnostics(t.Context(), func(message string) { got = message }, nil)
+	ProgressText(ctx, "Codex plan", "Inspect\u2028routing.\nBea\u200brer fake-auth-token "+strings.Repeat("界", 324)+" explicit-fixture credential "+strings.Repeat("界", 100), "explicit-fixture credential")
+	const prefix = "Codex plan: Inspect routing. [redacted] "
+	if !strings.HasPrefix(got, prefix) || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) ||
+		len(strings.TrimPrefix(got, "Codex plan: ")) > 1024 || strings.Count(got, "[redacted]") != 2 {
+		t.Fatalf("unexpected sanitized progress (%d bytes): %q", len(got), got)
+	}
+}
 
 func TestDiagnosticWriterRetainsLongOutputAndRedactsAcrossWrites(t *testing.T) {
 	var saved strings.Builder

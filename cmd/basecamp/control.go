@@ -276,7 +276,7 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 	op := detectOperatorCommands(opts.state, dir, source)
 	textMode := useTextOutput(opts.format, os.Stdout)
 	if watch {
-		return watchJob(ctx, dir, source, path, !textMode && opts.format == "json", op)
+		return watchJob(ctx, os.Stdout, dir, source, path, !textMode && opts.format == "json", op)
 	}
 	if kind == "job" && pos[0] == "logs" {
 		err := control.StreamLogs(ctx, dir, path, func(log io.Reader) error {
@@ -387,7 +387,7 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 	return "", "", nil, false, usage
 }
 
-func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op operatorCommands) error {
+func watchJob(ctx context.Context, w io.Writer, dir, source, path string, jsonLines bool, op operatorCommands) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	type eventKey struct {
@@ -427,10 +427,10 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 				if err != nil {
 					return err
 				}
-				fmt.Println(string(line))
+				fmt.Fprintln(w, string(line))
 			} else if e.Execution == nil || e.Execution.Stage != execution.Provider ||
 				(e.Execution.Outcome != execution.Dispatched && e.Execution.Outcome != execution.Forwarded) {
-				fmt.Printf("%s %s\n", e.Time.Format(time.RFC3339), e.Message)
+				fmt.Fprintf(w, "%s %s\n", e.Time.Format(time.RFC3339), e.Message)
 			}
 		}
 		seen = current
@@ -448,7 +448,7 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 			}
 			meaningful := cur.completed > 0 || cur.failed > 0 || cur.interrupted > 0 || cur.hasTokens || cur.quotaCode != ""
 			if meaningful && (!printedUsage || cur != lastUsage) {
-				fmt.Printf("%s %s\n", time.Now().UTC().Format(time.RFC3339), formatWatchUsageLine(j.Inference))
+				fmt.Fprintf(w, "%s %s\n", time.Now().UTC().Format(time.RFC3339), formatWatchUsageLine(j.Inference))
 				lastUsage = cur
 				printedUsage = true
 			}
@@ -457,7 +457,7 @@ func watchJob(ctx context.Context, dir, source, path string, jsonLines bool, op 
 		case control.Queued, control.Checking, control.Running, control.Canceling:
 		default:
 			if !jsonLines && j.Review != nil && j.Review.URL != "" {
-				fmt.Println(j.Review.URL)
+				fmt.Fprintln(w, j.Review.URL)
 			}
 			if j.Status == control.Succeeded {
 				return nil
