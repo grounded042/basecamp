@@ -46,7 +46,15 @@ func (e githubStatus) Error() string {
 	return fmt.Sprintf("GitHub %s %s returned HTTP %d", e.method, e.path, e.code)
 }
 
+// No usable acknowledgment was received. A write may have reached GitHub.
+type githubUncertain struct{ error }
+
+func (e githubUncertain) Unwrap() error { return e.error }
+
 func (g githubAPI) call(ctx context.Context, method, path, token string, expected int, input, output any) error {
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
 	var body io.Reader
 	var length int64
 	if file, ok := input.(*os.File); ok {
@@ -84,10 +92,10 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	resp, err := g.client.Do(req)
 	if err != nil {
 		execution.Detail(ctx, "GitHub "+method+" "+path, err.Error(), token)
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if cause := context.Cause(ctx); cause != nil {
+			return githubUncertain{fmt.Errorf("GitHub %s %s failed: %w", method, path, cause)}
 		}
-		return fmt.Errorf("GitHub %s %s failed", method, path)
+		return githubUncertain{fmt.Errorf("GitHub %s %s transport failed", method, path)}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != expected {
@@ -107,7 +115,7 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(data) > maxResponse || json.Unmarshal(data, output) != nil {
-		return fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)
+		return githubUncertain{fmt.Errorf("GitHub %s %s returned an unreadable response", method, path)}
 	}
 	return nil
 }

@@ -205,8 +205,16 @@ func ValidateTaskRecord(rec TaskRecord) error {
 				}
 			}
 		case IntentDraftPR:
-			if rec.LastPublishedCommit != intent.CommitSHA {
-				return errors.New("pending draft-PR intent does not match last published commit")
+			chain := rec.PublishedCommits
+			if rec.LastPublishedCommit != intent.CommitSHA || intent.UpdateRef != (len(chain) > 1) {
+				return errors.New("pending draft-PR intent does not match published history")
+			}
+			parent := rec.Assignment.StartCommit
+			if len(chain) > 1 {
+				parent = chain[len(chain)-2]
+			}
+			if intent.ParentCommit != parent {
+				return errors.New("pending draft-PR intent does not match the published commit's parent")
 			}
 		default:
 			return errors.New("unknown pending publishing intent phase")
@@ -222,6 +230,17 @@ func (rec TaskRecord) ExpectedParentCommit() string {
 		return rec.LastPublishedCommit
 	}
 	return rec.Assignment.StartCommit
+}
+
+// withConfirmedRef advances the intent after confirming the exact remote ref.
+// The same record is sized before the write to reserve room for that evidence.
+func (rec TaskRecord) withConfirmedRef() TaskRecord {
+	intent := *rec.PendingIntent
+	intent.Phase = IntentDraftPR
+	rec.LastPublishedCommit = intent.CommitSHA
+	rec.PublishedCommits = append(slices.Clone(rec.PublishedCommits), intent.CommitSHA)
+	rec.PendingIntent = &intent
+	return rec
 }
 
 type taskRecordLock struct {
