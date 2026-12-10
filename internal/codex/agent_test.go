@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -200,7 +201,7 @@ func TestExecutorReadinessFailureIsRecorded(t *testing.T) {
 	}
 }
 
-func startSyntheticRPC(t *testing.T, localStatus string, onTurnStart func(messages chan<- rpcMessage), onInterrupt func()) (*rpc, func()) {
+func startSyntheticRPC(t *testing.T, localStatus string, onTurnStart func(chan<- rpcMessage, func()), onInterrupt func(chan<- rpcMessage)) (*rpc, func()) {
 	t.Helper()
 	childRead, hostWrite, err := os.Pipe()
 	if err != nil {
@@ -269,21 +270,85 @@ func startSyntheticRPC(t *testing.T, localStatus string, onTurnStart func(messag
 					reply(map[string]string{"status": "ready"})
 				}
 			case "turn/start":
-				reply(map[string]any{"turn": map[string]string{"id": "turn_1", "status": "in_progress"}})
+				started := func() {
+					reply(map[string]any{"turn": map[string]string{"id": "turn_1", "status": "in_progress"}})
+				}
 				if onTurnStart != nil {
-					onTurnStart(app.messages)
+					onTurnStart(app.messages, started)
+				} else {
+					started()
 				}
 			case "turn/interrupt":
-				if onInterrupt != nil {
-					onInterrupt()
-				}
 				reply(map[string]any{})
+				if onInterrupt != nil {
+					onInterrupt(app.messages)
+				}
 			}
 		}
 	}()
 	return app, func() {
 		_ = hostWrite.Close()
 		<-done
+	}
+}
+
+func finalAnswer(threadID, turnID, text string) rpcMessage {
+	params, _ := json.Marshal(map[string]any{
+		"threadId": threadID, "turnId": turnID,
+		"item": map[string]string{"type": "agentMessage", "id": "final", "phase": "final_answer", "text": text},
+	})
+	return rpcMessage{Method: "item/completed", Params: params}
+}
+
+func TestRunTurnCapturesOnlyItsFinalResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, status string
+		want         []string
+	}{
+		{"success", "completed", []string{"Early answer.\n\nChanged: [redacted]", "Final engineering results."}},
+		{"failure", "failed", []string{"Early answer.\n\nChanged: [redacted]"}},
+		{"no final response", "completed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage, reply func()) {
+				if tc.want != nil {
+					messages <- finalAnswer("thr_1", "turn_1", "Early answer.\n\nChanged: local-fixture")
+				}
+				messages <- finalAnswer("thr_1", "old_turn", "Early unrelated turn")
+				messages <- finalAnswer("old_thread", "turn_1", "Early unrelated thread")
+				reply()
+				for _, m := range []rpcMessage{
+					finalAnswer("old_thread", "turn_1", "Unrelated thread"),
+					finalAnswer("thr_1", "old_turn", "Unrelated turn"),
+					finalAnswer("thr_1", "", "Missing turn ID"),
+					finalAnswer("thr_1", "turn_1", "\n\u001b\t"),
+					{Method: "item/started", Params: finalAnswer("thr_1", "turn_1", "Incomplete item").Params},
+					{Method: "item/agentMessage/delta", Params: []byte(`{"threadId":"thr_1","turnId":"turn_1","delta":"Partial text"}`)},
+					{Method: "item/reasoning/summaryTextDelta", Params: []byte(`{"threadId":"thr_1","turnId":"turn_1","delta":"Hidden summary delta"}`)},
+					{Method: "item/completed", Params: []byte(`{"threadId":"thr_1","turnId":"turn_1","item":{"type":"reasoning","phase":"final_answer","text":"Hidden reasoning","summary":["Hidden summary"]}}`)},
+					{Method: "item/completed", Params: []byte(`{"threadId":"thr_1","turnId":"turn_1","item":{"type":"agentMessage","phase":"commentary","text":"Commentary"}}`)},
+					{Method: "item/completed", Params: []byte(`{"threadId":"thr_1","turnId":"turn_1","item":{"type":"agentMessage","text":"Unclassified message"}}`)},
+				} {
+					messages <- m
+				}
+				if tc.name == "success" {
+					messages <- finalAnswer("thr_1", "turn_1", "Final engineering results.")
+				}
+				messages <- rpcMessage{
+					Method: "turn/completed",
+					Params: []byte(`{"threadId":"thr_1","turn":{"id":"turn_1","status":"` + tc.status + `"}}`),
+				}
+			}, nil)
+			defer cleanup()
+
+			var got []string
+			app.logCtx = execution.WithAgentSummary(t.Context(), func(text string) { got = append(got, text) })
+			app.secrets = []string{"local-fixture"}
+			err := runTurn(t.Context(), app, "fixture", 0, func() error { return nil })
+			if (err != nil) != (tc.status == "failed") || !slices.Equal(got, tc.want) {
+				t.Fatalf("runTurn error = %v, final responses = %q, want %q", err, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -303,7 +368,8 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 	t.Run("active turn with no deadline runs quietly until completion", func(t *testing.T) {
 		turnStarted := make(chan struct{})
 		completeNow := make(chan struct{})
-		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage) {
+		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage, reply func()) {
+			reply()
 			close(turnStarted)
 			<-completeNow
 			messages <- rpcMessage{
@@ -354,17 +420,25 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 	t.Run("owner cancellation interrupts active turn cleanly", func(t *testing.T) {
 		started := make(chan struct{})
 		interrupted := make(chan struct{})
-		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage) {
+		app, cleanup := startSyntheticRPC(t, "unknown", func(messages chan<- rpcMessage, reply func()) {
+			reply()
 			// Unbuffered send guarantees runTurn has completed turn/start and
 			// is actively blocked inside waitTurn before cancel() runs.
 			messages <- rpcMessage{Method: "item/started"}
 			close(started)
-		}, func() {
+		}, func(messages chan<- rpcMessage) {
 			close(interrupted)
+			messages <- finalAnswer("thr_1", "turn_1", "These checks were still running.")
+			messages <- rpcMessage{
+				Method: "turn/completed",
+				Params: []byte(`{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}`),
+			}
 		})
 		defer cleanup()
 
 		ctx, cancel := context.WithCancel(t.Context())
+		var summary string
+		app.logCtx = execution.WithAgentSummary(ctx, func(text string) { summary = text })
 		done := make(chan error, 1)
 		go func() {
 			done <- runTurn(ctx, app, "cancel active work", 0, func() error { return nil })
@@ -378,6 +452,9 @@ func TestRunTurnUnboundedByDefaultAndOwnerCancellation(t *testing.T) {
 		}
 		if err := <-done; !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if summary != "These checks were still running." {
+			t.Fatalf("missing final response during cancellation: %q", summary)
 		}
 	})
 }

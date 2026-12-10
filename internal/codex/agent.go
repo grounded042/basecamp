@@ -287,6 +287,8 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	var started struct {
 		Turn turn `json:"turn"`
 	}
+	app.final = &turnFinalResponse{threadID: selected.ID.ID}
+	defer func() { app.final = nil }()
 	startCtx, cancelStart := context.WithTimeout(running, 20*time.Second)
 	err := app.call(startCtx, "turn/start", params, &started)
 	cancelStart()
@@ -296,11 +298,16 @@ func runTurn(ctx context.Context, app *rpc, task string, timeout time.Duration, 
 	if started.Turn.ID == "" {
 		return errors.New("app-server returned no turn ID")
 	}
+	app.bindFinalResponse(started.Turn.ID)
 	if err := app.waitTurn(running, selected.ID.ID, started.Turn.ID); err != nil {
 		interrupt, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		_ = app.call(interrupt, "turn/interrupt",
-			map[string]string{"threadId": selected.ID.ID, "turnId": started.Turn.ID}, nil)
+		if app.call(interrupt, "turn/interrupt",
+			map[string]string{"threadId": selected.ID.ID, "turnId": started.Turn.ID}, nil) == nil && app.final != nil {
+			// An interrupt can be acknowledged before the last turn
+			// notifications. Drain within the existing interrupt budget.
+			_ = app.waitTurn(interrupt, selected.ID.ID, started.Turn.ID)
+		}
 		return err
 	}
 	return nil

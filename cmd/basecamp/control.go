@@ -870,6 +870,14 @@ func formatJobInspectText(w io.Writer, j control.Job, op operatorCommands) error
 		fmt.Fprintf(w, "  review:     %s %s (%s)\n", j.Review.Kind, url, ack)
 	}
 	fmt.Fprintf(w, "  events:     %d (view with '%s')\n", len(j.Events), op.routine("job", "logs", j.Project, j.ID))
+	if j.AgentSummary == "" {
+		fmt.Fprintln(w, "  agent summary: unavailable")
+	} else {
+		fmt.Fprintln(w, "\n  Agent summary (reported by Codex):")
+		for line := range strings.SplitSeq(j.AgentSummary, "\n") {
+			fmt.Fprintf(w, "    | %s\n", line)
+		}
+	}
 	return nil
 }
 

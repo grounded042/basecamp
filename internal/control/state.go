@@ -188,6 +188,7 @@ type Job struct {
 	DurationSeconds     *float64                  `json:"duration_seconds,omitempty"`
 	Events              []Event                   `json:"events,omitempty"`
 	Failure             *execution.Event          `json:"failure,omitempty"`
+	AgentSummary        string                    `json:"agent_summary,omitempty"`
 	Review              *Review                   `json:"review,omitempty"`
 	Budget              Budget                    `json:"budget"`
 	InferenceDispatched int                       `json:"inference_dispatched,omitempty"`
@@ -357,17 +358,23 @@ func load(dir string) (snapshot, error) {
 }
 
 func save(dir string, state snapshot) error {
+	return writeStateFile(dir, "state.json", func(file *os.File) error {
+		return json.NewEncoder(file).Encode(state)
+	})
+}
+
+func writeStateFile(dir, filename string, write func(*os.File) error) error {
 	file, err := os.CreateTemp(dir, ".state-")
 	if err != nil {
 		return err
 	}
 	name := file.Name()
 	defer os.Remove(name)
-	writeErr := json.NewEncoder(file).Encode(state)
+	writeErr := write(file)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(name, filepath.Join(dir, "state.json")); err != nil {
+	if err := os.Rename(name, filepath.Join(dir, filename)); err != nil {
 		return err
 	}
 	f, err := os.Open(dir)

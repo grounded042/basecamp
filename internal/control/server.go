@@ -675,6 +675,11 @@ func (s *server) runNext(ctx context.Context) bool {
 	}, func(message string) {
 		reportDiagnostic(message, false)
 	})
+	jobCtx = execution.WithAgentSummary(jobCtx, func(text string) {
+		if err := s.saveAgentSummary(j.ID, text); err != nil {
+			reportDiagnostic("Agent summary could not be saved.", false)
+		}
+	})
 	review, err := s.runner.Run(jobCtx, p, j, func(message string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
