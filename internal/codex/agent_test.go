@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,6 +94,71 @@ func TestRPCReportsFailedCommandWithoutLoggingTheCommand(t *testing.T) {
 	if progress != "Worker command exited with code 2." || !strings.Contains(detail, "missing compiler ([redacted])") ||
 		strings.Contains(detail, "record arguments") || strings.Contains(detail, "fixture-token") {
 		t.Fatalf("unexpected progress or diagnostic: %q, %q", progress, detail)
+	}
+}
+
+func TestRPCReportsNativeProgressBeforeTurnCompletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	progress := make(chan string, 16)
+	logCtx := execution.WithDiagnostics(ctx, func(s string) { progress <- s }, nil)
+	logCtx = execution.WithDiagnosticSecrets(logCtx, "executor-fixture")
+	app := &rpc{
+		logCtx: logCtx, secrets: []string{"app-fixture"},
+		messages: make(chan rpcMessage), stop: make(chan struct{}), readerDone: make(chan struct{}),
+	}
+	in, out := io.Pipe()
+	defer in.Close()
+	defer out.Close()
+	defer close(app.stop)
+	stopRead := context.AfterFunc(ctx, func() { _ = in.CloseWithError(ctx.Err()) })
+	defer stopRead()
+	go app.read(in)
+	done := make(chan error, 1)
+	go func() { done <- app.waitTurn(ctx, "thread", "turn") }()
+	encode := json.NewEncoder(out)
+	send := func(method, params string) {
+		t.Helper()
+		if err := encode.Encode(rpcMessage{Method: method, Params: json.RawMessage(params)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	send("item/started", `{"item":{"type":"agentMessage","id":"a","phase":"commentary","text":""}}`)
+	send("item/agentMessage/delta", `{"itemId":"a","delta":"app-"}`)
+	send("item/agentMessage/delta", `{"itemId":"a","delta":"fixture"}`)
+	send("item/reasoning/summaryTextDelta", `{"itemId":"r","delta":"hidden summary"}`)
+	send("item/reasoning/textDelta", `{"itemId":"r","delta":"hidden reasoning"}`)
+	send("item/completed", `{"item":{"type":"reasoning","summary":["hidden summary"],"content":["hidden reasoning"]}}`)
+	send("item/completed", `{"item":{"type":"agentMessage","phase":"final_answer","text":"final response"}}`)
+	send("item/completed", `{"item":{"type":"agentMessage","phase":null,"text":"unclassified response"}}`)
+	send("item/completed", `{"item":{"type":"agentMessage","phase":"commentary","text":"I found the bug.\n\u001b[31mTokens: app-fixture executor-fixture."}}`)
+	send("turn/plan/updated", `{"explanation":"I isolated the failure.","plan":[{"step":"Inspect routing","status":"completed"},{"step":"Add a regression","status":"inProgress"},{"step":"Run tests","status":"pending"}]}`)
+	send("item/completed", `{"item":{"type":"plan","text":"Check reconnect behavior."}}`)
+
+	// Don't send turn/completed until all expected progress is visible.
+	for _, want := range []string{
+		"Codex commentary: I found the bug. [31mTokens: [redacted] [redacted].",
+		"Codex plan: I isolated the failure. | completed: Inspect routing | in progress: Add a regression | pending: Run tests",
+		"Codex plan: Check reconnect behavior.",
+	} {
+		select {
+		case got := <-progress:
+			if got != want {
+				t.Fatalf("progress = %q, want %q", got, want)
+			}
+		case err := <-done:
+			t.Fatalf("turn ended before progress arrived: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("missing progress %q before turn completion", want)
+		}
+	}
+	send("turn/completed", `{"threadId":"thread","turn":{"id":"turn","status":"completed"}}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(progress) != 0 {
+		t.Fatalf("unexpected extra progress: %q", <-progress)
 	}
 }
 

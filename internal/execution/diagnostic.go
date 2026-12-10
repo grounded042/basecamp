@@ -27,20 +27,51 @@ func Progress(ctx context.Context, message string) {
 	}
 }
 
+// ProgressText reports untrusted user-visible text through the progress sink.
+// Use complete messages so credentials can be redacted before any text is shown.
+// The source label must be supplied by the caller, never by the agent.
+func ProgressText(ctx context.Context, source, message string, secrets ...string) {
+	if ctx == nil {
+		return
+	}
+	secrets = diagnosticSecrets(ctx, secrets)
+	message = strings.Join(strings.Fields(redact(message, secrets)), " ")
+	// Removing controls and folding whitespace can expose a credential that
+	// didn't match the original text.
+	message = redact(message, secrets)
+	if message == "" {
+		return
+	}
+	// Progress also appears in the bounded job status snapshot.
+	const maxText = 1024
+	if len(message) > maxText {
+		cut := maxText - len("…")
+		for !utf8.RuneStart(message[cut]) {
+			cut--
+		}
+		message = message[:cut] + "…"
+	}
+	Progress(ctx, source+": "+message)
+}
+
 func Detail(ctx context.Context, source, message string, secrets ...string) {
 	if ctx == nil {
 		return
 	}
 	if sinks, ok := ctx.Value(diagnosticKey{}).([2]func(string)); ok && sinks[1] != nil && message != "" {
-		if inherited, ok := ctx.Value(diagnosticSecretsKey{}).([]string); ok {
-			secrets = append(secrets, inherited...)
-		}
-		sinks[1](source + ": " + redact(message, secrets))
+		sinks[1](source + ": " + redact(message, diagnosticSecrets(ctx, secrets)))
 	}
 }
 
 func WithDiagnosticSecrets(ctx context.Context, secrets ...string) context.Context {
 	return context.WithValue(ctx, diagnosticSecretsKey{}, secrets)
+}
+
+func diagnosticSecrets(ctx context.Context, secrets []string) []string {
+	if inherited, ok := ctx.Value(diagnosticSecretsKey{}).([]string); ok {
+		return append(append([]string(nil), secrets...), inherited...)
+	}
+	return secrets
 }
 
 var credentialText = regexp.MustCompile(`(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)|\bbearer[ \t]+[a-z0-9._+/=-]+|\b(?:gh[pousr]_|github_pat_|sk-)[a-z0-9_-]+|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+|\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
@@ -64,9 +95,7 @@ func redact(message string, secrets []string) string {
 // DiagnosticWriter drains complete diagnostic streams through the existing
 // redaction sink. Chunk sizes govern working memory, not retention.
 func DiagnosticWriter(ctx context.Context, source string, secrets ...string) io.WriteCloser {
-	if inherited, ok := ctx.Value(diagnosticSecretsKey{}).([]string); ok {
-		secrets = append(append([]string(nil), secrets...), inherited...)
-	}
+	secrets = diagnosticSecrets(ctx, secrets)
 	d := &diagnosticWriter{ctx: ctx, source: source, secrets: secrets, overlap: 256}
 	for _, secret := range secrets {
 		d.overlap = max(d.overlap, len(secret))

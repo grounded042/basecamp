@@ -130,6 +130,8 @@ For a separately approved trial, submit in the dedicated account context with `b
 
 Watch with `basecamp job -state "$state" watch basecamp <job-id>` and check `basecamp project -state "$state" reviews basecamp` for the draft. Verify the expected file and CI result, and arrange human review in GitHub. If cancellation overlaps publication, reconcile any draft receipt in job history and check Tart inventory before retrying.
 
+During a Codex turn, `job watch` shows `Codex commentary:` when each public commentary item completes and `Codex plan:` when Codex sends plan updates. Plan step statuses and commentary are reports from the agent; use Basecamp's lifecycle and verification events as evidence. Progress is redacted and rendered as a single line, with long messages shortened. Reopening `watch` shows the recent live events again; `job logs` also recovers progress that has aged out of that view, subject to the existing log retention policy.
+
 ## CLI execution restrictions
 
 The standing CLI streams committed Git objects to the offline worker, streams a framed patch back, and builds the GitHub tree request in a private file. The host never mounts a guest disk. Source and patch transfer, guest restore, active Codex turns, and GitHub tree upload use the job context rather than transfer-duration budgets. Publication still waits for the complete patch and validates its digest and resulting tree.
