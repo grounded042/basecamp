@@ -51,12 +51,13 @@ const (
 // ref mutations so interrupted runs reconcile against known intent rather than
 // blindly retrying or adopting unknown remote commits.
 type PublishIntent struct {
-	Phase        IntentPhase `json:"phase"`
-	ParentCommit string      `json:"parent_commit"`
-	TreeSHA      string      `json:"tree_sha"`
-	CommitSHA    string      `json:"commit_sha"`
-	PatchSHA256  string      `json:"patch_sha256"`
-	UpdateRef    bool        `json:"update_ref"`
+	Phase        IntentPhase   `json:"phase"`
+	ParentCommit string        `json:"parent_commit"`
+	TreeSHA      string        `json:"tree_sha"`
+	CommitSHA    string        `json:"commit_sha"`
+	PatchSHA256  string        `json:"patch_sha256"`
+	UpdateRef    bool          `json:"update_ref"`
+	Metadata     draftMetadata `json:"draft_metadata,omitzero"`
 }
 
 // TaskRecord is the durable trusted publishing state for a single task.
@@ -350,7 +351,8 @@ func (l *taskRecordLock) save(rec TaskRecord) error {
 				existing.PendingIntent.TreeSHA == rec.PendingIntent.TreeSHA &&
 				existing.PendingIntent.CommitSHA == rec.PendingIntent.CommitSHA &&
 				existing.PendingIntent.PatchSHA256 == rec.PendingIntent.PatchSHA256 &&
-				existing.PendingIntent.UpdateRef == rec.PendingIntent.UpdateRef
+				existing.PendingIntent.UpdateRef == rec.PendingIntent.UpdateRef &&
+				existing.PendingIntent.Metadata == rec.PendingIntent.Metadata
 			validPhase := existing.PendingIntent.Phase == rec.PendingIntent.Phase ||
 				(existing.PendingIntent.Phase == IntentRefWrite && rec.PendingIntent.Phase == IntentDraftPR)
 			if !samePayload || !validPhase {

@@ -760,6 +760,11 @@ for stage in app_signing app_scope repository_base installation_token_cleanup; d
   printf '{"stage":"%s","outcome":"passed"}\n' "$stage"
 done
 if [ "$mode" = -confirm-publish ]; then
+  for arg do
+    if [ "$arg" = -agent-summary-stdin ]; then
+      cat > "$0.summary"
+    fi
+  done
   printf '{"stage":"github_branch","outcome":"passed"}\n'
   printf '{"stage":"github_draft","outcome":"passed","pull_request":17}\n'
 fi
@@ -788,11 +793,17 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 
 		var agentDeadline time.Time
 		var hasDeadline, cleaned bool
+		const report = "PR title: Document test settings\n\nRun `go test ./...`.\n\n```sh\nmake verify\n```\n"
+		var retained string
 		prov := syntheticProvisioner{provision: func(context.Context) (job.Worker, error) {
 			return syntheticWorker{destroy: func(context.Context) error { cleaned = true; return nil }}, nil
 		}}
-		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, _ job.Request) ([]byte, error) {
+		agent := syntheticAgent{run: func(agentCtx context.Context, _ job.Worker, req job.Request) ([]byte, error) {
 			agentDeadline, hasDeadline = agentCtx.Deadline()
+			if !strings.Contains(req.Task, "Start your final response with `PR title: `") {
+				t.Error("engineering turn did not request metadata")
+			}
+			execution.ReportAgentSummary(agentCtx, report+"Bearer fixture-provider-token")
 			return validPatch, nil
 		}}
 
@@ -803,6 +814,7 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 			}
 			return nil
 		})
+		ctx = execution.WithAgentSummary(ctx, func(text string) { retained = text })
 		if err := p.executeJob(ctx, dir, "Update README", nil, agent, standingExecution{
 			id:          "long-unbounded",
 			provisioner: prov,
@@ -814,6 +826,10 @@ printf '{"stage":"publisher","outcome":"passed"}\n'
 		}
 		if !cleaned || draft != 17 {
 			t.Fatalf("expected cleanup and draft #17, got cleaned=%t draft=%d", cleaned, draft)
+		}
+		sent, err := os.ReadFile(p.Publisher + ".summary")
+		if want := report + "[redacted]"; err != nil || string(sent) != want || retained != want {
+			t.Fatalf("publisher input and inspection summary did not both retain the full redacted answer: read error=%v", err)
 		}
 	})
 

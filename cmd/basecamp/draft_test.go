@@ -146,7 +146,7 @@ func TestStandingPatchRejectionRecordsCleanupBeforePublisher(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	draft := draftOptions{structured: true}
 	patch := []byte("synthetic invalid patch")
-	err := draft.publishPatch(ctx, func(w io.Writer) error { _, err := w.Write(patch); return err }, func(r publish.Request) error {
+	err := draft.publishPatch(ctx, func(_ context.Context, w io.Writer) error { _, err := w.Write(patch); return err }, func(r publish.Request) error {
 		return publish.ValidateStandingPatch(ctx, r, bytes.NewReader(patch), []string{"docs/control.md"})
 	})
 	if err == nil || len(events) != 3 || events[1].Stage != execution.Patch ||
