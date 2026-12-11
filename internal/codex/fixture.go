@@ -264,7 +264,7 @@ func (f *fixture) result() error {
 
 func fixtureDone() map[string]any {
 	return map[string]any{
-		"type": "message", "role": "assistant", "id": "fixture-done",
+		"type": "message", "role": "assistant", "id": "fixture-done", "phase": "final_answer",
 		"content": []map[string]string{{"type": "output_text", "text": "Synthetic job completed."}},
 	}
 }

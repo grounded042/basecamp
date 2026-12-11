@@ -34,6 +34,7 @@ type rpc struct {
 	readerDone  chan struct{}
 	counter     int
 	terminal    *rpcMessage
+	final       *turnFinalResponse
 	readErr     error
 	stderr      io.WriteCloser
 	terminalLog io.WriteCloser
@@ -210,6 +211,9 @@ func parseCodexRateLimitNotification(params json.RawMessage) *execution.Provider
 func (r *rpc) next(ctx context.Context) (rpcMessage, error) {
 	select {
 	case m, ok := <-r.messages:
+		if ok && len(m.ID) == 0 {
+			r.observeFinalResponse(m)
+		}
 		if ctx.Err() != nil {
 			return rpcMessage{}, context.Cause(ctx)
 		}
@@ -290,6 +294,7 @@ func (r *rpc) waitTurn(ctx context.Context, threadID, turnID string) error {
 		if completed.ThreadID != threadID || completed.Turn.ID != turnID {
 			return errors.New("received terminal event for a different thread or turn")
 		}
+		r.final = nil
 		if completed.Turn.Status != "completed" {
 			if e := completed.Turn.Error; e != nil {
 				r.detail("Codex turn", e.Message+"\n"+e.AdditionalDetails)
@@ -298,6 +303,60 @@ func (r *rpc) waitTurn(ctx context.Context, threadID, turnID string) error {
 		}
 		return context.Cause(ctx)
 	}
+}
+
+type turnFinalResponse struct {
+	threadID, turnID string
+	pending          map[string]string
+	pendingBytes     int
+}
+
+func (r *rpc) observeFinalResponse(m rpcMessage) {
+	final := r.final
+	if final == nil || m.Method != "item/completed" {
+		return
+	}
+	var notice struct {
+		ThreadID string `json:"threadId"`
+		TurnID   string `json:"turnId"`
+		Item     struct {
+			Type  string `json:"type"`
+			Phase string `json:"phase"`
+			Text  string `json:"text"`
+		} `json:"item"`
+	}
+	if json.Unmarshal(m.Params, &notice) != nil || notice.ThreadID != final.threadID || notice.TurnID == "" ||
+		notice.Item.Type != "agentMessage" || notice.Item.Phase != "final_answer" || strings.TrimSpace(notice.Item.Text) == "" {
+		return
+	}
+	if final.turnID == "" {
+		// Notifications can precede the turn/start reply. Wait for the
+		// authoritative turn ID before recording any text.
+		previous, exists := final.pending[notice.TurnID]
+		size := final.pendingBytes - len(previous) + len(notice.Item.Text)
+		if !exists {
+			size += len(notice.TurnID)
+		}
+		if size <= execution.StateReserve {
+			if final.pending == nil {
+				final.pending = make(map[string]string)
+			}
+			final.pending[notice.TurnID] = notice.Item.Text
+			final.pendingBytes = size
+		}
+		return
+	}
+	if notice.TurnID == final.turnID {
+		execution.ReportAgentSummary(r.logCtx, notice.Item.Text, r.secrets...)
+	}
+}
+
+func (r *rpc) bindFinalResponse(turnID string) {
+	final := r.final
+	final.turnID = turnID
+	text := final.pending[turnID]
+	final.pending, final.pendingBytes = nil, 0
+	execution.ReportAgentSummary(r.logCtx, text, r.secrets...)
 }
 
 func (r *rpc) detail(source, message string) {

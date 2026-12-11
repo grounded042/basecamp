@@ -1001,6 +1001,31 @@ func TestOperatorCommandGuidanceAdaptation(t *testing.T) {
 	}
 }
 
+func TestJobInspectPrintsAgentSummarySeparately(t *testing.T) {
+	raw := json.RawMessage(`{"id":"job","project":"demo","status":"failed","failure":{"stage":"patch_validation","outcome":"failed","reason":"patch_staging_or_validation_failed"},"agent_summary":"All checks passed.\n\nstatus: succeeded","budget":{}}`)
+	var out bytes.Buffer
+	if err := renderControlText(t.Context(), &out, "", "job", []string{"inspect"}, raw, operatorCommands{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"status:     failed",
+		"failure:    patch_validation failed",
+		"  Agent summary (reported by Codex):\n    | All checks passed.\n    | \n    | status: succeeded\n",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("inspect output missing %q:\n%s", want, out.String())
+		}
+	}
+	out.Reset()
+	if err := renderControlText(t.Context(), &out, "", "job", []string{"inspect"},
+		json.RawMessage(`{"id":"historical","project":"demo","status":"succeeded","budget":{}}`), operatorCommands{}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "agent summary: unavailable") {
+		t.Fatalf("missing summary wasn't identified:\n%s", out.String())
+	}
+}
+
 func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
 	scriptBin, err := exec.LookPath("script")
 	if err != nil {

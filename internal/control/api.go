@@ -77,6 +77,7 @@ func (s *server) routes() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}", s.jobRead(func(j Job) any {
 		j.DurationSeconds = jobDurationSeconds(j)
+		j.AgentSummary = s.readAgentSummary(j.ID)
 		return j
 	}))
 	mux.HandleFunc("GET /v1/projects/{project}/jobs/{job}/logs", s.jobLogs)
@@ -118,9 +119,9 @@ func (s *server) projectRead(render func(Project) any) http.HandlerFunc {
 func (s *server) jobRead(render func(Job) any) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		projectID, jobID := r.PathValue("project"), r.PathValue("job")
 		j, ok := s.state.Jobs[jobID]
+		s.mu.Unlock()
 		if !ok || j.Project != projectID {
 			reply(w, nil, jobNotFoundError(projectID, jobID))
 			return

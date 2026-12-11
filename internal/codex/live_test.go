@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/gitinput"
 	"github.com/grounded042/basecamp/internal/job"
 	"github.com/grounded042/basecamp/internal/tart"
@@ -55,6 +56,8 @@ func TestLiveTart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			jobCtx, stop := context.WithTimeout(ctx, 5*time.Minute)
 			defer stop()
+			var summary string
+			jobCtx = execution.WithAgentSummary(jobCtx, func(text string) { summary = text })
 			path := filepath.Join(scratch, name)
 			if err := os.Mkdir(path, 0o700); err != nil {
 				t.Fatal(err)
@@ -154,6 +157,9 @@ func TestLiveTart(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if summary != "Synthetic job completed." {
+				t.Fatal("native app-server did not report the synthetic final response")
 			}
 			for _, marker := range []string{"+BASECAMP_GUEST_SHELL_OK", "+BASECAMP_GUEST_PATCH_OK"} {
 				if !strings.Contains(string(patch), marker) {
