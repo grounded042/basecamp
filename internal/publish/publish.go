@@ -71,6 +71,49 @@ func ResolveDefaultBranch(ctx context.Context, r Request) (string, error) {
 	return newGitHubAPI().resolveDefaultBranch(ctx, r)
 }
 
+// ResolvePublicRepository discovers a public repository by name and verifies
+// it through the existing selected GitHub App installation.
+func ResolvePublicRepository(ctx context.Context, r Request) (RepositoryIdentity, error) {
+	return newGitHubAPI().resolvePublicRepository(ctx, r)
+}
+
+func (g githubAPI) resolvePublicRepository(ctx context.Context, r Request) (_ RepositoryIdentity, err error) {
+	if !repositoryPattern.MatchString(r.Repository) || r.AppID <= 0 || r.InstallationID <= 0 || !filepath.IsAbs(r.KeyDir) {
+		return RepositoryIdentity{}, errors.New("expected a GitHub owner/repository, App ID, installation ID and absolute key store path")
+	}
+	var discovered repoMetadata
+	if err := g.call(ctx, http.MethodGet, "/repos/"+r.Repository, "", http.StatusOK, nil, &discovered); err != nil {
+		return RepositoryIdentity{}, fmt.Errorf("look up public GitHub repository: %w", err)
+	}
+	if discovered.ID <= 0 || !repositoryPattern.MatchString(discovered.FullName) ||
+		!strings.EqualFold(discovered.FullName, r.Repository) {
+		return RepositoryIdentity{}, errors.New("GitHub repository identity does not match the requested owner/repository")
+	}
+	if discovered.Private == nil || *discovered.Private {
+		return RepositoryIdentity{}, errors.New("repository enrollment without a local source requires a public GitHub repository")
+	}
+
+	token, revokeToken, err := g.authenticate(ctx, r, discovered.FullName, discovered.ID)
+	if revokeToken != nil {
+		defer func() { err = errors.Join(err, revokeToken()) }()
+	}
+	if err != nil {
+		return RepositoryIdentity{}, err
+	}
+	repo := "/repos/" + discovered.FullName
+	verified, err := g.verifyRepository(ctx, repo, token, discovered.FullName, discovered.ID, "")
+	if err != nil {
+		return RepositoryIdentity{}, err
+	}
+	if verified.Private == nil || *verified.Private {
+		return RepositoryIdentity{}, errors.New("repository enrollment without a local source requires a public GitHub repository")
+	}
+	if _, err := g.targetBranchHead(ctx, repo, token, verified.DefaultBranch); err != nil {
+		return RepositoryIdentity{}, err
+	}
+	return verified.RepositoryIdentity, nil
+}
+
 // ValidateTarget rejects an incomplete publishing target before worker admission.
 func ValidateTarget(r Request) error {
 	if !repositoryPattern.MatchString(r.Repository) ||

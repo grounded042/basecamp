@@ -3,6 +3,7 @@ package publish
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,94 @@ import (
 
 	"github.com/grounded042/basecamp/internal/execution"
 )
+
+func TestResolvePublicRepository(t *testing.T) {
+	keyDir := filepath.Join(evalTempSecretsDir(t), "github-app")
+	key := enrollFixtureKey(t, keyDir)
+	const canonical = "/repos/Owner/Repo"
+	for _, tc := range []struct {
+		name           string
+		discoveredName string
+		publicFlag     string
+		installation   int64
+		verifiedID     int64
+		verifiedFlag   string
+		wantError      string
+		wantToken      bool
+	}{
+		{name: "canonical name and non-main default", wantToken: true},
+		{name: "lookup returns another repository", discoveredName: "Other/Repo", wantError: "does not match the requested"},
+		{name: "private repository", publicFlag: "true", wantError: "requires a public GitHub repository"},
+		{name: "wrong App installation", installation: 9, wantError: "not an active, repository-selected installation"},
+		{name: "different ID when verified by installation", verifiedID: 8, wantError: "does not match the trusted assignment", wantToken: true},
+		{name: "became private before verification", verifiedFlag: "true", wantError: "requires a public GitHub repository", wantToken: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, publicFlag, verifiedID, verifiedFlag := "Owner/Repo", "false", int64(7), "false"
+			if tc.discoveredName != "" {
+				name = tc.discoveredName
+			}
+			if tc.publicFlag != "" {
+				publicFlag = tc.publicFlag
+			}
+			if tc.verifiedID != 0 {
+				verifiedID = tc.verifiedID
+			}
+			if tc.verifiedFlag != "" {
+				verifiedFlag = tc.verifiedFlag
+			}
+			st := &syntheticRepoState{
+				repoID: 7, fullName: "Owner/Repo", refs: map[string]string{"release/trunk": strings.Repeat("a", 40)},
+			}
+			var scoped, revoked bool
+			api := newGitHubAPI()
+			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+				route := req.Method + " " + req.URL.Path
+				switch route {
+				case "GET /repos/owner/repo":
+					if req.Header.Get("Authorization") != "" {
+						t.Fatal("public discovery sent credentials")
+					}
+					return jsonReply(200, fmt.Sprintf(`{"id":7,"full_name":%q,"private":%s}`, name, publicFlag)), nil
+				case "POST /app/installations/6/access_tokens":
+					jsonFixture(t, req, map[string]any{
+						"repository_ids": []int64{7},
+						"permissions":    map[string]string{"contents": "write", "pull_requests": "write"},
+					})
+					// jsonFixture consumes the body; the shared fixture does not need it for this route.
+					req.Body = nil
+					scoped = true
+				case "GET " + canonical:
+					if !scoped || req.Header.Get("Authorization") != "Bearer synthetic-installation-token-1" {
+						t.Fatal("identity verification did not use the installation token")
+					}
+					return jsonReply(200, fmt.Sprintf(`{"id":%d,"full_name":"Owner/Repo","default_branch":"release/trunk","private":%s}`,
+						verifiedID, verifiedFlag)), nil
+				case "DELETE /installation/token":
+					revoked = true
+				}
+				return st.handleRequest(t, key, req)
+			})
+			installation := int64(6)
+			if tc.installation != 0 {
+				installation = tc.installation
+			}
+			got, err := api.resolvePublicRepository(t.Context(), Request{
+				Repository: "owner/repo", AppID: 5, InstallationID: installation, KeyDir: keyDir,
+			})
+			if tc.wantError == "" {
+				if want := (RepositoryIdentity{ID: 7, FullName: "Owner/Repo", DefaultBranch: "release/trunk"}); err != nil || got != want {
+					t.Fatalf("resolution = %+v, %v; want %+v", got, err, want)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("resolution = %+v, %v; want error containing %q", got, err, tc.wantError)
+			}
+			if scoped != tc.wantToken || revoked != tc.wantToken || len(st.activeTokens) != 0 {
+				t.Fatalf("token lifecycle: issued %t, revoked %t, active %d", scoped, revoked, len(st.activeTokens))
+			}
+		})
+	}
+}
 
 func TestInstallationTokenCleanup(t *testing.T) {
 	const token = "synthetic-installation-token-1"

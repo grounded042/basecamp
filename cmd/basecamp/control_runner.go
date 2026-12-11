@@ -309,6 +309,12 @@ func (r projectRunner) Profile(id, pin string) (control.Profile, error) {
 	if err != nil {
 		return profile, err
 	}
+	if err := p.validateSource(r.toolPins != nil); err != nil {
+		return profile, &control.ProfileError{
+			Reason:  control.ReasonStandingPolicyInvalid,
+			Message: err.Error(),
+		}
+	}
 	if r.toolPins != nil && r.allowStanding {
 		if err := r.toolPins.check(); err != nil {
 			return profile, &control.ProfileError{

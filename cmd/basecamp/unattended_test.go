@@ -63,6 +63,77 @@ func TestStandingAuthorizationChargesAttemptsBeforeWork(t *testing.T) {
 	}
 }
 
+func TestDeployedStandingSource(t *testing.T) {
+	source := t.TempDir()
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, args...).CombinedOutput(); err != nil {
+			t.Fatalf("fixture Git %s: %v: %s", args[0], err, out)
+		}
+	}
+	git(source, "init", "--quiet", "--template=", "--initial-branch=release/trunk")
+	git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+		"commit", "--quiet", "--allow-empty", "-m", "base")
+	fetchErr := errors.New("public source unavailable")
+	stopBeforePublisher := errors.New("stop once source has been pinned")
+	for _, tc := range []struct {
+		name   string
+		mirror string
+		fail   bool
+		want   error
+	}{
+		{name: "public source without a mirror", want: stopBeforePublisher},
+		{name: "fetch failure without a mirror", fail: true, want: fetchErr},
+		{name: "explicit legacy mirror can reach verification after public fetch fails", mirror: source, fail: true, want: stopBeforePublisher},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := sampleStandingPolicy(time.Now().Add(time.Hour), 2)
+			p.deployedTools, p.Source, p.TargetBranch = true, tc.mirror, "release/trunk"
+			var temporaryRepo string
+			options := standingExecution{id: "test-job", fetchSource: func(_ context.Context, dir, repo, branch string) error {
+				if repo != p.Repository || branch != p.TargetBranch {
+					t.Fatalf("fetch used an unassigned repository or branch: %s %s", repo, branch)
+				}
+				temporaryRepo = dir
+				if tc.fail {
+					return fetchErr
+				}
+				// Populate the same ref as an HTTPS fetch without external network access.
+				git(dir, "init", "--bare", "--quiet", "--template=")
+				cmd := gitinput.Command(t.Context(), "/usr/bin/git", dir, "fetch", "--no-tags", source, "refs/heads/"+branch)
+				cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("fetch from Git fixture: %v: %s", err, out)
+				}
+				return nil
+			}}
+			ctx := execution.WithObserver(t.Context(), func(event execution.Event) error {
+				if event.Stage == execution.Policy && event.Outcome == execution.Passed {
+					return stopBeforePublisher
+				}
+				if event.Stage == execution.Admission || event.Stage == execution.Subscription {
+					t.Fatalf("source failure or test cutoff reached execution: %v", event)
+				}
+				return nil
+			})
+			ledger := t.TempDir()
+			err := p.executeJob(ctx, ledger, "test source acquisition", func(context.Context, string) (string, error) {
+				t.Fatal("source failure reached subscription access")
+				return "", nil
+			}, nil, options)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("execution error = %v; want %v", err, tc.want)
+			}
+			if used, err := countAttempts(ledger); err != nil || used != 0 {
+				t.Fatalf("attempts used: %d (%v)", used, err)
+			}
+			if _, err := os.Stat(temporaryRepo); temporaryRepo == "" || !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("disposable repository %q was not cleaned up: %v", temporaryRepo, err)
+			}
+		})
+	}
+}
+
 func TestStandingAuthorizationRefusesUntrustedFiles(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "policy.json")

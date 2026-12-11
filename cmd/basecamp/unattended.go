@@ -34,6 +34,7 @@ type standingExecution struct {
 	now         func() time.Time
 	provisioner job.Provisioner
 	jobOpts     job.Options
+	fetchSource func(context.Context, string, string, string) error // test seam
 }
 
 type standingPolicy struct {
@@ -48,7 +49,7 @@ type standingPolicy struct {
 	Image                string      `json:"image"`
 	ImageSHA256          string      `json:"image_sha256"`
 	Codex                string      `json:"codex"`
-	Source               string      `json:"source"`
+	Source               string      `json:"source,omitempty"`
 	Repository           string      `json:"repository"`
 	RepositoryID         int64       `json:"repository_id"`
 	TargetBranch         string      `json:"target_branch,omitempty"`
@@ -159,7 +160,10 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if err := tart.CheckStorage(ctx); err != nil {
 		return failPolicy(err)
 	}
-	for _, name := range []string{p.Tart, p.Image, p.Codex, p.Source, p.AppKeyDir} {
+	if err := p.validateSource(p.deployedTools); err != nil {
+		return failPolicy(err)
+	}
+	for _, name := range []string{p.Tart, p.Image, p.Codex, p.AppKeyDir} {
 		if !filepath.IsAbs(name) {
 			return failPolicy(errors.New("standing policy requires absolute trusted host paths"))
 		}
@@ -232,11 +236,17 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	pinTarget := func(targetBranch string) error {
 		sourceDir, ref := p.Source, "refs/heads/"+targetBranch
 		if freshSource != "" {
-			if err := fetchStandingSource(ctx, freshSource, p.Repository, targetBranch); err == nil {
+			fetch := options.fetchSource
+			if fetch == nil {
+				fetch = fetchStandingSource
+			}
+			if err := fetch(ctx, freshSource, p.Repository, targetBranch); err == nil {
 				sourceDir, ref = freshSource, "FETCH_HEAD"
-			} else {
+			} else if p.Source != "" && ctx.Err() == nil {
 				execution.Detail(ctx, "Source fetch", err.Error())
 				d.request.RequireCurrentBase = true
+			} else {
+				return err
 			}
 		}
 		base, err := gitinput.Command(ctx, "/usr/bin/git", sourceDir, "rev-parse", "--verify", ref+"^{commit}").Output()
@@ -382,6 +392,16 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		defer patch.Close()
 		return publish.ValidateStandingPatchForScope(ctx, r, patch, p.Scope, p.AllowedPaths)
 	})
+}
+
+func (p standingPolicy) validateSource(deployed bool) error {
+	if p.Source == "" && !deployed {
+		return errors.New("standing policy without a local source requires a deployment with pinned tools")
+	}
+	if p.Source != "" && !filepath.IsAbs(p.Source) {
+		return errors.New("standing policy source must be an absolute trusted host path")
+	}
+	return nil
 }
 
 func fetchStandingSource(ctx context.Context, dir, repository, branch string) error {

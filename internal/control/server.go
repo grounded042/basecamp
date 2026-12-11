@@ -337,7 +337,7 @@ func jobDurationSeconds(j Job) *float64 {
 	return &d
 }
 
-func (s *server) register(id string) (ProjectView, error) {
+func (s *server) register(id, enrollmentPin string) (ProjectView, error) {
 	if !ValidID(id) {
 		return ProjectView{}, &APIError{
 			Status:  http.StatusBadRequest,
@@ -345,14 +345,20 @@ func (s *server) register(id string) (ProjectView, error) {
 			Message: "invalid project ID (use lowercase letters, digits, and internal hyphens)",
 		}
 	}
-	profile, err := s.runner.Profile(id, "")
+	profile, err := s.runner.Profile(id, enrollmentPin)
 	if err != nil {
 		return ProjectView{}, profileAPIError(id, err)
+	}
+	if enrollmentPin != "" && (profile.Pin != enrollmentPin || profile.Mode != "standing") {
+		return ProjectView{}, fmt.Errorf("%w: enrollment requires the confirmed standing profile", invalid)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, exists := s.state.Projects[id]
 	if exists {
+		if enrollmentPin != "" {
+			return ProjectView{}, fmt.Errorf("%w: project %q is already registered", conflict, id)
+		}
 		if !p.Paused {
 			return ProjectView{}, &APIError{
 				Status:  http.StatusConflict,
@@ -377,7 +383,7 @@ func (s *server) register(id string) (ProjectView, error) {
 				Message: fmt.Sprintf("project limit reached (%d projects)", maxProjects),
 			}
 		}
-		p = Project{ID: id, Created: now()}
+		p = Project{ID: id, Created: now(), Paused: enrollmentPin != ""}
 	}
 	p.Pin = profile.Pin
 	next := s.state

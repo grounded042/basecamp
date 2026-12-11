@@ -235,6 +235,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		}
 	}
 	policy := standingPolicy{
+		Source:     filepath.Join(root, "mirror.git"),
 		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "release/v1",
 		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true,
 		AllowedPaths: []string{"README.md"},
@@ -300,6 +301,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	// while non-positive explicit limits fail closed.
 	maxReq, maxSec := 12, 900
 	limitedPolicy := standingPolicy{
+		Source:     policy.Source,
 		Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
 		ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 2, IncludedUsageOnly: true,
 		MaxInferenceRequests: &maxReq, MaxTaskSeconds: &maxSec,
@@ -344,7 +346,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 	// Standing policy without explicit target_branch must not assume "main".
 	// Standing policy without explicit subscription.model still loads cleanly (preserving
 	// existing durable registrations) while failing closed with Allowed=false.
-	defaultPolicy := standingPolicy{Repository: "owner/repo", RepositoryID: 7, ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
+	defaultPolicy := standingPolicy{Source: policy.Source, Repository: "owner/repo", RepositoryID: 7, ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 1, IncludedUsageOnly: true}
 	defaultData, err := json.Marshal(defaultPolicy)
 	if err != nil {
 		t.Fatal(err)
@@ -378,6 +380,7 @@ func TestControlStandingGrantAndLedger(t *testing.T) {
 		{"unknown-scope", "all", nil},
 	} {
 		sp := standingPolicy{
+			Source:     policy.Source,
 			Repository: "owner/repo", RepositoryID: 7, TargetBranch: "main",
 			ExpiresAt: time.Now().Add(time.Hour), MaxAttempts: 2, IncludedUsageOnly: true,
 			Scope: tc.scope, AllowedPaths: tc.paths,
@@ -518,6 +521,7 @@ func TestControlStructuredStandingProfileDiagnostics(t *testing.T) {
 
 	writePolicyAndProfile := func(project string, policy standingPolicy) (string, string) {
 		t.Helper()
+		policy.Source = filepath.Join(root, "mirror.git")
 		data, err := json.Marshal(policy)
 		if err != nil {
 			t.Fatal(err)
@@ -794,6 +798,7 @@ func TestControlHumanFormattingAndDaemonRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	polBytes, err := json.Marshal(standingPolicy{
+		Source:            filepath.Join(standingPathDir, "mirror.git"),
 		Repository:        "owner/repo",
 		RepositoryID:      7,
 		TargetBranch:      "main",
