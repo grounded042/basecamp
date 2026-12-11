@@ -180,6 +180,11 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### Unix shell task submission · 2026-12-11
+
+- `job submit` accepts a positional task or reads literal task text from redirected stdin, with the existing 16 KiB validation limit. `basecamp-ctl` preserves the input stream through the dedicated account boundary and uses noninteractive `sudo` when there is no controlling terminal. Submission retains text on terminal stdout and JSON when redirected. [Shell examples](control.md#submit-tasks-from-the-shell)
+- Linux ARM64 `CGO_ENABLED=0 go build ./...`, `go test -race -count=1 ./...`, and `go vet ./...` passed. Regression tests exercised file redirection, pipelines, quoted heredocs, terminal and empty input, the size boundary, and output and exit status over the wrapper's direct and simulated `sudo` paths. A Darwin cross-build was blocked by an uncached dependency in the offline worker. The nix-darwin build and real macOS authentication remain unverified.
+
 ### Authorized private GitHub source acquisition · 2026-12-11
 
 Extended the guided public enrollment from PR #30 to use existing GitHub App credentials for both public and private repositories. Enrollment resolves one repository by name; standing jobs fetch by the recorded numeric ID using a Contents read token. The trusted host verifies the branch head and confirms revocation before the offline worker can start. Draft publishing uses its existing independent verification and permissions. [Enrollment and failure behavior](control.md#enroll-a-github-repository)

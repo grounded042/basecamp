@@ -113,6 +113,7 @@ usage: basecamp-ctl {status|project|job|reviews} [args...]
 
 Routine local operator wrapper for the dedicated Basecamp service.
 Uses standard interactive sudo authentication with a scrubbed environment.
+Submit a task argument or redirect stdin: basecamp-ctl job submit demo < task.txt
 Grant renewal and scope updates (basecamp standing renew|scope) and credential
 enrollment remain separate explicit administrative commands.
 EOF
@@ -133,18 +134,7 @@ EOF
         exit 2
         ;;
     esac
-    if [ "$(/usr/bin/id -u)" -eq ${id} ]; then
-      exec /usr/bin/env -i \
-        HOME=${home} USER=${user} LOGNAME=${user} \
-        SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-        BASECAMP_STATE=${home}/control \
-        BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
-        BASECAMP_SERVICE_USER=${user} \
-        BASECAMP_SERVICE_HOME=${home} \
-        BASECAMP_ADMIN_BIN=/run/current-system/sw/bin/basecamp \
-        ${lib.getExe cfg.package} "$@"
-    fi
-    exec /usr/bin/sudo -u ${user} -- /usr/bin/env -i \
+    set -- /usr/bin/env -i \
       HOME=${home} USER=${user} LOGNAME=${user} \
       SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
       BASECAMP_STATE=${home}/control \
@@ -153,6 +143,16 @@ EOF
       BASECAMP_SERVICE_HOME=${home} \
       BASECAMP_ADMIN_BIN=/run/current-system/sw/bin/basecamp \
       ${lib.getExe cfg.package} "$@"
+    if [ "$(/usr/bin/id -u)" -ne ${id} ]; then
+      # Keep stdin attached to the command. Only allow sudo to prompt when
+      # it can use the controlling terminal, even if stdin is redirected.
+      if ( : <> /dev/tty ) 2>/dev/null; then
+        set -- /usr/bin/sudo -u ${user} -- "$@"
+      else
+        set -- /usr/bin/sudo -n -u ${user} -- "$@"
+      fi
+    fi
+    exec "$@"
   '';
 in {
   options.services.basecamp = {

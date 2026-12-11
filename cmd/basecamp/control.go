@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/grounded042/basecamp/internal/control"
+	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/execution"
 )
 
@@ -85,13 +86,22 @@ type controlClientOptions struct {
 	jsonOutput bool
 }
 
+const submitUsage = "usage: basecamp job submit [options] <project> [task]\n" +
+	"Omit task to read from a pipe or redirection, for example: basecamp job submit demo < task.txt"
+
 func parseControlClientArgs(kind string, args []string) (controlClientOptions, []string, error) {
 	var opts controlClientOptions
 	opts.format = "auto"
 
-	parseFlags := func(in []string) ([]string, error) {
+	parseFlags := func(in []string, submit bool) ([]string, error) {
 		fs := flag.NewFlagSet("basecamp "+kind, flag.ContinueOnError)
 		fs.SetOutput(os.Stderr)
+		if submit {
+			fs.Usage = func() {
+				fmt.Fprintln(fs.Output(), submitUsage)
+				fs.PrintDefaults()
+			}
+		}
 		state := fs.String("state", opts.state, "absolute private daemon state directory (defaults to BASECAMP_STATE, $HOME/control, or $HOME/.basecamp)")
 		format := fs.String("format", opts.format, "output format: auto, text, or json")
 		jsonOut := fs.Bool("json", opts.jsonOutput, "emit machine-readable JSON (shorthand for -format json)")
@@ -104,7 +114,7 @@ func parseControlClientArgs(kind string, args []string) (controlClientOptions, [
 		return fs.Args(), nil
 	}
 
-	rest, err := parseFlags(args)
+	rest, err := parseFlags(args, false)
 	if err != nil {
 		return opts, nil, err
 	}
@@ -115,16 +125,17 @@ func parseControlClientArgs(kind string, args []string) (controlClientOptions, [
 	if len(rest) > 0 && (kind == "project" || kind == "job") {
 		action := rest[0]
 		positional = append(positional, action)
-		afterAction, err := parseFlags(rest[1:])
+		submit := kind == "job" && action == "submit"
+		afterAction, err := parseFlags(rest[1:], submit)
 		if err != nil {
 			return opts, nil, err
 		}
-		if kind == "job" && action == "submit" {
+		if submit {
 			positional = append(positional, afterAction...)
 		} else {
 			for i := 0; i < len(afterAction); i++ {
 				if strings.HasPrefix(afterAction[i], "-") {
-					trailing, err := parseFlags(afterAction[i:])
+					trailing, err := parseFlags(afterAction[i:], false)
 					if err != nil {
 						return opts, nil, err
 					}
@@ -269,7 +280,7 @@ func runControlClient(ctx context.Context, kind string, args []string) error {
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return errors.New("expected a clean absolute control state path (pass -state or set BASECAMP_STATE)")
 	}
-	method, path, input, watch, err := controlRoute(kind, pos)
+	method, path, input, watch, err := controlRoute(ctx, kind, pos, os.Stdin)
 	if err != nil {
 		return err
 	}
@@ -339,8 +350,56 @@ func describeControlError(dir, source string, err error, op operatorCommands) er
 	return err
 }
 
-func controlRoute(kind string, args []string) (method, path string, body any, watch bool, err error) {
+func submissionTask(ctx context.Context, args []string, stdin *os.File) (string, error) {
+	var task string
+	if len(args) == 1 {
+		task = args[0]
+	} else {
+		if isTerminal(stdin) {
+			return "", errors.New(submitUsage)
+		}
+		type readResult struct {
+			data []byte
+			err  error
+		}
+		result := make(chan readResult, 1)
+		// An inherited pipe can block until its writer closes. Let the CLI
+		// exit on interruption even if that writer is still open.
+		go func() {
+			data, err := io.ReadAll(io.LimitReader(stdin, diskio.MaxTask+1))
+			result <- readResult{data, err}
+		}()
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case r := <-result:
+			if r.err != nil {
+				return "", fmt.Errorf("read task from stdin: %w", r.err)
+			}
+			if len(r.data) == 0 {
+				return "", fmt.Errorf("no task received on stdin\n%s", submitUsage)
+			}
+			task = string(r.data)
+		}
+	}
+	if err := diskio.ValidateTask(task); err != nil {
+		return "", err
+	}
+	return task, nil
+}
+
+func controlRoute(ctx context.Context, kind string, args []string, stdin *os.File) (method, path string, body any, watch bool, err error) {
 	usage := errors.New("use status, project list|register|inspect|pause|resume|jobs|reviews, job submit|inspect|logs|watch|cancel|ack, or reviews (flags: -state, -json, -format)")
+	if kind == "job" && len(args) > 0 && args[0] == "submit" {
+		if len(args) < 2 || len(args) > 3 || !control.ValidID(args[1]) {
+			return "", "", nil, false, errors.New(submitUsage)
+		}
+		task, err := submissionTask(ctx, args[2:], stdin)
+		if err != nil {
+			return "", "", nil, false, err
+		}
+		return "POST", "/projects/" + args[1] + "/jobs", map[string]string{"task": task}, false, nil
+	}
 	if kind == "status" && len(args) == 0 {
 		return "GET", "/status", nil, false, nil
 	}
@@ -368,9 +427,6 @@ func controlRoute(kind string, args []string) (method, path string, body any, wa
 	}
 	if kind != "job" || len(args) != 3 {
 		return "", "", nil, false, usage
-	}
-	if args[0] == "submit" {
-		return "POST", project + "/jobs", map[string]string{"task": args[2]}, false, nil
 	}
 	if !hexDigest(args[2], 24) {
 		return "", "", nil, false, errors.New("expected the full 24-hex job ID")
@@ -711,17 +767,19 @@ func formatReviewsText(w io.Writer, project string, reviews []control.Job, op op
 }
 
 func formatJobSubmittedText(w io.Writer, j control.Job, op operatorCommands) error {
-	fmt.Fprintf(w, "Submitted job %s for project %q\n", j.ID, j.Project)
-	fmt.Fprintf(w, "  status:  %s\n", j.Status)
+	var out strings.Builder
+	fmt.Fprintf(&out, "Submitted job %s for project %q\n", j.ID, j.Project)
+	fmt.Fprintf(&out, "  status:  %s\n", j.Status)
 	if j.Repository != "" {
 		branch := j.PublishBranch
 		if branch == "" {
 			branch = "-"
 		}
-		fmt.Fprintf(w, "  target:  %s (branch %s)\n", j.Repository, branch)
+		fmt.Fprintf(&out, "  target:  %s (branch %s)\n", j.Repository, branch)
 	}
-	fmt.Fprintf(w, "  watch:   %s\n", op.routine("job", "watch", j.Project, j.ID))
-	return nil
+	fmt.Fprintf(&out, "  watch:   %s\n", op.routine("job", "watch", j.Project, j.ID))
+	_, err := io.WriteString(w, out.String())
+	return err
 }
 
 func formatJobInspectText(w io.Writer, j control.Job, op operatorCommands) error {

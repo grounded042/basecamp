@@ -15,10 +15,12 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/control"
+	"github.com/grounded042/basecamp/internal/diskio"
 	"github.com/grounded042/basecamp/internal/execution"
 	"github.com/grounded042/basecamp/internal/publish"
 	"github.com/grounded042/basecamp/internal/siwc"
@@ -441,11 +443,11 @@ func TestPublisherEvidenceRejectsChildTextAndRetainsConfirmedBranch(t *testing.T
 }
 
 func TestControlDiagnosticsAndStatusRoute(t *testing.T) {
-	method, path, body, watch, err := controlRoute("status", nil)
+	method, path, body, watch, err := controlRoute(t.Context(), "status", nil, nil)
 	if err != nil || method != "GET" || path != "/status" || body != nil || watch {
 		t.Fatalf("unexpected status route: %s %s %v %v %v", method, path, body, watch, err)
 	}
-	if _, _, _, _, err := controlRoute("status", []string{"extra"}); err == nil {
+	if _, _, _, _, err := controlRoute(t.Context(), "status", []string{"extra"}, nil); err == nil {
 		t.Fatal("status route accepted unexpected argument")
 	}
 
@@ -1031,11 +1033,33 @@ func TestJobInspectPrintsAgentSummarySeparately(t *testing.T) {
 	}
 }
 
-func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
-	scriptBin, err := exec.LookPath("script")
+func writeOperatorWrapper(t *testing.T, path, stateDir, binPath, sudoPath string, uid int) {
+	t.Helper()
+	data, err := os.ReadFile("../../nix/darwin-basecamp.nix")
 	if err != nil {
-		t.Skip("script binary unavailable for PTY test")
+		t.Fatal(err)
 	}
+	_, rest, ok := strings.Cut(string(data), `pkgs.writeShellScriptBin "basecamp-ctl" ''`+"\n")
+	body, _, end := strings.Cut(rest, "\n  '';")
+	if !ok || !end {
+		t.Fatal("could not find basecamp-ctl script in nix-darwin module")
+	}
+	body = strings.NewReplacer(
+		"${id}", fmt.Sprint(uid),
+		"${home}", filepath.Dir(stateDir),
+		"${user}", "basecamp",
+		"${lib.getExe cfg.package}", binPath,
+		"/usr/bin/sudo", sudoPath,
+	).Replace(body)
+	if strings.Contains(body, "${") {
+		t.Fatal("unexpected Nix interpolation in basecamp-ctl script")
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go binary unavailable for wrapper build test")
@@ -1050,14 +1074,7 @@ func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	stateDir := filepath.Join(tmpDir, "control")
-	profilesDir := filepath.Join(stateDir, "profiles")
-	if err := os.MkdirAll(profilesDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(stateDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(profilesDir, 0o700); err != nil {
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1071,7 +1088,7 @@ func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- control.Serve(ctx, stateDir, projectRunner{dir: profilesDir, allowStanding: false})
+		done <- control.Serve(ctx, stateDir, watchProgressRunner(func(context.Context) error { return nil }))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -1085,32 +1102,39 @@ func TestOperatorWrapperTTYAndPipeBehavior(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Exercise the exact wrapper script structure from nix/darwin-basecamp.nix using
-	// the current UID (exercising the direct exec /usr/bin/env -i branch without sudo).
-	wrapperPath := filepath.Join(tmpDir, "basecamp-ctl")
-	wrapper := fmt.Sprintf(`#!/bin/sh
-set -eu
-if [ "$#" -eq 0 ]; then exit 2; fi
-case "$1" in
-  status|project|job|reviews) ;;
-  *) printf 'basecamp-ctl: unsupported subcommand "%%s"\n' "$1" >&2; exit 2 ;;
-esac
-if [ "$(/usr/bin/id -u)" -eq %d ]; then
-  exec /usr/bin/env -i \
-    HOME=%s USER=testuser LOGNAME=testuser \
-    SHELL=/usr/bin/false PATH=/usr/bin:/bin:/usr/sbin:/sbin \
-    BASECAMP_STATE=%s \
-    BASECAMP_OPERATOR_COMMAND=basecamp-ctl \
-    BASECAMP_SERVICE_USER=testuser \
-    BASECAMP_SERVICE_HOME=%s \
-    BASECAMP_ADMIN_BIN=%s \
-    %s "$@"
-fi
-exit 99
-`, os.Geteuid(), tmpDir, stateDir, tmpDir, binPath, binPath)
-	if err := os.WriteFile(wrapperPath, []byte(wrapper), 0o700); err != nil {
+	if _, err := control.Request(t.Context(), stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
 		t.Fatal(err)
 	}
+
+	// Exercise both paths in the Nix script without invoking privileged sudo.
+	sudoPath := filepath.Join(tmpDir, "sudo")
+	fakeSudo := `#!/bin/sh
+if [ "${TEST_SUDO_INTERACTIVE:-}" != yes ]; then
+  if [ "$1" != -n ]; then
+    echo 'expected noninteractive sudo without a controlling terminal' >&2
+    exit 98
+  fi
+  shift
+fi
+if [ "$#" -lt 5 ] || [ "$1 $2 $3 $4 $5" != '-u basecamp -- /usr/bin/env -i' ]; then
+  echo 'unexpected sudo invocation' >&2
+  exit 98
+fi
+if [ "${TEST_SUDO_DENY:-}" = yes ]; then
+  echo 'sudo: authentication required' >&2
+  exit 23
+fi
+shift 3
+exec "$@"
+`
+	if err := os.WriteFile(sudoPath, []byte(fakeSudo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wrapperPath := filepath.Join(tmpDir, "basecamp-ctl")
+	writeOperatorWrapper(t, wrapperPath, stateDir, binPath, sudoPath, os.Geteuid())
+	sudoWrapper := filepath.Join(tmpDir, "basecamp-ctl-sudo")
+	writeOperatorWrapper(t, sudoWrapper, stateDir, binPath, sudoPath, os.Geteuid()+1)
+	t.Setenv("BASECAMP_STATE", "/not-the-test-state")
 
 	// 1. Piped stdout emits valid machine-readable JSON.
 	pipeOut, err := exec.CommandContext(t.Context(), wrapperPath, "status").Output()
@@ -1122,46 +1146,166 @@ exit 99
 		t.Fatalf("expected valid JSON on piped stdout, got %q (err=%v)", pipeOut, err)
 	}
 
-	// 2. Unsupported subcommand (e.g. standing) is rejected with exit code 2.
-	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "renew", "demo").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
-		t.Fatalf("expected wrapper to reject standing subcommand, got err=%v out=%q", err, out)
-	}
-	if out, err := exec.CommandContext(t.Context(), wrapperPath, "standing", "scope", "demo", "-repository").CombinedOutput(); err == nil || !strings.Contains(string(out), "unsupported subcommand") {
-		t.Fatalf("expected wrapper to reject standing scope subcommand, got err=%v out=%q", err, out)
+	for _, action := range []string{"renew", "scope"} {
+		out, err := exec.CommandContext(t.Context(), sudoWrapper, "standing", action, "demo").CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(out), "unsupported subcommand") {
+			t.Fatalf("expected wrapper to reject standing %s, got err=%v out=%q", action, err, out)
+		}
 	}
 
-	// 3. Real PTY stdout defaults to concise human-readable text.
-	runPTY := func(args ...string) string {
-		t.Helper()
-		var cmd *exec.Cmd
-		if runtime.GOOS == "darwin" {
-			cmdArgs := append([]string{"-q", "/dev/null", wrapperPath}, args...)
-			cmd = exec.CommandContext(t.Context(), scriptBin, cmdArgs...)
-		} else {
-			quoted := wrapperPath + " " + strings.Join(args, " ")
-			cmd = exec.CommandContext(t.Context(), scriptBin, "-qec", quoted, "/dev/null")
-		}
-		out, err := cmd.CombinedOutput()
+	t.Run("submission", func(t *testing.T) {
+		testUnixSubmission(t, sudoWrapper, wrapperPath, tmpDir)
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		scriptBin, err := exec.LookPath("script")
 		if err != nil {
-			t.Fatalf("PTY wrapper %v failed: %v\n%s", args, err, out)
+			t.Skip("script binary unavailable for PTY test")
 		}
-		return string(out)
+		runPTY := func(command string) string {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			args := []string{"-qec", command, "/dev/null"}
+			if runtime.GOOS == "darwin" {
+				args = []string{"-q", "/dev/null", "/bin/sh", "-c", command}
+			}
+			cmd := exec.CommandContext(ctx, scriptBin, args...)
+			cmd.Env = append(os.Environ(), "TEST_SUDO_INTERACTIVE=yes")
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("PTY command %s failed: %v\n%s", command, err, out)
+			}
+			return strings.ReplaceAll(string(out), "\r\n", "\n")
+		}
+		if out := runPTY(wrapperPath + " status"); !strings.Contains(out, "Basecamp status") || !strings.Contains(out, "standing mode:  disabled") {
+			t.Fatalf("expected human-readable status on real PTY, got:\n%s", out)
+		}
+		if out := runPTY("printf '%s' 'terminal output' | " + sudoWrapper + " job submit demo"); !strings.Contains(out, "Submitted job ") {
+			t.Fatalf("expected text on terminal stdout with piped stdin, got:\n%s", out)
+		}
+		out := runPTY("printf '%s' 'both streams redirected' | " + sudoWrapper +
+			" job submit demo >" + filepath.Join(tmpDir, "receipt.json") + " && cat " + filepath.Join(tmpDir, "receipt.json"))
+		var job control.Job
+		if err := json.Unmarshal([]byte(out), &job); err != nil || job.Task != "both streams redirected" {
+			t.Fatalf("expected JSON with both streams redirected from a terminal, got %q (err=%v)", out, err)
+		}
+		ptyJSON := runPTY(sudoWrapper + " job submit -json demo 'explicit JSON'")
+		if start := strings.IndexByte(ptyJSON, '{'); start >= 0 {
+			ptyJSON = ptyJSON[start:]
+		}
+		if err := json.Unmarshal([]byte(ptyJSON), &job); err != nil || job.Task != "explicit JSON" {
+			t.Fatalf("expected valid JSON with -json on real PTY, got %q (err=%v)", ptyJSON, err)
+		}
+		out = runPTY(sudoWrapper + " job submit demo >/dev/null; printf 'exit=%s\\n' \"$?\"")
+		if !strings.Contains(out, submitUsage) || !strings.Contains(out, "exit=1") || strings.Contains(out, "no task received on stdin") {
+			t.Fatalf("expected usage without reading terminal stdin, got:\n%s", out)
+		}
+	})
+}
+
+func testUnixSubmission(t *testing.T, sudoWrapper, directWrapper, dir string) {
+	literal := "  - Update docs with café\r\n\n  Preserve $HOME and `printf x`.\n"
+	taskFile := filepath.Join(dir, "task.txt")
+	if err := os.WriteFile(taskFile, []byte(literal), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	ptyText := runPTY("status")
-	if !strings.Contains(ptyText, "Basecamp status") || !strings.Contains(ptyText, "standing mode:  disabled") {
-		t.Fatalf("expected human-readable status on real PTY, got:\n%s", ptyText)
+	f, err := os.Open(taskFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close() // A positional task must work even while stdin is open.
+
+	for _, tc := range []struct {
+		name  string
+		argv  []string
+		stdin io.Reader
+		task  string
+	}{
+		{"positional", []string{sudoWrapper, "job", "submit", "demo", literal}, r, literal},
+		{"file", []string{sudoWrapper, "job", "submit", "demo"}, f, literal},
+		{"pipe", []string{"/bin/sh", "-c", `printf '%s' "$2" | "$1" job submit demo`, "sh", sudoWrapper, literal}, nil, literal},
+		{"heredoc", []string{"/bin/sh", "-c", `"$1" job submit demo <<'TASK'
+  - Keep $HOME, $(printf x) and \ literally.
+
+TASK`, "sh", sudoWrapper}, nil, "  - Keep $HOME, $(printf x) and \\ literally.\n\n"},
+		{"maximum", []string{directWrapper, "job", "submit", "demo"}, strings.NewReader(strings.Repeat("x", diskio.MaxTask)), strings.Repeat("x", diskio.MaxTask)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, tc.argv[0], tc.argv[1:]...)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			var stderr bytes.Buffer
+			cmd.Stdin, cmd.Stderr = tc.stdin, &stderr
+			out, err := cmd.Output()
+			if err != nil || stderr.Len() != 0 {
+				t.Fatalf("submission failed: %v, stderr=%q", err, &stderr)
+			}
+			var job control.Job
+			if err := json.Unmarshal(out, &job); err != nil || !hexDigest(job.ID, 24) || job.Task != tc.task || job.Project != "demo" || job.Status != control.Queued {
+				t.Fatalf("expected queued job JSON with literal task; decode error=%v, job ID=%q, task matches=%t", err, job.ID, job.Task == tc.task)
+			}
+		})
 	}
 
-	// 4. Explicit -json on a real PTY emits valid JSON.
-	ptyJSON := strings.TrimSpace(runPTY("status", "-json"))
-	// Strip any carriage returns inserted by PTY line discipline.
-	ptyJSON = strings.ReplaceAll(ptyJSON, "\r\n", "\n")
-	if start := strings.IndexByte(ptyJSON, '{'); start >= 0 {
-		ptyJSON = ptyJSON[start:]
+	largeRead, largeWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
-	var ptyStatus control.Status
-	if err := json.Unmarshal([]byte(ptyJSON), &ptyStatus); err != nil || ptyStatus.Service != "basecamp" {
-		t.Fatalf("expected valid JSON with -json on real PTY, got %q (err=%v)", ptyJSON, err)
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(largeWrite, strings.Repeat("x", diskio.MaxTask+1))
+		wrote <- err
+	}()
+	defer func() {
+		largeRead.Close()
+		largeWrite.Close()
+		if err := <-wrote; err != nil {
+			t.Errorf("writing oversized task: %v", err)
+		}
+	}()
+	for _, tc := range []struct {
+		name   string
+		stdin  io.Reader
+		extra  []string
+		deny   bool
+		status int
+		text   string
+	}{
+		{name: "empty", status: 1, text: submitUsage},
+		{name: "oversized without EOF", stdin: largeRead, status: 1, text: "at most 16 KiB"},
+		{name: "whitespace", stdin: strings.NewReader(" \n"), status: 1, text: "nonempty UTF-8"},
+		{name: "invalid UTF-8", stdin: strings.NewReader("\xff"), status: 1, text: "nonempty UTF-8"},
+		{name: "NUL", stdin: strings.NewReader("task\x00"), status: 1, text: "without NUL"},
+		{name: "explicit empty argument", stdin: r, extra: []string{""}, status: 1, text: "nonempty UTF-8"},
+		{name: "extra arguments", stdin: r, extra: []string{"task", "extra"}, status: 1, text: submitUsage},
+		{name: "authentication failure", stdin: r, deny: true, status: 23, text: "authentication required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			args := append([]string{"job", "submit", "demo"}, tc.extra...)
+			cmd := exec.CommandContext(ctx, sudoWrapper, args...)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if tc.deny {
+				cmd.Env = append(os.Environ(), "TEST_SUDO_DENY=yes")
+			}
+			var stderr bytes.Buffer
+			cmd.Stdin, cmd.Stderr = tc.stdin, &stderr
+			out, err := cmd.Output()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != tc.status || len(out) != 0 || !strings.Contains(stderr.String(), tc.text) {
+				t.Fatalf("expected exit %d, empty stdout, and %q on stderr; got err=%v stdout=%q stderr=%q", tc.status, tc.text, err, out, &stderr)
+			}
+		})
 	}
 }
 

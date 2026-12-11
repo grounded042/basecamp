@@ -52,9 +52,35 @@ job=REPLACE_WITH_RETURNED_ID
 "$basecamp" project resume demo
 ```
 
-Acknowledging a review in Basecamp (`basecamp job ack <project> <job-id>`) updates only Basecamp's local inbox and leaves GitHub review state unchanged. Rejected submissions and blocked projects return structured error codes, allowlisted reason lists (for example distinguishing `standing_authorization_expired`, `standing_allowance_exhausted`, `standing_scope_invalid`, `project_paused`, `profile_modified`, `standing_policy_modified`, and missing/unsafe files), and concise remediation hints instead of generic state errors. See [Local Operator Experience](operator-experience.md) for the complete CLI, scope, and renewal workflow.
+Acknowledging a review in Basecamp (`basecamp job ack <project> <job-id>`) updates only Basecamp's local inbox and leaves GitHub review state unchanged. For rejected submissions and blocked projects, the daemon returns structured error codes, allowlisted reason lists (for example distinguishing `standing_authorization_expired`, `standing_allowance_exhausted`, `standing_scope_invalid`, `project_paused`, `profile_modified`, `standing_policy_modified`, and missing/unsafe files), and concise remediation hints. See [Local Operator Experience](operator-experience.md) for the complete CLI, scope, and renewal workflow.
 
 Submit another task and use `job -state "$state" cancel demo "$job"` with the new ID to request cancellation. Pause holds queued work and refuses new submissions. A running job continues until it finishes or is canceled. Press Ctrl+C in the daemon terminal for a graceful stop. Start it again at the same path to inspect the saved projects, logs, and job status.
+
+## Submit tasks from the shell
+
+Pass task text as one argument, or omit it to read standard input. These examples use the dedicated service wrapper; the same forms work with `basecamp` when it can reach the control socket.
+
+```sh
+basecamp-ctl job submit demo 'Check the project workflow'
+basecamp-ctl job submit demo < task.txt
+printf '%s\n' 'Review the tests.' 'Record any gaps in the PR.' | basecamp-ctl job submit demo
+basecamp-ctl job submit demo <<'TASK'
+Update the control guide.
+
+Keep `$HOME` literal in the example.
+TASK
+```
+
+An explicit task argument takes precedence over stdin. With redirected input, Basecamp reads the task through EOF and preserves whitespace and line endings, including a final newline. Tasks must be nonempty UTF-8 text without NUL and at most 16 KiB. An omitted task with terminal stdin or empty input prints usage on stderr and exits nonzero.
+
+Submission prints the job receipt on stdout. Terminal stdout defaults to text; redirected stdout defaults to the existing JSON job object. Use `-json` before the project name to request JSON explicitly. For example, capture the receipt only if submission succeeds, then extract its job ID:
+
+```sh
+receipt=$(basecamp-ctl job submit -json demo < task.txt) &&
+  printf '%s\n' "$receipt" | jq -r '.id'
+```
+
+The wrapper passes the open input stream through `sudo`. If authentication is required, `sudo` prompts on the controlling terminal. Without one, the wrapper invokes `sudo` in noninteractive mode, so it fails if authentication would require a prompt.
 
 ## Follow a job
 
