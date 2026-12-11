@@ -174,6 +174,11 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### Concise CLI job watch · 2026-12-10
+
+- Built on [PR #25](https://github.com/grounded042/basecamp/pull/25)'s native Codex updates. Text watch distinguishes agent reports from Basecamp evidence, keeps failures and publication results visible, and replaces routine tool and inference activity with elapsed time and cumulative usage summaries. Reattaching shows current state and the latest retained context. [Operator guide](control.md#follow-a-job)
+- Linux ARM64 `go test -race -count=1 ./...` and `go vet ./...` passed. Regression tests cover live progress, command and execution failures, draft receipts, reattachment, usage cadence, and unchanged JSON and diagnostic history. A local mock run verified redirected text and JSON Lines end to end. Verification on a deployed standing job remains open.
+
 ### GitHub commit traceability · 2026-12-10
 
 - New commits retain the existing subject and GitHub App attribution defaults and add `Basecamp-Repository` and `Basecamp-Job` trailers from the immutable task assignment. Reconciliation continues to use the recorded commit SHA. Meaningful subjects remain deferred until engineering summaries are retained.
