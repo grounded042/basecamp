@@ -79,7 +79,9 @@ func (g githubAPI) call(ctx context.Context, method, path, token string, expecte
 	if err != nil {
 		return errors.New("invalid GitHub request")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", githubAPIVersion)
 	if input != nil {
@@ -267,10 +269,16 @@ func (g githubAPI) installationToken(ctx context.Context, installationID, reposi
 	return grant.Token, nil
 }
 
-type repoMetadata struct {
+// RepositoryIdentity is the GitHub identity recorded in a standing grant.
+type RepositoryIdentity struct {
 	ID            int64  `json:"id"`
 	FullName      string `json:"full_name"`
 	DefaultBranch string `json:"default_branch"`
+}
+
+type repoMetadata struct {
+	RepositoryIdentity
+	Private *bool `json:"private"`
 }
 
 func (g githubAPI) verifyRepository(ctx context.Context, repoPath, token, repository string, repositoryID int64, publishBranch string) (repoMetadata, error) {
