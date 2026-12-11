@@ -71,31 +71,24 @@ func ResolveDefaultBranch(ctx context.Context, r Request) (string, error) {
 	return newGitHubAPI().resolveDefaultBranch(ctx, r)
 }
 
-// ResolvePublicRepository discovers a public repository by name and verifies
-// it through the existing selected GitHub App installation.
-func ResolvePublicRepository(ctx context.Context, r Request) (RepositoryIdentity, error) {
-	return newGitHubAPI().resolvePublicRepository(ctx, r)
+// ResolveRepository discovers a repository by name through the existing
+// selected GitHub App installation.
+func ResolveRepository(ctx context.Context, r Request) (RepositoryIdentity, error) {
+	return newGitHubAPI().resolveRepository(ctx, r)
 }
 
-func (g githubAPI) resolvePublicRepository(ctx context.Context, r Request) (_ RepositoryIdentity, err error) {
+func (g githubAPI) resolveRepository(ctx context.Context, r Request) (identity RepositoryIdentity, err error) {
 	if !repositoryPattern.MatchString(r.Repository) || r.AppID <= 0 || r.InstallationID <= 0 || !filepath.IsAbs(r.KeyDir) {
 		return RepositoryIdentity{}, errors.New("expected a GitHub owner/repository, App ID, installation ID and absolute key store path")
 	}
-	var discovered repoMetadata
-	if err := g.call(ctx, http.MethodGet, "/repos/"+r.Repository, "", http.StatusOK, nil, &discovered); err != nil {
-		return RepositoryIdentity{}, fmt.Errorf("look up public GitHub repository: %w", err)
-	}
-	if discovered.ID <= 0 || !repositoryPattern.MatchString(discovered.FullName) ||
-		!strings.EqualFold(discovered.FullName, r.Repository) {
-		return RepositoryIdentity{}, errors.New("GitHub repository identity does not match the requested owner/repository")
-	}
-	if discovered.Private == nil || *discovered.Private {
-		return RepositoryIdentity{}, errors.New("repository enrollment without a local source requires a public GitHub repository")
-	}
-
-	token, revokeToken, err := g.authenticate(ctx, r, discovered.FullName, discovered.ID)
+	ctx = execution.WithDiagnostics(ctx, nil, nil)
+	token, discovered, revokeToken, err := g.authenticateScoped(ctx, r, r.Repository, 0, true)
 	if revokeToken != nil {
-		defer func() { err = errors.Join(err, revokeToken()) }()
+		defer func() {
+			if cleanupErr := errors.Join(revokeToken(), context.Cause(ctx)); cleanupErr != nil {
+				identity, err = RepositoryIdentity{}, errors.Join(err, cleanupErr)
+			}
+		}()
 	}
 	if err != nil {
 		return RepositoryIdentity{}, err
@@ -105,13 +98,10 @@ func (g githubAPI) resolvePublicRepository(ctx context.Context, r Request) (_ Re
 	if err != nil {
 		return RepositoryIdentity{}, err
 	}
-	if verified.Private == nil || *verified.Private {
-		return RepositoryIdentity{}, errors.New("repository enrollment without a local source requires a public GitHub repository")
-	}
 	if _, err := g.targetBranchHead(ctx, repo, token, verified.DefaultBranch); err != nil {
 		return RepositoryIdentity{}, err
 	}
-	return verified.RepositoryIdentity, nil
+	return verified, nil
 }
 
 // ValidateTarget rejects an incomplete publishing target before worker admission.
@@ -332,7 +322,7 @@ func (g githubAPI) resolveDefaultBranch(ctx context.Context, r Request) (_ strin
 	if err != nil {
 		return "", err
 	}
-	var meta repoMetadata
+	var meta RepositoryIdentity
 	if err := githubCheck(ctx, execution.AppScope, execution.ScopeFailed, func() error {
 		var err error
 		meta, err = g.verifyRepository(ctx, "/repos/"+r.Repository, token, r.Repository, r.RepositoryID, "")
@@ -359,7 +349,7 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 		return Result{}, err
 	}
 	repo := "/repos/" + r.Repository
-	var meta repoMetadata
+	var meta RepositoryIdentity
 	if err := githubCheck(ctx, execution.AppScope, execution.ScopeFailed, func() error {
 		var err error
 		meta, err = g.verifyRepository(ctx, repo, token, r.Repository, r.RepositoryID, "")
@@ -383,7 +373,7 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 				return err
 			}
 			if r.RequireCurrentBase && head != r.Base {
-				return errors.New("approved local mirror is behind the GitHub target branch and the public fetch did not succeed")
+				return errors.New("approved local mirror does not match the GitHub target branch after the source fetch failed")
 			}
 			return g.verifyCommit(ctx, repo, token, r.Base, baseTree, "")
 		}); err != nil {
@@ -394,24 +384,29 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 }
 
 func (g githubAPI) authenticate(ctx context.Context, r Request, repository string, repositoryID int64) (string, func() error, error) {
+	token, _, revoke, err := g.authenticateScoped(ctx, r, repository, repositoryID, false)
+	return token, revoke, err
+}
+
+func (g githubAPI) authenticateScoped(ctx context.Context, r Request, repository string, repositoryID int64, sourceRead bool) (string, RepositoryIdentity, func() error, error) {
 	var jwt string
 	if err := githubCheck(ctx, execution.AppSigning, execution.SigningFailed, func() error {
 		var err error
 		jwt, err = appJWT(ctx, r, time.Now())
 		return err
 	}); err != nil {
-		return "", nil, err
+		return "", RepositoryIdentity{}, nil, err
 	}
 	repo := "/repos/" + repository
 	if err := githubCheck(ctx, execution.AppScope, execution.ScopeFailed, func() error {
 		return g.verifyApp(ctx, r.AppID, r.InstallationID, repo, jwt)
 	}); err != nil {
-		return "", nil, err
+		return "", RepositoryIdentity{}, nil, err
 	}
 	if err := execution.Mark(ctx, execution.AppScope, execution.Started); err != nil {
-		return "", nil, err
+		return "", RepositoryIdentity{}, nil, err
 	}
-	token, tokenErr := g.installationToken(ctx, r.InstallationID, repositoryID, repository, jwt)
+	token, identity, tokenErr := g.installationToken(ctx, r.InstallationID, repositoryID, repository, jwt, sourceRead)
 	var revoke func() error
 	if token != "" {
 		revoke = func() error {
@@ -431,9 +426,9 @@ func (g githubAPI) authenticate(ctx context.Context, r Request, repository strin
 		}
 	}
 	if err := githubFinish(ctx, execution.AppScope, execution.ScopeFailed, tokenErr); err != nil {
-		return "", revoke, err
+		return "", RepositoryIdentity{}, revoke, err
 	}
-	return token, revoke, nil
+	return token, identity, revoke, nil
 }
 
 // reconcilePending uses the same verification and receipt path after a live ref

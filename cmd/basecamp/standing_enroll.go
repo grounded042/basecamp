@@ -21,7 +21,7 @@ import (
 func runStandingEnroll(ctx context.Context, preState string, args []string) error {
 	flags := flag.NewFlagSet("basecamp standing enroll", flag.ContinueOnError)
 	state := flags.String("state", preState, "absolute private daemon state directory")
-	repository := flags.String("repo", "", "public GitHub repository in owner/repository form")
+	repository := flags.String("repo", "", "GitHub repository in owner/repository form")
 	appID := flags.Int64("app-id", 0, "ID of the enrolled GitHub App")
 	installationID := flags.Int64("installation-id", 0, "ID of the authorized GitHub App installation")
 	registration := flags.String("registration", "", "existing SIWC registration file (defaults to standing/siwc-registration.json beside the daemon state directory)")
@@ -53,7 +53,7 @@ func runStandingEnroll(ctx context.Context, preState string, args []string) erro
 	}
 	dir, source := resolveControlStateDir(*state)
 	project := flags.Arg(0)
-	if err := enrollStandingProject(ctx, dir, project, p, publish.ResolvePublicRepository, promptOwnerStandingConfirmation); err != nil {
+	if err := enrollStandingProject(ctx, dir, project, p, publish.ResolveRepository, promptOwnerStandingConfirmation); err != nil {
 		return err
 	}
 	op := detectOperatorCommands(*state, dir, source)
@@ -138,7 +138,7 @@ func enrollStandingProject(ctx context.Context, stateDir, project string, p stan
 		"Enroll standing project %q\n"+
 			"  repository:    %s (GitHub ID %d)\n"+
 			"  target branch: %q (current default; recorded in the grant)\n"+
-			"  source:        public GitHub HTTPS fetch for each job\n"+
+			"  source:        host HTTPS fetch using a single-repository, read-only GitHub token for each job\n"+
 			"  GitHub scope:  App %d, installation %d; this repository only (Metadata read, Contents write, Pull requests write)\n"+
 			"  proposal scope: %s\n"+
 			"  allowance:     %d attempts, expires %s\n"+

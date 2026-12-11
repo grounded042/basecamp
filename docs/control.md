@@ -74,7 +74,7 @@ Use `basecamp-ctl job watch <project> <job-id> -json` for the unchanged stream o
 
 ### Standing execution
 
-The daemon starts in mock-only mode. Standing execution requires `serve -allow-standing` or the matching explicit nix-darwin option. For a new public repository on the deployed service, use [guided enrollment](#enroll-a-public-repository). Existing projects and standalone setups can continue to use their owner-written [standing authorization](unattended.md) and private project profile:
+The daemon starts in mock-only mode. Standing execution requires `serve -allow-standing` or the matching explicit nix-darwin option. For a new public or private repository on the deployed service, use [guided enrollment](#enroll-a-github-repository). Existing projects and standalone setups can continue to use their owner-written [standing authorization](unattended.md) and private project profile:
 
 ```json
 {
@@ -130,7 +130,7 @@ The first docs-only pilot exhausted both attempts without opening a draft and re
 1. Keep `services.basecamp.allowStanding = false` during setup. Use the dedicated account's private control directory (`state=/private/var/db/basecamp/control`); the personal Rex session does not have access to that socket.
 2. With separate owner approval, enroll the OpenAI SIWC session and GitHub App RSA key as `basecamp` using the [service enrollment procedure](service-environment.md#owner-operated-dotfiles-integration). Both are stored in account-private files under `/private/var/db/basecamp/secrets`, not in login Keychains or the Nix store. Installation tokens stay in memory. Keep credentials, policy and any explicitly configured mirror outside worker VMs.
 3. Scope the App to `grounded042/basecamp` with Metadata read, Contents write and Pull requests write only. Run the [read-only App preflight](github-publishing.md#live-verification-gate). The deterministic PR-only publisher validates the patch and writes only to `basecamp/<task-id>` for a draft PR against the assigned target. It refuses writes to the default or target branch and never force-pushes, deletes branches, or merges. CI requirements, branch protections and human review remain owner responsibilities; Basecamp does not inspect rulesets or use personal `gh` authentication.
-4. Use [guided enrollment](#enroll-a-public-repository) for a new deployed public project. Leave existing policies and profiles in place when upgrading. Pause the project or revoke the grant to stop future admissions. Cancel an active job from the CLI.
+4. Use [guided enrollment](#enroll-a-github-repository) for a new deployed project. Leave existing policies and profiles in place when upgrading. Pause the project or revoke the grant to stop future admissions. Cancel an active job from the CLI.
 
 For a separately approved trial, submit in the dedicated account context with `basecamp job -state "$state" submit basecamp '<task>'`. The historical docs-only smoke task was:
 
@@ -140,7 +140,7 @@ Watch with `basecamp job -state "$state" watch basecamp <job-id>` and check `bas
 
 See [Follow a job](#follow-a-job) for watch output, reattaching, and the diagnostic history.
 
-### Enroll a public repository
+### Enroll a GitHub repository
 
 Run as the dedicated service account from an interactive owner terminal, with a running nix-darwin Basecamp daemon and an existing GitHub App installation scoped to the repository. Use the existing SIWC session and approved model. Replace the example identifiers and expiry with the approved values:
 
@@ -151,11 +151,13 @@ basecamp standing enroll -repo owner/repository \
   -paths docs/usage.md,docs/faq.md example
 ```
 
-The command takes the service's existing secret-store paths from daemon status. It uses the `standing/siwc-registration.json` file beside the control directory unless `-registration` specifies the existing file at another absolute path. The App ID and installation ID identify the existing App grant; Basecamp looks up the **repository's** numeric ID automatically. When repository-wide draft proposals have been approved, use `-repository` in place of `-paths` (see [repository owner guidance](github-publishing.md#owner-verification-before-repository-wide-proposals)).
+The same command enrolls public and private repositories. The command takes the service's existing secret-store paths from daemon status. It uses the `standing/siwc-registration.json` file beside the control directory unless `-registration` specifies the existing file at another absolute path. Basecamp uses the specified App and installation to look up the repository's canonical name, numeric ID, and default branch. The installation must already have access to that repository and use selected repositories. Enrollment does not change installation access. When repository-wide draft proposals have been approved, use `-repository` in place of `-paths` (see [repository owner guidance](github-publishing.md#owner-verification-before-repository-wide-proposals)).
 
 Review the canonical repository name and numeric ID, its default branch, App installation permissions, proposal scope, model, expiry, and attempt allowance. Type `enroll example` to save the policy and register it paused. The displayed default branch is recorded as the target; a later GitHub default branch change does not retarget the grant. Review the registered project and run `basecamp project resume example` explicitly when ready. Enrollment cannot overwrite an existing registration, policy, or attempt ledger.
 
-Each job fetches the approved branch anonymously over HTTPS into a fresh disposable bare repository. The authenticated publisher verifies the approved repository identity, branch, and committed tree before subscription access, attempt reservation, or worker startup. If a project has no `source` and the fetch fails, the job stops. Existing policies with an explicit `source` can still use that mirror if the public fetch fails and its commit matches the authenticated branch head. Mirrorless private repository enrollment is deferred; no authenticated Git fetch is used.
+Each job fetches the approved branch over HTTPS on the trusted host into a fresh disposable bare repository. The short-lived installation token is scoped to the enrolled repository ID and has only Metadata read and Contents read. The token goes to the host Git process as a repository-scoped HTTP header via its command environment. Basecamp checks the fetched commit against the authenticated branch head and confirms revocation before the offline worker can start. The publisher independently verifies the repository identity, branch, and committed tree before subscription access, attempt reservation, or worker startup, using its existing, separate publishing credentials.
+
+If a project has no `source` and Git cannot fetch, the job stops. An existing policy with an explicit `source` can use its local mirror after a Git transport failure only if the read token's revocation is confirmed and the mirror matches the authenticated branch head. Authorization failures, commit mismatches, cancellation, and unconfirmed token cleanup stop the job before admission.
 
 `basecamp-ctl job inspect <project> <job-id> -format text` shows the retained Codex final response under **Agent summary (reported by Codex)**. The existing job inspection endpoint and `job inspect -json` expose it as the optional `agent_summary` string. Basecamp retains the redacted, multiline response for the job even if execution subsequently fails or is canceled. This is the agent's report; Basecamp records lifecycle, verification and publishing evidence separately. A historical job or a job without retained final text shows `unavailable` and omits the JSON field. Inspection uses saved state and makes no inference request.
 

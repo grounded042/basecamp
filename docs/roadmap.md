@@ -52,7 +52,7 @@ These are proposed slices for review, not a blanket implementation order or auth
 
 The follow-up in PR #18 replaces cumulative limits with streamed Git source and patch transfer, a streamed GitHub tree request, resource-aware inference staging, bundled Codex context metadata, and private logs rotated under storage pressure. [Current restrictions and acceptance](control.md#cli-execution-restrictions)
 
-**Public repository enrollment (PR #30 revision candidate, 2026-12-11):** Guided enrollment resolves the canonical GitHub name, numeric ID and default branch from `owner/repository`, verifies the existing selected App installation, and saves the confirmed standing grant with the project paused. The deployed daemon reuses its anonymous per-job fetch without requiring a local mirror. Failed mirrorless acquisition stops before the attempt ledger is charged; an existing explicit mirror is usable as a fallback only at the authenticated branch head. Linux ARM64 build, full race tests, and vet passed, including regressions for confirmation, repository identity, failed acquisition, and legacy grants. macOS cross-build verification was blocked by a pinned module missing from the offline cache. Live acceptance on the deployed service and private repository source acquisition remain open. [Enrollment runbook](control.md#enroll-a-public-repository)
+**Public and private repository enrollment (2026-12-11 candidate):** Guided enrollment resolves the canonical GitHub name, numeric ID and default branch using the existing selected App installation, then saves the confirmed standing grant and registers the project paused. The same trusted host fetch serves both repository visibilities with a short-lived, single-repository Contents read token, exact branch-head verification, and confirmed revocation before execution. An explicit legacy mirror remains available after a Git transport failure only with confirmed revocation and an authenticated current branch head. Live acceptance on the deployed service remains open. [Enrollment runbook](control.md#enroll-a-github-repository)
 
 **Offline engineering worker (PRs #21 and #23, 2026-12-10):** The first substantial production engineering job produced draft PR #19, but the worker shell lacked Git, ripgrep and Python. PR #21 added pinned development tools, offline Go defaults, and a synthetic local `HEAD`. After PR #23, the deployed worker passed the full development check, including local sockets, the external route probes, the offline build, the full Linux Go race suite, and vet. The separate synthetic Tart lifecycle and Mac host profile regressions remain open for the rebuilt deployment. [Deployed worker verification](codex-job.md#deployed-worker-results-after-pr-23)
 
@@ -179,6 +179,12 @@ Enrollment now verifies that the running binary can write, read, and delete a sy
 These results describe the earlier terminal pilot, not the later failed standing rollout through launchd and the phone. See [App enrollment and standing pilot](#github-app-enrollment).
 
 ## Completed milestones and slices
+
+### Authorized private GitHub source acquisition · 2026-12-11
+
+Extended the guided public enrollment from PR #30 to use existing GitHub App credentials for both public and private repositories. Enrollment resolves one repository by name; standing jobs fetch by the recorded numeric ID using a Contents read token. The trusted host verifies the branch head and confirms revocation before the offline worker can start. Draft publishing uses its existing independent verification and permissions. [Enrollment and failure behavior](control.md#enroll-a-github-repository)
+
+The synthetic GitHub API and local HTTPS Git tests cover private enrollment and fetch, mismatched identity and commit, rejected token scope, redirects, cancellation, credential isolation, and confirmed cleanup. Linux ARM64 builds, the full Go race suite, and default and synthetic vet checks passed. The Darwin ARM64 cross-build could not retrieve pinned `purego` v0.11.1 from the offline cache or reach the Go module proxy. Live GitHub and dedicated macOS service acceptance remain open.
 
 ### Concise CLI job watch · 2026-12-10
 

@@ -2,6 +2,7 @@ package publish
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"net/http"
@@ -14,89 +15,146 @@ import (
 	"github.com/grounded042/basecamp/internal/execution"
 )
 
-func TestResolvePublicRepository(t *testing.T) {
+const (
+	readToken  = "synthetic-contents-read-token"
+	readRepo   = "Owner/Repo"
+	readBranch = "release/trunk"
+)
+
+// The fixture accepts only the endpoint and credential pairs used to enroll
+// and fetch source, plus revocation. It never issues an anonymous response.
+type readInstallationFixture struct {
+	enrollment, private bool
+	installation        string
+	grantPermissions    string
+	repositoryList      string
+	metadataID          int64
+	head                string
+	revokeStatus        int
+	probeStatus         int
+	issued, revoked     bool
+	probes              int
+}
+
+func (f *readInstallationFixture) api(t *testing.T, key *rsa.PrivateKey) githubAPI {
+	t.Helper()
+	const appPermissions = `"metadata":"read","contents":"write","pull_requests":"write"`
+	api := newGitHubAPI()
+	api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
+		route := req.Method + " " + req.URL.Path
+		auth := req.Header.Get("Authorization")
+		installationRepo := readRepo
+		if f.enrollment {
+			installationRepo = "owner/repo"
+		}
+		switch route {
+		case "GET /app", "GET /repos/" + installationRepo + "/installation", "POST /app/installations/6/access_tokens":
+			checkJWT(t, strings.TrimPrefix(auth, "Bearer "), &key.PublicKey)
+		default:
+			if !f.issued || auth != "Bearer "+readToken {
+				t.Fatal("repository request did not use the issued read token")
+			}
+		}
+		switch route {
+		case "GET /app":
+			return jsonReply(200, `{"id":5,"permissions":{`+appPermissions+`}}`), nil
+		case "GET /repos/" + installationRepo + "/installation":
+			switch f.installation {
+			case "missing":
+				return jsonReply(404, `{}`), nil
+			case "wrong":
+				return jsonReply(200, `{"id":9,"app_id":5,"repository_selection":"selected","permissions":{`+appPermissions+`}}`), nil
+			case "all":
+				return jsonReply(200, `{"id":6,"app_id":5,"repository_selection":"all","permissions":{`+appPermissions+`}}`), nil
+			default:
+				return jsonReply(200, `{"id":6,"app_id":5,"repository_selection":"selected","permissions":{`+appPermissions+`}}`), nil
+			}
+		case "POST /app/installations/6/access_tokens":
+			want := map[string]any{"permissions": map[string]string{"contents": "read"}}
+			if f.enrollment {
+				want["repositories"] = []string{"repo"}
+			} else {
+				want["repository_ids"] = []int64{7}
+			}
+			jsonFixture(t, req, want)
+			f.issued = true
+			permissions := f.grantPermissions
+			if permissions == "" {
+				permissions = `"metadata":"read","contents":"read"`
+			}
+			return jsonReply(201, fmt.Sprintf(`{"token":%q,"expires_at":%q,"permissions":{%s}}`,
+				readToken, time.Now().Add(time.Hour).UTC().Format(time.RFC3339), permissions)), nil
+		case "GET /installation/repositories":
+			if req.URL.RawQuery != "per_page=2" {
+				t.Fatal("repository scope check did not request two entries")
+			}
+			if f.revoked {
+				f.probes++
+				if f.probeStatus != 0 {
+					return jsonReply(f.probeStatus, `{}`), nil
+				}
+				return jsonReply(401, `{}`), nil
+			}
+			if f.repositoryList != "" {
+				return jsonReply(200, f.repositoryList), nil
+			}
+			return jsonReply(200, `{"total_count":1,"repositories":[{"id":7,"full_name":"Owner/Repo"}]}`), nil
+		case "GET /repos/" + readRepo:
+			id := f.metadataID
+			if id == 0 {
+				id = 7
+			}
+			return jsonReply(200, fmt.Sprintf(`{"id":%d,"full_name":%q,"default_branch":%q,"private":%t}`, id, readRepo, readBranch, f.private)), nil
+		case "GET /repos/" + readRepo + "/git/ref/heads/" + readBranch:
+			return jsonReply(200, fmt.Sprintf(`{"ref":"refs/heads/%s","object":{"type":"commit","sha":%q}}`, readBranch, f.head)), nil
+		case "DELETE /installation/token":
+			if f.revokeStatus != 0 {
+				return jsonReply(f.revokeStatus, fmt.Sprintf(`{"message":%q}`, readToken)), nil
+			}
+			f.revoked = true
+			return jsonReply(204, ""), nil
+		default:
+			t.Fatalf("unexpected GitHub request: %s", route)
+			return nil, nil
+		}
+	})
+	return api
+}
+
+func TestResolveRepository(t *testing.T) {
 	keyDir := filepath.Join(evalTempSecretsDir(t), "github-app")
 	key := enrollFixtureKey(t, keyDir)
-	const canonical = "/repos/Owner/Repo"
 	for _, tc := range []struct {
-		name           string
-		discoveredName string
-		publicFlag     string
-		installation   int64
-		verifiedID     int64
-		verifiedFlag   string
-		wantError      string
-		wantToken      bool
+		name      string
+		fixture   readInstallationFixture
+		wantError string
+		wantToken bool
 	}{
-		{name: "canonical name and non-main default", wantToken: true},
-		{name: "lookup returns another repository", discoveredName: "Other/Repo", wantError: "does not match the requested"},
-		{name: "private repository", publicFlag: "true", wantError: "requires a public GitHub repository"},
-		{name: "wrong App installation", installation: 9, wantError: "not an active, repository-selected installation"},
-		{name: "different ID when verified by installation", verifiedID: 8, wantError: "does not match the trusted assignment", wantToken: true},
-		{name: "became private before verification", verifiedFlag: "true", wantError: "requires a public GitHub repository", wantToken: true},
+		{name: "canonical public name and non-main default", wantToken: true},
+		{name: "private repository uses the same grant", fixture: readInstallationFixture{private: true}, wantToken: true},
+		{name: "private repository outside installation", fixture: readInstallationFixture{installation: "missing"}, wantError: "HTTP 404"},
+		{name: "wrong installation", fixture: readInstallationFixture{installation: "wrong"}, wantError: "not an active, repository-selected installation"},
+		{name: "all-repository installation", fixture: readInstallationFixture{installation: "all"}, wantError: "not an active, repository-selected installation"},
+		{name: "wrong owner from token scope", fixture: readInstallationFixture{repositoryList: `{"total_count":1,"repositories":[{"id":7,"full_name":"Other/Repo"}]}`}, wantError: "not scoped to exactly", wantToken: true},
+		{name: "different ID in repository metadata", fixture: readInstallationFixture{metadataID: 8}, wantError: "does not match the trusted assignment", wantToken: true},
+		{name: "unconfirmed cleanup prevents enrollment", fixture: readInstallationFixture{revokeStatus: 503}, wantError: "revocation request failed", wantToken: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			name, publicFlag, verifiedID, verifiedFlag := "Owner/Repo", "false", int64(7), "false"
-			if tc.discoveredName != "" {
-				name = tc.discoveredName
-			}
-			if tc.publicFlag != "" {
-				publicFlag = tc.publicFlag
-			}
-			if tc.verifiedID != 0 {
-				verifiedID = tc.verifiedID
-			}
-			if tc.verifiedFlag != "" {
-				verifiedFlag = tc.verifiedFlag
-			}
-			st := &syntheticRepoState{
-				repoID: 7, fullName: "Owner/Repo", refs: map[string]string{"release/trunk": strings.Repeat("a", 40)},
-			}
-			var scoped, revoked bool
-			api := newGitHubAPI()
-			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
-				route := req.Method + " " + req.URL.Path
-				switch route {
-				case "GET /repos/owner/repo":
-					if req.Header.Get("Authorization") != "" {
-						t.Fatal("public discovery sent credentials")
-					}
-					return jsonReply(200, fmt.Sprintf(`{"id":7,"full_name":%q,"private":%s}`, name, publicFlag)), nil
-				case "POST /app/installations/6/access_tokens":
-					jsonFixture(t, req, map[string]any{
-						"repository_ids": []int64{7},
-						"permissions":    map[string]string{"contents": "write", "pull_requests": "write"},
-					})
-					// jsonFixture consumes the body; the shared fixture does not need it for this route.
-					req.Body = nil
-					scoped = true
-				case "GET " + canonical:
-					if !scoped || req.Header.Get("Authorization") != "Bearer synthetic-installation-token-1" {
-						t.Fatal("identity verification did not use the installation token")
-					}
-					return jsonReply(200, fmt.Sprintf(`{"id":%d,"full_name":"Owner/Repo","default_branch":"release/trunk","private":%s}`,
-						verifiedID, verifiedFlag)), nil
-				case "DELETE /installation/token":
-					revoked = true
-				}
-				return st.handleRequest(t, key, req)
-			})
-			installation := int64(6)
-			if tc.installation != 0 {
-				installation = tc.installation
-			}
-			got, err := api.resolvePublicRepository(t.Context(), Request{
-				Repository: "owner/repo", AppID: 5, InstallationID: installation, KeyDir: keyDir,
+			f := tc.fixture
+			f.enrollment, f.head = true, strings.Repeat("a", 40)
+			got, err := f.api(t, key).resolveRepository(t.Context(), Request{
+				Repository: "owner/repo", AppID: 5, InstallationID: 6, KeyDir: keyDir,
 			})
 			if tc.wantError == "" {
-				if want := (RepositoryIdentity{ID: 7, FullName: "Owner/Repo", DefaultBranch: "release/trunk"}); err != nil || got != want {
+				if want := (RepositoryIdentity{ID: 7, FullName: readRepo, DefaultBranch: readBranch}); err != nil || got != want {
 					t.Fatalf("resolution = %+v, %v; want %+v", got, err, want)
 				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("resolution = %+v, %v; want error containing %q", got, err, tc.wantError)
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantError) || got != (RepositoryIdentity{}) {
+				t.Fatalf("resolution = %+v, %v; want no identity and error containing %q", got, err, tc.wantError)
 			}
-			if scoped != tc.wantToken || revoked != tc.wantToken || len(st.activeTokens) != 0 {
-				t.Fatalf("token lifecycle: issued %t, revoked %t, active %d", scoped, revoked, len(st.activeTokens))
+			wantRevoked := tc.wantToken && f.revokeStatus == 0
+			if f.issued != tc.wantToken || f.revoked != wantRevoked || (f.probes == 1) != wantRevoked {
+				t.Fatalf("token lifecycle: issued %t, revoked %t, probes %d", f.issued, f.revoked, f.probes)
 			}
 		})
 	}

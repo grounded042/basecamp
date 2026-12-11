@@ -15,7 +15,7 @@ import (
 	"github.com/grounded042/basecamp/internal/siwc"
 )
 
-func TestStandingEnrollPublicRepository(t *testing.T) {
+func TestStandingEnrollRepository(t *testing.T) {
 	stateDir, err := os.MkdirTemp("/tmp", "bc-enroll-")
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestStandingEnrollPublicRepository(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	const project = "public-repo"
+	const project = "example-repo"
 	policy := standingPolicy{
 		Repository: "owner/repo", AppID: 5, InstallationID: 6,
 		ExpiresAt: time.Now().Add(time.Hour).UTC(), MaxAttempts: 3, IncludedUsageOnly: true,
@@ -70,7 +70,7 @@ func TestStandingEnrollPublicRepository(t *testing.T) {
 				}
 			}
 			for _, field := range []string{
-				"Owner/Repo (GitHub ID 7)", "release/trunk", "App 5, installation 6",
+				"Owner/Repo (GitHub ID 7)", "release/trunk", "App 5, installation 6", "single-repository, read-only GitHub token",
 				"paths (docs/example.md)", "3 attempts", "included usage only", "explicit resume",
 			} {
 				if !strings.Contains(summary, field) {
@@ -82,6 +82,16 @@ func TestStandingEnrollPublicRepository(t *testing.T) {
 			}
 			return approved, nil
 		}
+	}
+	denied := errors.New("GitHub installation does not have access")
+	if err := enrollStandingProject(t.Context(), stateDir, project, policy,
+		func(context.Context, publish.Request) (publish.RepositoryIdentity, error) {
+			return publish.RepositoryIdentity{}, denied
+		}, func(string, string) (bool, error) {
+			t.Fatal("unauthorized repository reached confirmation")
+			return false, nil
+		}); !errors.Is(err, denied) {
+		t.Fatalf("enrollment error = %v, want %v", err, denied)
 	}
 	if err := enrollStandingProject(t.Context(), stateDir, project, policy, resolve, confirm(false)); err == nil {
 		t.Fatal("declined enrollment was accepted")
