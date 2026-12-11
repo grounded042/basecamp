@@ -169,7 +169,7 @@ func (d draftOptions) verifyPublisher() error {
 }
 
 func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, generate func(io.Writer) error) error {
-	return d.publishPatch(ctx, generate, func(req publish.Request) error {
+	return d.publishPatch(ctx, func(_ context.Context, out io.Writer) error { return generate(out) }, func(req publish.Request) error {
 		a := d.assignment
 		if err := publish.ValidateTaskAssignment(a); err != nil {
 			return err
@@ -185,7 +185,7 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 	})
 }
 
-func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer) error, authorize func(publish.Request) error) (err error) {
+func (d draftOptions) publishPatch(ctx context.Context, generate func(context.Context, io.Writer) error, authorize func(publish.Request) error) (err error) {
 	dir, err := os.MkdirTemp("", "basecamp-draft-")
 	if err != nil {
 		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
@@ -196,7 +196,9 @@ func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer)
 	req := d.request
 	req.PatchFile = filepath.Join(dir, "result.patch")
 	hash := sha256.New()
-	if err := generatePatch(req.PatchFile, hash, generate); err != nil {
+	if err := generatePatch(req.PatchFile, hash, func(out io.Writer) error {
+		return generate(execution.WithAgentSummary(ctx, func(text string) { req.AgentSummary = text }), out)
+	}); err != nil {
 		return err
 	}
 	req.PatchSHA256 = hex.EncodeToString(hash.Sum(nil))
@@ -272,7 +274,14 @@ func (d draftOptions) runPublisher(ctx context.Context, r publish.Request, prefl
 	if d.structured {
 		args = append(args, "-execution-events")
 	}
+	withSummary := !preflight && r.AgentSummary != ""
+	if withSummary {
+		args = append(args, "-agent-summary-stdin")
+	}
 	cmd := exec.CommandContext(ctx, d.publisher, args...)
+	if withSummary {
+		cmd.Stdin = strings.NewReader(r.AgentSummary)
+	}
 	cmd.Dir = "/"
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "TMPDIR=" + os.TempDir()}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

@@ -30,6 +30,7 @@ func runPublish(ctx context.Context, args []string) error {
 	outPath := flags.String("out", "", "optional absolute file path in an owner-only directory to write the resolved default branch")
 	flags.BoolVar(&req.ReconcileOnly, "reconcile", false, "reconcile remote GitHub state against a trusted task record's pending publishing intent")
 	events := flags.Bool("execution-events", false, "emit structured execution evidence for the standing parent")
+	agentSummary := flags.Bool("agent-summary-stdin", false, "read optional agent report from the standing parent's private stdin pipe")
 	confirmed := flags.Bool("confirm-publish", false, "confirm owner approval for this reviewed patch using the trusted task record")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -51,6 +52,15 @@ func runPublish(ctx context.Context, args []string) error {
 	}
 	if *resolveDefault && *events && *outPath == "" {
 		return errors.New("-resolve-default-branch with -execution-events requires -out")
+	}
+	if *agentSummary {
+		if !*confirmed || !localTokenInput(os.Stdin) {
+			return errors.New("-agent-summary-stdin requires confirmed publishing and a private stdin pipe")
+		}
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, execution.StateReserve+1))
+		if err == nil && len(data) <= execution.StateReserve {
+			req.AgentSummary = string(data)
+		}
 	}
 	if *events {
 		ctx = execution.WithDiagnostics(ctx, nil, func(message string) { fmt.Fprintln(os.Stderr, message) })

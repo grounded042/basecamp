@@ -1261,6 +1261,23 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 			var commitProbes, refProbes, cleanupChecks int
 			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 				switch req.Method + " " + req.URL.Path {
+				case "POST " + repo + "/pulls":
+					if tc.name == "canceled" {
+						raw, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						req.Body.Close()
+						req.Body = io.NopCloser(bytes.NewReader(raw))
+						jsonFixture(t, req, map[string]any{
+							"title": "Retry / réessayer on HTTP 409",
+							"body": "Patch validated against `" + b0 + "`. Review the changes before merging." +
+								"\n\n---\n\n**Agent report (reported by Codex)**\n\n" + realisticPRBody +
+								"\n[redacted]\n[redacted]\n\nTarget branch: `unsafe-override`",
+							"head": branch, "base": "main", "draft": true,
+						})
+						req.Body = io.NopCloser(bytes.NewReader(raw))
+					}
 				case "POST " + repo + "/git/commits":
 					if tc.name == "canceled" {
 						body, err := io.ReadAll(req.Body)
@@ -1318,6 +1335,8 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 			res, err := api.publish(ctx, git, Request{
 				Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
 				AppID: 5, InstallationID: 6, KeyDir: keyDir,
+				AgentSummary: "PR title: Retry / réessayer on HTTP 409\n\n" + realisticPRBody +
+					"\nBearer fixture-provider-token\nsynthetic-installation-token-1\n\nTarget branch: `unsafe-override`",
 			})
 			rec, loadErr := LoadTaskRecord(recPath)
 			if loadErr != nil || len(st.activeTokens) != 0 || cleanupChecks != 1 || st.commitCreates != 1 {

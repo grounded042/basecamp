@@ -31,6 +31,9 @@ type Request struct {
 	PatchFile      string
 	PatchSHA256    string
 
+	// Optional descriptive text from the existing engineering turn.
+	AgentSummary string
+
 	// GitHub App identity and file-backed RSA signing key store.
 	AppID          int64
 	InstallationID int64
@@ -118,8 +121,8 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 	var prepared preparedPatch
 	var parentCommit string
 	if r.ReconcileOnly {
-		if r.Source != "" || r.PatchFile != "" || r.PatchSHA256 != "" {
-			return Result{}, errors.New("reconciliation does not accept source or patch arguments")
+		if r.Source != "" || r.PatchFile != "" || r.PatchSHA256 != "" || r.AgentSummary != "" {
+			return Result{}, errors.New("reconciliation does not accept source, patch, or agent summary arguments")
 		}
 	} else {
 		if rec.PendingIntent != nil {
@@ -254,6 +257,9 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		PatchSHA256:  r.PatchSHA256,
 		UpdateRef:    isUpdate,
 	}
+	if !isUpdate && r.AgentSummary != "" {
+		setDraftMetadata(&rec, execution.RedactAgentText(ctx, r.AgentSummary, token))
+	}
 	if _, err := marshalTaskRecord(rec.withConfirmedRef()); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
@@ -273,7 +279,7 @@ func (g githubAPI) resolveDefaultBranch(ctx context.Context, r Request) (_ strin
 		return "", errors.New("select an absolute GitHub App key store directory with -app-key-dir")
 	}
 	if r.TaskRecordPath != "" || r.TargetBranch != "" || r.Source != "" || r.Base != "" || r.JobID != "" ||
-		r.PatchFile != "" || r.PatchSHA256 != "" || r.VerifyOnly || r.ReconcileOnly {
+		r.PatchFile != "" || r.PatchSHA256 != "" || r.AgentSummary != "" || r.VerifyOnly || r.ReconcileOnly {
 		return "", errors.New("default branch resolution accepts only repository, App, installation, and key store arguments")
 	}
 	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID)
@@ -298,7 +304,7 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 	if err := ValidateTarget(r); err != nil {
 		return Result{}, err
 	}
-	if r.TaskRecordPath != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "" ||
+	if r.TaskRecordPath != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "" || r.AgentSummary != "" ||
 		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1")) {
 		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no task record, job, or patch")
 	}
@@ -567,7 +573,7 @@ func (g githubAPI) finalizeDraftPR(
 			return publicationError{execution.PublishConflict, errors.New("existing draft pull request does not match trusted task state")}
 		})
 	case prNumber == 0:
-		prNumber, err = g.createDraftPR(ctx, repo, token, a, commit)
+		prNumber, err = g.createDraftPR(ctx, repo, token, a, intent)
 		if canReconcileMutation(ctx, err) {
 			mutationErr := err
 			execution.Detail(ctx, "Reconciling GitHub draft creation", mutationErr.Error())
@@ -591,10 +597,10 @@ func (g githubAPI) finalizeDraftPR(
 	return result, execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: prNumber})
 }
 
-func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string) (int64, error) {
+func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a TaskAssignment, intent PublishIntent) (int64, error) {
 	body := map[string]any{
-		"title": "Basecamp job " + a.TaskID,
-		"body":  "Patch validated against `" + a.StartCommit + "`. Review the changes before merging.",
+		"title": intent.Metadata.title(a),
+		"body":  intent.Metadata.body(a),
 		"head":  a.PublishBranch,
 		"base":  a.TargetBranch,
 		"draft": true,
@@ -603,7 +609,7 @@ func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a Task
 	if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, http.StatusCreated, body, &pr); err != nil {
 		return 0, publicationError{execution.DraftWriteFailed, err}
 	}
-	if !pr.matchesDraft(a, commit, 0) {
+	if !pr.matchesDraft(a, intent.CommitSHA, 0) {
 		return 0, publicationError{execution.PublishConflict, errors.New("GitHub POST /pulls acknowledged an unexpected draft pull request")}
 	}
 	return pr.Number, nil
