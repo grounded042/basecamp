@@ -157,9 +157,10 @@ type standingRenewDeps struct {
 
 func runStanding(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: basecamp standing {inspect|renew|scope} [flags] <project>")
+		return errors.New("usage: basecamp standing {enroll|inspect|renew|scope} [flags] <project>")
 	}
 	if args[0] == "-h" || args[0] == "-help" || args[0] == "--help" {
+		fmt.Fprintln(os.Stderr, standingEnrollUsage)
 		fmt.Fprintln(os.Stderr, "usage: basecamp standing inspect [-state DIR] [-json|-format auto|text|json] <project>")
 		fmt.Fprintln(os.Stderr, "       basecamp standing renew   [-state DIR] [-extend DURATION | -expires RFC3339] [-add-attempts N] [-dry-run] [-json|-format auto|text|json] <project>")
 		fmt.Fprintln(os.Stderr, "       basecamp standing scope   [-state DIR] (-repository | -paths PATH[,PATH...]) [-dry-run] [-json|-format auto|text|json] <project>")
@@ -175,12 +176,14 @@ func runStanding(ctx context.Context, args []string) error {
 			return err
 		}
 		if fs.NArg() == 0 {
-			return errors.New("usage: basecamp standing {inspect|renew|scope} [flags] <project>")
+			return errors.New("usage: basecamp standing {enroll|inspect|renew|scope} [flags] <project>")
 		}
 		sub = fs.Arg(0)
 		rest = fs.Args()[1:]
 	}
 	switch sub {
+	case "enroll":
+		return runStandingEnrollCLI(ctx, preState, rest)
 	case "inspect":
 		return runStandingInspect(preState, rest)
 	case "renew":
@@ -188,7 +191,7 @@ func runStanding(ctx context.Context, args []string) error {
 	case "scope":
 		return runStandingScopeCLI(ctx, preState, rest)
 	default:
-		return errors.New("usage: basecamp standing {inspect|renew|scope} [flags] <project>")
+		return errors.New("usage: basecamp standing {enroll|inspect|renew|scope} [flags] <project>")
 	}
 }
 
@@ -912,7 +915,7 @@ func commitStandingPolicyUpdate(ctx context.Context, tx standingPolicyTransactio
 
 	confirmFn := deps.confirm
 	if confirmFn == nil {
-		confirmFn = promptOwnerRenewConfirmation
+		confirmFn = promptStandingConfirmation
 	}
 	approved, err := confirmFn(tx.summary, tx.expectedPhrase)
 	if err != nil {
@@ -1136,7 +1139,7 @@ func checkNoActiveDaemonJobs(ctx context.Context, stateDir, project string) erro
 	return nil
 }
 
-func promptOwnerRenewConfirmation(summary, expected string) (bool, error) {
+func promptStandingConfirmation(summary, expected string) (bool, error) {
 	var in io.Reader
 	var out io.Writer
 	if tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0); err == nil {
@@ -1145,7 +1148,7 @@ func promptOwnerRenewConfirmation(summary, expected string) (bool, error) {
 	} else if isTerminal(os.Stdin) && isTerminal(os.Stderr) {
 		in, out = os.Stdin, os.Stderr
 	} else {
-		return false, errors.New("standing authorization renewal requires an interactive owner terminal for explicit approval")
+		return false, errors.New("standing authorization changes require an interactive owner terminal for explicit approval")
 	}
 	if _, err := fmt.Fprint(out, summary); err != nil {
 		return false, err
@@ -1153,12 +1156,14 @@ func promptOwnerRenewConfirmation(summary, expected string) (bool, error) {
 	if _, err := fmt.Fprintf(out, "\nType %q to approve this authorization update (anything else cancels): ", expected); err != nil {
 		return false, err
 	}
-	reader := bufio.NewReader(in)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	line, err := bufio.NewReaderSize(in, 256).ReadSlice('\n')
+	if errors.Is(err, io.EOF) || errors.Is(err, bufio.ErrBufferFull) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	return strings.TrimSpace(line) == expected, nil
+	return strings.TrimRight(string(line), "\r\n") == expected, nil
 }
 
 func checkStrictPrivateDir(path string) error {
@@ -1279,6 +1284,10 @@ func checkPrivateOwnedFile(info os.FileInfo, uid uint32, wantDir bool, wantPerm 
 }
 
 func writePrivateFileAtomicWithHooks(dest string, data []byte, hooks *atomicWriteHooks, attempt int) error {
+	return installPrivateFileAtomic(dest, data, false, hooks, attempt)
+}
+
+func installPrivateFileAtomic(dest string, data []byte, createOnly bool, hooks *atomicWriteHooks, attempt int) error {
 	preErr := func(err error) error { return &atomicWriteError{Replaced: false, Err: err} }
 	postErr := func(err error) error { return &atomicWriteError{Replaced: true, Err: err} }
 
@@ -1303,6 +1312,9 @@ func writePrivateFileAtomicWithHooks(dest string, data []byte, hooks *atomicWrit
 		return preErr(err)
 	}
 	if info, err := os.Lstat(dest); err == nil {
+		if createOnly {
+			return preErr(os.ErrExist)
+		}
 		if err := checkPrivateOwnedFile(info, owner.UID, false, secretstore.FilePerm); err != nil {
 			return preErr(err)
 		}
@@ -1353,8 +1365,19 @@ func writePrivateFileAtomicWithHooks(dest string, data []byte, hooks *atomicWrit
 			return preErr(err)
 		}
 	}
-	if err := os.Rename(tmpPath, dest); err != nil {
-		return preErr(err)
+	if createOnly {
+		// The link publishes the synced file atomically and refuses any
+		// destination created since the check above.
+		if err := os.Link(tmpPath, dest); err != nil {
+			return preErr(err)
+		}
+		if err := os.Remove(tmpPath); err != nil {
+			return postErr(err)
+		}
+	} else {
+		if err := os.Rename(tmpPath, dest); err != nil {
+			return preErr(err)
+		}
 	}
 	removeTmp = false
 	if hooks != nil && hooks.afterRename != nil {

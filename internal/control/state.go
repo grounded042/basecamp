@@ -40,6 +40,7 @@ const (
 	ErrCodeJobNotFound         = "job_not_found"
 	ErrCodeReviewNotFound      = "review_not_found"
 	ErrCodeProjectPaused       = "project_paused"
+	ErrCodeProjectExists       = "project_already_registered"
 	ErrCodeProjectMustBePaused = "project_must_be_paused"
 	ErrCodeProjectHasActiveJob = "project_has_active_jobs"
 	ErrCodeProjectLimitReached = "project_limit_reached"
@@ -221,18 +222,19 @@ type Diagnostics struct {
 }
 
 type Status struct {
-	Service                string            `json:"service"`
-	StateDir               string            `json:"state_dir"`
-	AllowStanding          bool              `json:"allow_standing"`
-	SecretsDir             string            `json:"secrets_dir,omitempty"`
-	Credentials            *CredentialStatus `json:"credentials,omitempty"`
-	TartStorage            *StorageStatus    `json:"tart_storage,omitempty"`
-	Projects               int               `json:"projects"`
-	Jobs                   int               `json:"jobs"`
-	ActiveJobs             int               `json:"active_jobs"`
-	PendingReviews         int               `json:"pending_reviews"`
-	StandingReady          bool              `json:"standing_ready"`
-	StandingBlockedReasons []string          `json:"standing_blocked_reasons,omitempty"`
+	Service                 string            `json:"service"`
+	StateDir                string            `json:"state_dir"`
+	AllowStanding           bool              `json:"allow_standing"`
+	NewStandingStartsPaused bool              `json:"new_standing_starts_paused"`
+	SecretsDir              string            `json:"secrets_dir,omitempty"`
+	Credentials             *CredentialStatus `json:"credentials,omitempty"`
+	TartStorage             *StorageStatus    `json:"tart_storage,omitempty"`
+	Projects                int               `json:"projects"`
+	Jobs                    int               `json:"jobs"`
+	ActiveJobs              int               `json:"active_jobs"`
+	PendingReviews          int               `json:"pending_reviews"`
+	StandingReady           bool              `json:"standing_ready"`
+	StandingBlockedReasons  []string          `json:"standing_blocked_reasons,omitempty"`
 }
 
 type DiagnosticsProvider interface {

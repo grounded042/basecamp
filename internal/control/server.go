@@ -157,12 +157,13 @@ func (s *server) status() Status {
 		}
 	}
 	st := Status{
-		Service:        "basecamp",
-		StateDir:       s.dir,
-		Projects:       len(s.state.Projects),
-		Jobs:           len(s.state.Jobs),
-		ActiveJobs:     activeJobs,
-		PendingReviews: pending,
+		Service:                 "basecamp",
+		NewStandingStartsPaused: true,
+		StateDir:                s.dir,
+		Projects:                len(s.state.Projects),
+		Jobs:                    len(s.state.Jobs),
+		ActiveJobs:              activeJobs,
+		PendingReviews:          pending,
 	}
 	s.mu.Unlock()
 	if dp, ok := s.runner.(DiagnosticsProvider); ok {
@@ -337,7 +338,7 @@ func jobDurationSeconds(j Job) *float64 {
 	return &d
 }
 
-func (s *server) register(id string) (ProjectView, error) {
+func (s *server) register(id string, createOnly bool) (ProjectView, error) {
 	if !ValidID(id) {
 		return ProjectView{}, &APIError{
 			Status:  http.StatusBadRequest,
@@ -353,6 +354,13 @@ func (s *server) register(id string) (ProjectView, error) {
 	defer s.mu.Unlock()
 	p, exists := s.state.Projects[id]
 	if exists {
+		if createOnly {
+			return ProjectView{}, &APIError{
+				Status:  http.StatusConflict,
+				Code:    ErrCodeProjectExists,
+				Message: fmt.Sprintf("project %q is already registered", id),
+			}
+		}
 		if !p.Paused {
 			return ProjectView{}, &APIError{
 				Status:  http.StatusConflict,
@@ -377,7 +385,7 @@ func (s *server) register(id string) (ProjectView, error) {
 				Message: fmt.Sprintf("project limit reached (%d projects)", maxProjects),
 			}
 		}
-		p = Project{ID: id, Created: now()}
+		p = Project{ID: id, Created: now(), Paused: profile.Mode == "standing"}
 	}
 	p.Pin = profile.Pin
 	next := s.state

@@ -417,7 +417,36 @@ func (s *Store) Read() ([]byte, error) {
 	if err := s.VerifyDir(); err != nil {
 		return nil, err
 	}
-	path := s.Path()
+	return readFile(s.Path(), s.owner, s.opts.MaxSize)
+}
+
+// ReadSnapshot inspects one atomically replaced credential record without
+// creating a lock, cleaning temporary files, or modifying the store.
+func ReadSnapshot(dir, fileName string, maxSize int, owner OwnerID) ([]byte, error) {
+	if !validBaseName(fileName) || maxSize <= 0 {
+		return nil, ErrUnsafe
+	}
+	if _, err := ValidateStorePath(dir, owner); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckOwnerAndMode(info, owner, true, DirPerm); err != nil {
+		return nil, err
+	}
+	if err := CheckNoACLPath(dir); err != nil {
+		return nil, err
+	}
+	data, err := readFile(filepath.Join(dir, fileName), owner, maxSize)
+	if after, statErr := os.Lstat(dir); statErr != nil || !os.SameFile(info, after) {
+		return nil, ErrUnsafe
+	}
+	return data, err
+}
+
+func readFile(path string, owner OwnerID, maxSize int) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -430,7 +459,7 @@ func (s *Store) Read() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := CheckOwnerAndMode(info, s.owner, false, FilePerm); err != nil {
+	if err := CheckOwnerAndMode(info, owner, false, FilePerm); err != nil {
 		return nil, err
 	}
 	if err := CheckNoACLFD(f.Fd()); err != nil {
@@ -440,14 +469,14 @@ func (s *Store) Read() ([]byte, error) {
 	if err != nil || !os.SameFile(linfo, info) {
 		return nil, fmt.Errorf("%w: credential file changed during read", ErrUnsafe)
 	}
-	if info.Size() <= 0 || info.Size() > int64(s.opts.MaxSize) {
+	if info.Size() <= 0 || info.Size() > int64(maxSize) {
 		return nil, ErrInvalidSize
 	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(s.opts.MaxSize)+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxSize)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) == 0 || len(data) > s.opts.MaxSize {
+	if len(data) == 0 || len(data) > maxSize {
 		return nil, ErrInvalidSize
 	}
 	return data, nil

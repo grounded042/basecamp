@@ -17,6 +17,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/grounded042/basecamp/internal/secretstore"
 )
 
 const maxRecord = 64 << 10
@@ -220,6 +222,35 @@ func (c Config) ListModels(ctx context.Context) (_ []Model, err error) {
 		return nil, err
 	}
 	return models, nil
+}
+
+// CheckLocalSession checks for a connected, renewable record for this
+// registration. It does not contact the provider, check model entitlement,
+// or change any credential state.
+func (c Config) CheckLocalSession() error {
+	if !filepath.IsAbs(c.Registration) || filepath.Clean(c.Registration) != c.Registration {
+		return errors.New("expected a clean absolute SIWC registration path")
+	}
+	owner, err := secretstore.CurrentOwner()
+	if err != nil {
+		return err
+	}
+	reg, err := readRegistration(c.Registration, ownerID{uid: owner.UID, gid: owner.GID})
+	if err != nil {
+		return err
+	}
+	data, err := secretstore.ReadSnapshot(c.StoreDir, sessionFileName, maxRecord, owner)
+	if errors.Is(err, os.ErrNotExist) {
+		return ErrSessionMissing
+	}
+	if err != nil {
+		return ErrSessionInvalid
+	}
+	var rec SessionRecord
+	if json.Unmarshal(data, &rec) != nil || !usableConnectedSession(&rec, reg) {
+		return ErrSessionInvalid
+	}
+	return nil
 }
 
 func (c Config) openSession(ctx context.Context, createStore, allowCorruptRead bool) (RegistrationRecord, sessionStore, []byte, error) {
