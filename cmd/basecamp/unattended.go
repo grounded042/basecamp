@@ -34,7 +34,7 @@ type standingExecution struct {
 	now         func() time.Time
 	provisioner job.Provisioner
 	jobOpts     job.Options
-	fetchSource func(context.Context, string, string, string) error // test seam
+	fetchSource func(context.Context, string, publish.Request) (commit string, allowMirror bool, err error) // test seam
 }
 
 type standingPolicy struct {
@@ -234,26 +234,32 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 		defer os.RemoveAll(freshSource)
 	}
 	pinTarget := func(targetBranch string) error {
-		sourceDir, ref := p.Source, "refs/heads/"+targetBranch
+		sourceDir := p.Source
+		var startCommit string
 		if freshSource != "" {
 			fetch := options.fetchSource
 			if fetch == nil {
-				fetch = fetchStandingSource
+				fetch = publish.FetchSource
 			}
-			if err := fetch(ctx, freshSource, p.Repository, targetBranch); err == nil {
-				sourceDir, ref = freshSource, "FETCH_HEAD"
-			} else if p.Source != "" && ctx.Err() == nil {
+			target := d.request
+			target.TargetBranch = targetBranch
+			base, allowMirror, err := fetch(ctx, freshSource, target)
+			if err == nil {
+				sourceDir, startCommit = freshSource, base
+			} else if allowMirror && p.Source != "" && ctx.Err() == nil {
 				execution.Detail(ctx, "Source fetch", err.Error())
 				d.request.RequireCurrentBase = true
 			} else {
 				return err
 			}
 		}
-		base, err := gitinput.Command(ctx, "/usr/bin/git", sourceDir, "rev-parse", "--verify", ref+"^{commit}").Output()
-		if err != nil {
-			return fmt.Errorf("approved source has no committed %s ref", targetBranch)
+		if startCommit == "" {
+			base, err := gitinput.Command(ctx, "/usr/bin/git", sourceDir, "rev-parse", "--verify", "refs/heads/"+targetBranch+"^{commit}").Output()
+			if err != nil {
+				return fmt.Errorf("approved source has no committed %s ref", targetBranch)
+			}
+			startCommit = strings.TrimSpace(string(base))
 		}
-		startCommit := strings.TrimSpace(string(base))
 		a, err := publish.NewTaskAssignment(options.id, p.Repository, p.RepositoryID, targetBranch, startCommit)
 		if err != nil {
 			return err
@@ -400,26 +406,6 @@ func (p standingPolicy) validateSource(deployed bool) error {
 	}
 	if p.Source != "" && !filepath.IsAbs(p.Source) {
 		return errors.New("standing policy source must be an absolute trusted host path")
-	}
-	return nil
-}
-
-func fetchStandingSource(ctx context.Context, dir, repository, branch string) error {
-	// The caller validated the repository and branch against the registered
-	// grant. A fresh bare repository has no operator or repository Git config.
-	if err := gitinput.Command(ctx, "/usr/bin/git", dir, "init", "--bare", "--quiet", "--template=").Run(); err != nil {
-		return fmt.Errorf("initialize disposable source repository: %w", err)
-	}
-	cmd := gitinput.Command(ctx, "/usr/bin/git", dir, "-c", "http.followRedirects=false", "-c", "credential.helper=",
-		"-c", "fetch.fsckObjects=true",
-		"fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
-		"https://github.com/"+repository+".git", "refs/heads/"+branch)
-	cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=https")
-	stderr := execution.DiagnosticWriter(ctx, "GitHub source fetch")
-	defer stderr.Close()
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("fetch approved GitHub branch: %w", err)
 	}
 	return nil
 }

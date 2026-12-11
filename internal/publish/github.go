@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/grounded042/basecamp/internal/execution"
@@ -233,11 +234,25 @@ func (g githubAPI) verifyApp(ctx context.Context, appID, installationID int64, r
 	return nil
 }
 
-func (g githubAPI) installationToken(ctx context.Context, installationID, repositoryID int64, repository, jwt string) (string, error) {
+func (g githubAPI) installationToken(ctx context.Context, installationID, repositoryID int64, repository, jwt string, sourceRead bool) (string, RepositoryIdentity, error) {
 	input := struct {
-		Repositories []int64           `json:"repository_ids"`
-		Permissions  map[string]string `json:"permissions"`
-	}{[]int64{repositoryID}, map[string]string{"contents": "write", "pull_requests": "write"}}
+		RepositoryIDs []int64           `json:"repository_ids,omitempty"`
+		Repositories  []string          `json:"repositories,omitempty"`
+		Permissions   map[string]string `json:"permissions"`
+	}{Permissions: map[string]string{"contents": "write", "pull_requests": "write"}}
+	if sourceRead {
+		input.Permissions = map[string]string{"contents": "read"}
+	}
+	if repositoryID > 0 {
+		input.RepositoryIDs = []int64{repositoryID}
+	} else if repositoryID == 0 && sourceRead {
+		// Enrollment knows the repository name but not its ID. verifyApp has
+		// already checked the installation for this owner/repository.
+		_, name, _ := strings.Cut(repository, "/")
+		input.Repositories = []string{name}
+	} else {
+		return "", RepositoryIdentity{}, errors.New("expected a positive GitHub repository ID")
+	}
 	var grant struct {
 		Token       string            `json:"token"`
 		ExpiresAt   time.Time         `json:"expires_at"`
@@ -245,28 +260,32 @@ func (g githubAPI) installationToken(ctx context.Context, installationID, reposi
 	}
 	endpoint := fmt.Sprintf("/app/installations/%d/access_tokens", installationID)
 	if err := g.call(ctx, http.MethodPost, endpoint, jwt, 201, input, &grant); err != nil {
-		return grant.Token, err
+		return grant.Token, RepositoryIdentity{}, err
 	}
 	now := time.Now()
-	if grant.Token == "" || !minimalPermissions(grant.Permissions) ||
+	permissionsOK := minimalPermissions(grant.Permissions)
+	if sourceRead {
+		permissionsOK = len(grant.Permissions) == 2 && grant.Permissions["metadata"] == "read" && grant.Permissions["contents"] == "read"
+	}
+	if grant.Token == "" || !permissionsOK ||
 		!grant.ExpiresAt.After(now) || grant.ExpiresAt.After(now.Add(61*time.Minute)) {
-		return grant.Token, errors.New("GitHub did not return a short-lived token with the requested permissions")
+		return grant.Token, RepositoryIdentity{}, errors.New("GitHub did not return a short-lived token with the requested permissions")
 	}
 	var repositories struct {
-		Count int `json:"total_count"`
-		List  []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"full_name"`
-		} `json:"repositories"`
+		Count int                  `json:"total_count"`
+		List  []RepositoryIdentity `json:"repositories"`
 	}
 	if err := g.call(ctx, http.MethodGet, tokenReposPath, grant.Token, 200, nil, &repositories); err != nil {
-		return grant.Token, err
+		return grant.Token, RepositoryIdentity{}, err
 	}
-	if repositories.Count != 1 || len(repositories.List) != 1 || repositories.List[0].ID != repositoryID ||
-		repositories.List[0].Name != repository {
-		return grant.Token, errors.New("GitHub installation token is not scoped to exactly the reviewed repository")
+	if repositories.Count == 1 && len(repositories.List) == 1 {
+		identity := repositories.List[0]
+		if (repositoryID > 0 && identity.ID == repositoryID && identity.FullName == repository) ||
+			(repositoryID == 0 && identity.ID > 0 && repositoryPattern.MatchString(identity.FullName) && strings.EqualFold(identity.FullName, repository)) {
+			return grant.Token, identity, nil
+		}
 	}
-	return grant.Token, nil
+	return grant.Token, RepositoryIdentity{}, errors.New("GitHub installation token is not scoped to exactly the reviewed repository")
 }
 
 // RepositoryIdentity is the GitHub identity recorded in a standing grant.
@@ -276,24 +295,19 @@ type RepositoryIdentity struct {
 	DefaultBranch string `json:"default_branch"`
 }
 
-type repoMetadata struct {
-	RepositoryIdentity
-	Private *bool `json:"private"`
-}
-
-func (g githubAPI) verifyRepository(ctx context.Context, repoPath, token, repository string, repositoryID int64, publishBranch string) (repoMetadata, error) {
-	var meta repoMetadata
+func (g githubAPI) verifyRepository(ctx context.Context, repoPath, token, repository string, repositoryID int64, publishBranch string) (RepositoryIdentity, error) {
+	var meta RepositoryIdentity
 	if err := g.call(ctx, http.MethodGet, repoPath, token, http.StatusOK, nil, &meta); err != nil {
-		return repoMetadata{}, err
+		return RepositoryIdentity{}, err
 	}
 	if meta.ID != repositoryID || meta.FullName != repository {
-		return repoMetadata{}, errors.New("GitHub repository identity does not match the trusted assignment")
+		return RepositoryIdentity{}, errors.New("GitHub repository identity does not match the trusted assignment")
 	}
 	if err := ValidateBranchName(meta.DefaultBranch); err != nil {
-		return repoMetadata{}, errors.New("GitHub returned an invalid repository default branch")
+		return RepositoryIdentity{}, errors.New("GitHub returned an invalid repository default branch")
 	}
 	if publishBranch != "" && meta.DefaultBranch == publishBranch {
-		return repoMetadata{}, errors.New("refusing to publish to the repository's current default branch")
+		return RepositoryIdentity{}, errors.New("refusing to publish to the repository's current default branch")
 	}
 	return meta, nil
 }

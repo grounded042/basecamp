@@ -74,38 +74,43 @@ func TestDeployedStandingSource(t *testing.T) {
 	git(source, "init", "--quiet", "--template=", "--initial-branch=release/trunk")
 	git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
 		"commit", "--quiet", "--allow-empty", "-m", "base")
-	fetchErr := errors.New("public source unavailable")
+	fetchErr := errors.New("GitHub source unavailable")
+	authErr := errors.New("GitHub source token revocation failed")
 	stopBeforePublisher := errors.New("stop once source has been pinned")
 	for _, tc := range []struct {
-		name   string
-		mirror string
-		fail   bool
-		want   error
+		name        string
+		mirror      string
+		fetchError  error
+		allowMirror bool
+		want        error
 	}{
-		{name: "public source without a mirror", want: stopBeforePublisher},
-		{name: "fetch failure without a mirror", fail: true, want: fetchErr},
-		{name: "explicit legacy mirror can reach verification after public fetch fails", mirror: source, fail: true, want: stopBeforePublisher},
+		{name: "on-demand source without a mirror", want: stopBeforePublisher},
+		{name: "fetch failure without a mirror", fetchError: fetchErr, allowMirror: true, want: fetchErr},
+		{name: "explicit legacy mirror can reach verification after Git transport fails", mirror: source, fetchError: fetchErr, allowMirror: true, want: stopBeforePublisher},
+		{name: "explicit legacy mirror cannot bypass token cleanup", mirror: source, fetchError: authErr, want: authErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := sampleStandingPolicy(time.Now().Add(time.Hour), 2)
 			p.deployedTools, p.Source, p.TargetBranch = true, tc.mirror, "release/trunk"
 			var temporaryRepo string
-			options := standingExecution{id: "test-job", fetchSource: func(_ context.Context, dir, repo, branch string) error {
-				if repo != p.Repository || branch != p.TargetBranch {
-					t.Fatalf("fetch used an unassigned repository or branch: %s %s", repo, branch)
+			options := standingExecution{id: "test-job", fetchSource: func(_ context.Context, dir string, r publish.Request) (string, bool, error) {
+				if r.Repository != p.Repository || r.RepositoryID != p.RepositoryID || r.TargetBranch != p.TargetBranch ||
+					r.AppID != p.AppID || r.InstallationID != p.InstallationID || r.KeyDir != p.AppKeyDir {
+					t.Fatalf("fetch did not use the standing grant: %+v", r)
 				}
 				temporaryRepo = dir
-				if tc.fail {
-					return fetchErr
+				if tc.fetchError != nil {
+					return "", tc.allowMirror, tc.fetchError
 				}
 				// Populate the same ref as an HTTPS fetch without external network access.
 				git(dir, "init", "--bare", "--quiet", "--template=")
-				cmd := gitinput.Command(t.Context(), "/usr/bin/git", dir, "fetch", "--no-tags", source, "refs/heads/"+branch)
+				cmd := gitinput.Command(t.Context(), "/usr/bin/git", dir, "fetch", "--no-tags", source, "refs/heads/"+r.TargetBranch)
 				cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL=file")
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("fetch from Git fixture: %v: %s", err, out)
 				}
-				return nil
+				out, err := gitinput.Command(t.Context(), "/usr/bin/git", dir, "rev-parse", "FETCH_HEAD^{commit}").Output()
+				return strings.TrimSpace(string(out)), false, err
 			}}
 			ctx := execution.WithObserver(t.Context(), func(event execution.Event) error {
 				if event.Stage == execution.Policy && event.Outcome == execution.Passed {

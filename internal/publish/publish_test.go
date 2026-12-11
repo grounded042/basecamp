@@ -2242,7 +2242,7 @@ func TestDefaultBranchResolutionAndExplicitTargetSelection(t *testing.T) {
 			Repository: "owner/repo", RepositoryID: 7, Source: source, Base: b0,
 			AppID: 5, InstallationID: 6, KeyDir: keyDir, VerifyOnly: true, RequireCurrentBase: true,
 		}
-		if _, err := api.publish(t.Context(), git, preflight); err == nil || !strings.Contains(err.Error(), "mirror is behind") {
+		if _, err := api.publish(t.Context(), git, preflight); err == nil || !strings.Contains(err.Error(), "mirror does not match") {
 			t.Fatalf("preflight accepted an old mirror base: %v", err)
 		}
 		preflight.Base = c1
