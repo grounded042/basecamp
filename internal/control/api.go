@@ -37,12 +37,13 @@ func (s *server) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/projects", func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			ID string `json:"id"`
+			ID         string `json:"id"`
+			CreateOnly bool   `json:"create_only"`
 		}
 		if !readRequest(w, r, &input) {
 			return
 		}
-		p, err := s.register(input.ID)
+		p, err := s.register(input.ID, input.CreateOnly)
 		reply(w, p, err)
 	})
 	mux.HandleFunc("GET /v1/projects/{project}", s.projectRead(func(p Project) any { return s.view(p) }))

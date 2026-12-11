@@ -589,6 +589,9 @@ func TestStandingRenewConcurrentMutationsDuringConfirmation(t *testing.T) {
 		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil); err != nil {
+			t.Fatal(err)
+		}
 		origPol, _ := os.ReadFile(env.policyPath)
 		origProf, _ := os.ReadFile(env.profilePath)
 
@@ -700,6 +703,9 @@ func TestStandingRenewConcurrentMutationsDuringConfirmation(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil); err != nil {
 			t.Fatal(err)
 		}
 		origPol, _ := os.ReadFile(env.policyPath)
@@ -1427,6 +1433,9 @@ func TestStandingScopeAdversarialAndFailureSafety(t *testing.T) {
 		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "active-scope"}); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/active-scope/resume", nil); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/active-scope/jobs", map[string]string{"task": "running task"}); err != nil {
 			t.Fatal(err)
 		}
@@ -1508,6 +1517,9 @@ func TestStandingScopeAdversarialAndFailureSafety(t *testing.T) {
 		stop := startStandingTestDaemon(t, env)
 		defer stop()
 		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects", map[string]string{"id": "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := control.Request(t.Context(), env.stateDir, "POST", "/projects/demo/resume", nil); err != nil {
 			t.Fatal(err)
 		}
 		origPol, _ := os.ReadFile(env.policyPath)

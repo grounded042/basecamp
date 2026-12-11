@@ -71,6 +71,28 @@ This document records the first local Operator Experience vertical slice for Bas
   - **No cross-process transaction across filesystem and daemon:** Renewal holds `run.lock` on the standing directory and revalidates daemon pause/pin/job state immediately before writing files, but there is no atomic cross-process transaction spanning the pre-write daemon check, the two file renames, and `POST /projects` re-registration. If another administrative operator concurrently resumes the project or edits profiles/registration *between* the pre-write check and file replacement, renewal cannot prevent that external mutation atomically; instead, `POST /projects` re-registration fails closed (`project_must_be_paused` / `project_has_active_jobs`), and SHA-256 digest pinning causes the daemon to fail closed (`standing_policy_modified` or `profile_modified`) until reconciled. Because renewal never auto-resumes, an independent `project pause` cannot be overridden by renewal.
   - **Abrupt process termination (`SIGKILL`) or power loss:** Deterministic tests verify returned pre-rename and post-rename/dir-sync errors via failure injection, which is **not** proof of kernel/filesystem crash recovery across `SIGKILL` or power loss. If killed between `policy.json` and `profiles/<project>.json` renames, the daemon fails closed on `standing_policy_modified`; if killed between `profiles/<project>.json` rename and `POST /projects` re-registration, the daemon fails closed on `profile_modified` and leaves the project paused until reconciled with `standing inspect` and `project register`.
 
+### 5. Enroll an additional repository
+
+Run `basecamp standing enroll` directly in the dedicated service account with the private daemon running. Choose an existing registered standing project (`-from`) whose GitHub App installation, ChatGPT session, and approved tools the owner authorizes for reuse. Before enrollment, the same App installation must already cover the new repository, and the approved local Git mirror must have the current head of the target branch. The command does not install the App or change its permissions.
+
+Preview the grant with placeholder values like these:
+
+```sh
+basecamp standing enroll demo \
+  -from existing -repository owner/demo -repository-id 123456 \
+  -source /absolute/path/to/approved-mirror.git \
+  -paths docs/guide.md,docs/faq.md -attempts 2 \
+  -expires 2027-01-15T18:00:00Z -dry-run
+```
+
+Use `-branch` to select a non-default branch, `-model` to choose an approved model other than the source project's model, or `-repository-wide` instead of `-paths` to authorize repository-wide draft PR proposals. For that scope, first review the [repository owner verification guidance](github-publishing.md#owner-verification-before-repository-wide-proposals).
+
+The preview shows the verified repository name and numeric ID, the exact branch to pin, scope, model, included usage restriction, attempt allowance, expiry, and credential readiness. GitHub checks use a single-repository, memory-only installation token and confirm revocation. The SIWC check verifies a local renewable session without contacting OpenAI or rotating credentials. Model access and live eligibility are checked at job admission. Verify included allowance and that automatic credit purchases are off in ChatGPT Settings before approval.
+
+Remove `-dry-run` and type `enroll demo` at the terminal prompt to approve the displayed grant. Basecamp rechecks credentials and the selected branch, creates the private policy and profile, calculates their pins, and registers the project paused. It refuses to replace an existing project, staged profile, or ledger. Run `basecamp-ctl project inspect demo` to review the registered grant and `basecamp-ctl project resume demo` when ready. `basecamp-ctl` and the routine API cannot create or change authorization files.
+
+If registration is interrupted after the files are saved, inspect the grant with `basecamp standing inspect demo` and the registry with `basecamp-ctl project inspect demo`. If the pinned grant is intact and the project is absent, use `basecamp-ctl project register demo` against the updated daemon to finish paused registration. If only the policy directory exists under `<state>/standing/<repository-id>`, inspect it before retrying; enrollment refuses to overwrite it.
+
 ## Proposed design (not implemented or activated — requires explicit owner approval)
 
 ### Eliminating `sudo` for routine local operation
@@ -85,7 +107,7 @@ This document records the first local Operator Experience vertical slice for Bas
 
 - Standing proposal scope transitions (`paths` ↔ `repository`) are now handled by the local administrative command `basecamp standing scope` (requiring explicit interactive owner confirmation and leaving registered projects paused). Changing other standing policy fields (such as `target_branch`, `subscription.model`, or optional execution limits) or renewing/changing grants from Outpost remains deferred to a future owner-approved slice.
 
-## Workstream coordination (Reliable Operation)
+## Original workstream coordination (Reliable Operation)
 
 At branch creation (reference commit `e3660d381d075b637b3b98cbff13ab109d909652`), `gh pr list --state open` reported zero open pull requests in `grounded042/basecamp`.
 

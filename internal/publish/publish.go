@@ -68,6 +68,13 @@ func ResolveDefaultBranch(ctx context.Context, r Request) (string, error) {
 	return newGitHubAPI().resolveDefaultBranch(ctx, r)
 }
 
+// VerifyEnrollmentTarget checks App access, repository identity and the target
+// branch using the existing scoped token lifecycle. It does not publish.
+// If the owner omitted a branch, it returns the verified default branch.
+func VerifyEnrollmentTarget(ctx context.Context, r Request) (string, error) {
+	return newGitHubAPI().verifyEnrollmentTarget(ctx, "/usr/bin/git", r)
+}
+
 // ValidateTarget rejects an incomplete publishing target before worker admission.
 func ValidateTarget(r Request) error {
 	if !repositoryPattern.MatchString(r.Repository) ||
@@ -266,48 +273,26 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 }
 
 func (g githubAPI) resolveDefaultBranch(ctx context.Context, r Request) (_ string, err error) {
+	if r.TaskRecordPath != "" || r.TargetBranch != "" || r.Source != "" || r.Base != "" || r.JobID != "" ||
+		r.PatchFile != "" || r.PatchSHA256 != "" || r.VerifyOnly || r.ReconcileOnly {
+		return "", errors.New("default branch resolution accepts only repository, App, installation, and key store arguments")
+	}
+	return g.withVerifiedTarget(ctx, r, nil)
+}
+
+func (g githubAPI) withVerifiedTarget(ctx context.Context, r Request, check func(repo, token, branch string) error) (_ string, err error) {
 	if err := ValidateTarget(r); err != nil {
 		return "", err
 	}
 	if !filepath.IsAbs(r.KeyDir) {
 		return "", errors.New("select an absolute GitHub App key store directory with -app-key-dir")
 	}
-	if r.TaskRecordPath != "" || r.TargetBranch != "" || r.Source != "" || r.Base != "" || r.JobID != "" ||
-		r.PatchFile != "" || r.PatchSHA256 != "" || r.VerifyOnly || r.ReconcileOnly {
-		return "", errors.New("default branch resolution accepts only repository, App, installation, and key store arguments")
-	}
 	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID)
 	if revokeToken != nil {
 		defer func() { err = errors.Join(err, revokeToken()) }()
 	}
 	if err != nil {
 		return "", err
-	}
-	var meta repoMetadata
-	if err := githubCheck(ctx, execution.AppScope, execution.ScopeFailed, func() error {
-		var err error
-		meta, err = g.verifyRepository(ctx, "/repos/"+r.Repository, token, r.Repository, r.RepositoryID, "")
-		return err
-	}); err != nil {
-		return "", err
-	}
-	return meta.DefaultBranch, nil
-}
-
-func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Result, err error) {
-	if err := ValidateTarget(r); err != nil {
-		return Result{}, err
-	}
-	if r.TaskRecordPath != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "" ||
-		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1")) {
-		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no task record, job, or patch")
-	}
-	token, revokeToken, err := g.authenticate(ctx, r, r.Repository, r.RepositoryID)
-	if revokeToken != nil {
-		defer func() { err = errors.Join(err, revokeToken()) }()
-	}
-	if err != nil {
-		return Result{}, err
 	}
 	repo := "/repos/" + r.Repository
 	var meta repoMetadata
@@ -316,32 +301,69 @@ func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (_ Res
 		meta, err = g.verifyRepository(ctx, repo, token, r.Repository, r.RepositoryID, "")
 		return err
 	}); err != nil {
-		return Result{}, err
+		return "", err
 	}
-	targetBranch := r.TargetBranch
-	if targetBranch == "" {
-		targetBranch = meta.DefaultBranch
+	branch := r.TargetBranch
+	if branch == "" {
+		branch = meta.DefaultBranch
 	}
-	if r.Base != "" {
-		if err := githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
-			out, err := gitinput.Command(ctx, git, r.Source, "rev-parse", "--verify", r.Base+"^{tree}").Output()
-			baseTree := strings.TrimSpace(string(out))
-			if err != nil || gitinput.ObjectFormat(baseTree) != "sha1" {
-				return errors.New("pinned local base tree is unavailable")
-			}
-			head, err := g.targetBranchHead(ctx, repo, token, targetBranch)
+	if check != nil {
+		if err := check(repo, token, branch); err != nil {
+			return "", err
+		}
+	}
+	return branch, nil
+}
+
+func (g githubAPI) verifyEnrollmentTarget(ctx context.Context, git string, r Request) (string, error) {
+	if !filepath.IsAbs(r.Source) || filepath.Clean(r.Source) != r.Source {
+		return "", errors.New("enrollment requires an absolute path to the approved local mirror")
+	}
+	return g.withVerifiedTarget(ctx, r, func(repo, token, branch string) error {
+		local, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		head, err := g.targetBranchHead(ctx, repo, token, branch)
+		if err != nil {
+			return err
+		}
+		out, err := gitinput.Command(local, git, r.Source, "rev-parse", "--verify", "refs/heads/"+branch+"^{commit}").Output()
+		if err != nil || strings.TrimSpace(string(out)) != head {
+			return errors.New("approved local mirror must contain the current GitHub target branch head")
+		}
+		return g.verifyLocalBase(local, git, r.Source, head, repo, token)
+	})
+}
+
+func (g githubAPI) verifyOnly(ctx context.Context, git string, r Request) (Result, error) {
+	if r.TaskRecordPath != "" || r.JobID != "" || r.PatchFile != "" || r.PatchSHA256 != "" ||
+		((r.Source != "" || r.Base != "") && (!filepath.IsAbs(r.Source) || gitinput.ObjectFormat(r.Base) != "sha1")) {
+		return Result{}, errors.New("App verification accepts an optional absolute source and pinned base, with no task record, job, or patch")
+	}
+	_, err := g.withVerifiedTarget(ctx, r, func(repo, token, branch string) error {
+		if r.Base == "" {
+			return nil
+		}
+		return githubCheck(ctx, execution.Base, execution.BaseFailed, func() error {
+			head, err := g.targetBranchHead(ctx, repo, token, branch)
 			if err != nil {
 				return err
 			}
 			if r.RequireCurrentBase && head != r.Base {
 				return errors.New("approved local mirror is behind the GitHub target branch and the public fetch did not succeed")
 			}
-			return g.verifyCommit(ctx, repo, token, r.Base, baseTree, "")
-		}); err != nil {
-			return Result{}, err
-		}
+			return g.verifyLocalBase(ctx, git, r.Source, r.Base, repo, token)
+		})
+	})
+	return Result{}, err
+}
+
+func (g githubAPI) verifyLocalBase(ctx context.Context, git, source, base, repo, token string) error {
+	out, err := gitinput.Command(ctx, git, source, "rev-parse", "--verify", base+"^{tree}").Output()
+	baseTree := strings.TrimSpace(string(out))
+	if err != nil || gitinput.ObjectFormat(baseTree) != "sha1" {
+		return errors.New("pinned local base tree is unavailable")
 	}
-	return Result{}, nil
+	return g.verifyCommit(ctx, repo, token, base, baseTree, "")
 }
 
 func (g githubAPI) authenticate(ctx context.Context, r Request, repository string, repositoryID int64) (string, func() error, error) {

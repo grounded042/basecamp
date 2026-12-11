@@ -123,6 +123,7 @@ func TestFailedJobDiagnosticsSurviveRestart(t *testing.T) {
 	stop := startControl(t, dir, runner)
 	defer func() { stop() }()
 	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
 	path := "/projects/demo/jobs"
 	j := request[Job](t, dir, "POST", path, map[string]string{"task": "exercise stderr"})
 	waitStatus(t, dir, path+"/"+j.ID, Failed)
@@ -619,10 +620,12 @@ func TestSubmitStructuredAuthorizationErrors(t *testing.T) {
 
 	// Register project even while expired+exhausted (registration pins the valid profile).
 	reg := request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
-	if len(reg.BlockedReasons) != 2 || reg.BlockedReasons[0] != ReasonStandingAuthorizationExpired ||
-		reg.BlockedReasons[1] != ReasonStandingAllowanceExhausted || reg.Hint == "" {
+	if !reg.Paused || !slices.Equal(reg.BlockedReasons, []string{
+		ReasonProjectPaused, ReasonStandingAuthorizationExpired, ReasonStandingAllowanceExhausted,
+	}) || reg.Hint == "" {
 		t.Fatalf("expected structured blocked reasons and hint on inspect/register, got %+v", reg)
 	}
+	request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
 
 	// Submitting to an expired AND exhausted project returns specific structured error.
 	_, err := Request(t.Context(), dir, "POST", "/projects/demo/jobs", map[string]string{"task": "Update docs"})
@@ -793,6 +796,7 @@ func TestInferenceAnalyticsRetentionAcrossFailureCancelAndRestart(t *testing.T) 
 
 	stop := startControl(t, dir, runner)
 	request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+	request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
 
 	// 1. Successful job persists full analytics and duration.
 	j1 := request[Job](t, dir, "POST", "/projects/demo/jobs", map[string]string{"task": "complete task"})

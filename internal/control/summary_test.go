@@ -35,6 +35,7 @@ func TestAgentSummarySurvivesRestart(t *testing.T) {
 			stop := startControl(t, dir, runner)
 			defer func() { stop() }()
 			request[ProjectView](t, dir, "POST", "/projects", map[string]string{"id": "demo"})
+			request[ProjectView](t, dir, "POST", "/projects/demo/resume", nil)
 			const jobs = "/projects/demo/jobs"
 			j := request[Job](t, dir, "POST", jobs, map[string]string{"task": "exercise summary"})
 			path := jobs + "/" + j.ID
