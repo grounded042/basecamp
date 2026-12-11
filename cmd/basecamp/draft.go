@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -168,7 +169,7 @@ func (d draftOptions) verifyPublisher() error {
 	return nil
 }
 
-func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, generate func(io.Writer) error) error {
+func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWriter, generate func(context.Context, io.Writer) error) error {
 	return d.publishPatch(ctx, generate, func(req publish.Request) error {
 		a := d.assignment
 		if err := publish.ValidateTaskAssignment(a); err != nil {
@@ -185,7 +186,7 @@ func (d draftOptions) reviewAndPublish(ctx context.Context, terminal io.ReadWrit
 	})
 }
 
-func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer) error, authorize func(publish.Request) error) (err error) {
+func (d draftOptions) publishPatch(ctx context.Context, generate func(context.Context, io.Writer) error, authorize func(publish.Request) error) (err error) {
 	dir, err := os.MkdirTemp("", "basecamp-draft-")
 	if err != nil {
 		return execution.Finish(ctx, execution.Patch, execution.PatchRejected, err)
@@ -196,7 +197,9 @@ func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer)
 	req := d.request
 	req.PatchFile = filepath.Join(dir, "result.patch")
 	hash := sha256.New()
-	if err := generatePatch(req.PatchFile, hash, generate); err != nil {
+	var summary atomic.Pointer[string]
+	jobCtx := execution.WithAgentSummary(ctx, func(text string) { summary.Store(&text) })
+	if err := generatePatch(req.PatchFile, hash, func(out io.Writer) error { return generate(jobCtx, out) }); err != nil {
 		return err
 	}
 	req.PatchSHA256 = hex.EncodeToString(hash.Sum(nil))
@@ -205,6 +208,11 @@ func (d draftOptions) publishPatch(ctx context.Context, generate func(io.Writer)
 	}
 	if err := execution.Finish(ctx, execution.Patch, execution.PatchRejected, authorize(req)); err != nil {
 		return err
+	}
+	if text := summary.Load(); text != nil {
+		if err := publish.StageDraftMetadata(req.PatchFile, *text); err != nil {
+			execution.Detail(ctx, "Publisher", "Draft metadata could not be staged.")
+		}
 	}
 	return d.runPublisher(ctx, req, false)
 }

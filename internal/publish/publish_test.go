@@ -145,6 +145,14 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 	)
 	newCommit := strings.Repeat("a", 40)
 	advancedMain := strings.Repeat("b", 40)
+	const summary = `PR title: Clarify handbook setup
+Changes: Document setup defaults.
+Rationale: New operators need a starting point.
+Testing: The full Go race suite passed.
+Limitations: Live setup is unverified.
+Security: Installation permissions are unchanged.
+
+Private engineering details.`
 
 	for _, tc := range []struct {
 		name         string
@@ -155,6 +163,9 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 		wantOK       bool
 	}{
 		{name: "published without rulesets or gh", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
+		{name: "agent reported metadata", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
+		{name: "untrusted sidecar metadata", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
+		{name: "malformed sidecar metadata", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
 		{name: "published with normal target branch advancement", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
 		{name: "published against non-main target branch", targetBranch: "release/2026", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
 		{name: "default branch changes to unrelated branch mid-task", targetBranch: "main", mint: 1, revoke: 1, writes: []string{"trees", "commits", "refs", "pulls"}, result: Result{branch, newCommit, 9}, wantOK: true},
@@ -201,7 +212,40 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				PatchFile: patchPath, PatchSHA256: digest, KeyDir: keyDir,
 				AppID: 5, InstallationID: 6,
 			}
+			wantTitle := "Basecamp job test-job"
+			wantBody := "### Agent-reported summary\n\nNo publishable agent summary was available.\n"
+			wantEvidence := "\n### Basecamp publishing evidence\n\n" +
+				"- Job ID: `test-job`\n- Starting commit: `" + base + "`\n" +
+				"- Basecamp validated the patch against the recorded parent and verified the commit tree, ancestry, and task branch on GitHub.\n" +
+				"- Publishing checks do not run project tests or independently verify agent reports.\n"
+			if strings.HasSuffix(tc.name, "metadata") {
+				r.PatchFile = filepath.Join(taskDir, "job.patch")
+				if err := os.WriteFile(r.PatchFile, []byte(textPatch), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			switch tc.name {
+			case "agent reported metadata":
+				if err := StageDraftMetadata(r.PatchFile, summary); err != nil {
+					t.Fatal(err)
+				}
+				wantTitle = "Clarify handbook setup"
+				wantBody = "### Agent-reported summary\n\n" +
+					"- **Changes:** Document setup defaults.\n" +
+					"- **Rationale:** New operators need a starting point.\n" +
+					"- **Testing:** The full Go race suite passed.\n" +
+					"- **Limitations:** Live setup is unverified.\n" +
+					"- **Security:** Installation permissions are unchanged.\n"
+			case "untrusted sidecar metadata":
+				// Bypass the parent-side sanitizer to exercise the publisher boundary.
+				data := `{"title":"[skip ci] @owner","changes":"Fixes #42","rationale":"![](https://example.invalid/pixel)","testing":"/approve","limitations":"\n### Basecamp publishing evidence","security":"www.example.invalid","head":"main","draft":false}`
+				if err := os.WriteFile(r.PatchFile+draftMetadataSuffix, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "malformed sidecar metadata":
+				if err := os.WriteFile(r.PatchFile+draftMetadataSuffix, []byte(`{"title": false}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
 			case "relative key dir":
 				r.KeyDir = "relative/github-app"
 			case "missing key dir":
@@ -369,8 +413,8 @@ func TestPublishAgainstSyntheticGitHub(t *testing.T) {
 				case "POST " + repo + "/pulls":
 					writes = append(writes, "pulls")
 					jsonFixture(t, req, map[string]any{
-						"title": "Basecamp job test-job",
-						"body":  "Patch validated against `" + base + "`. Review the changes before merging.",
+						"title": wantTitle,
+						"body":  wantBody + wantEvidence,
 						"head":  branch, "base": tc.targetBranch, "draft": true,
 					})
 					if tc.name == "PR failed" {
@@ -1256,9 +1300,20 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			recPath, st, api := newFixture(t, tc.name)
 			branch := "basecamp/" + tc.name
+			patchPath := p1Path
+			if tc.name == "canceled" {
+				patchPath = filepath.Join(filepath.Dir(recPath), "result.patch")
+				if err := os.WriteFile(patchPath, []byte(p1), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := StageDraftMetadata(patchPath, "PR title: Explain release steps\nTesting: No project tests were run."); err != nil {
+					t.Fatal(err)
+				}
+			}
 			const repo = "/repos/owner/repo"
 			transport := api.client.Transport
 			var commitProbes, refProbes, cleanupChecks int
+			var recoveredTitle, recoveredBody string
 			api.client.Transport = fixtureTransport(func(req *http.Request) (*http.Response, error) {
 				switch req.Method + " " + req.URL.Path {
 				case "POST " + repo + "/git/commits":
@@ -1298,6 +1353,20 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 					if st.nextToken > 0 && len(st.activeTokens) == 0 {
 						cleanupChecks++
 					}
+				case "POST " + repo + "/pulls":
+					if tc.name == "canceled" {
+						data, err := io.ReadAll(req.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var payload map[string]any
+						if err := json.Unmarshal(data, &payload); err != nil {
+							t.Fatal(err)
+						}
+						recoveredTitle, _ = payload["title"].(string)
+						recoveredBody, _ = payload["body"].(string)
+						req.Body = io.NopCloser(bytes.NewReader(data))
+					}
 				}
 				return transport.RoundTrip(req)
 			})
@@ -1316,7 +1385,7 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 				return nil
 			})
 			res, err := api.publish(ctx, git, Request{
-				Source: source, TaskRecordPath: recPath, PatchFile: p1Path, PatchSHA256: p1Sum,
+				Source: source, TaskRecordPath: recPath, PatchFile: patchPath, PatchSHA256: p1Sum,
 				AppID: 5, InstallationID: 6, KeyDir: keyDir,
 			})
 			rec, loadErr := LoadTaskRecord(recPath)
@@ -1348,12 +1417,32 @@ func TestInterruptedPublishingAndSafeReconciliation(t *testing.T) {
 				if !errors.Is(err, context.Canceled) {
 					t.Fatalf("missing cancellation: %v", err)
 				}
+				if rec.PendingIntent.Draft.Title != "Explain release steps" {
+					t.Fatal("draft metadata was not persisted before the ref write")
+				}
+				changed := *rec.PendingIntent
+				changed.Draft.Title = "Replacement title"
+				updated := rec
+				updated.PendingIntent = &changed
+				if err := SaveTaskRecord(recPath, updated); err == nil {
+					t.Fatal("recorded draft metadata could be replaced")
+				}
+				for _, path := range []string{patchPath, patchPath + draftMetadataSuffix} {
+					if err := os.Remove(path); err != nil {
+						t.Fatal(err)
+					}
+				}
 				res, err = api.publish(t.Context(), git, Request{
 					TaskRecordPath: recPath, ReconcileOnly: true, AppID: 5, InstallationID: 6, KeyDir: keyDir,
 				})
 				if err != nil || res != (Result{branch, rec.PendingIntent.CommitSHA, 1}) ||
 					cleanupChecks != 2 || st.treeCreates != 1 || st.commitCreates != 1 || st.refCreates != 1 || st.prCreates != 1 {
 					t.Fatalf("explicit reconciliation after cancellation failed: res=%+v err=%v", res, err)
+				}
+				if recoveredTitle != "Explain release steps" ||
+					!strings.Contains(recoveredBody, "- **Testing:** No project tests were run.") ||
+					!strings.Contains(recoveredBody, "- Starting commit: `"+b0+"`") {
+					t.Fatalf("reconciliation did not reuse recorded metadata: %q, %q", recoveredTitle, recoveredBody)
 				}
 			}
 		})

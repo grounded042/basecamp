@@ -254,6 +254,9 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		PatchSHA256:  r.PatchSHA256,
 		UpdateRef:    isUpdate,
 	}
+	if !isUpdate {
+		rec.PendingIntent.Draft = readDraftMetadata(r.PatchFile)
+	}
 	if _, err := marshalTaskRecord(rec.withConfirmedRef()); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
 	}
@@ -567,7 +570,7 @@ func (g githubAPI) finalizeDraftPR(
 			return publicationError{execution.PublishConflict, errors.New("existing draft pull request does not match trusted task state")}
 		})
 	case prNumber == 0:
-		prNumber, err = g.createDraftPR(ctx, repo, token, a, commit)
+		prNumber, err = g.createDraftPR(ctx, repo, token, a, intent)
 		if canReconcileMutation(ctx, err) {
 			mutationErr := err
 			execution.Detail(ctx, "Reconciling GitHub draft creation", mutationErr.Error())
@@ -591,10 +594,11 @@ func (g githubAPI) finalizeDraftPR(
 	return result, execution.Record(ctx, execution.Event{Stage: execution.Draft, Outcome: execution.Passed, PullRequest: prNumber})
 }
 
-func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a TaskAssignment, commit string) (int64, error) {
+func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a TaskAssignment, intent PublishIntent) (int64, error) {
+	title, description := intent.Draft.render(a)
 	body := map[string]any{
-		"title": "Basecamp job " + a.TaskID,
-		"body":  "Patch validated against `" + a.StartCommit + "`. Review the changes before merging.",
+		"title": title,
+		"body":  description,
 		"head":  a.PublishBranch,
 		"base":  a.TargetBranch,
 		"draft": true,
@@ -603,7 +607,7 @@ func (g githubAPI) createDraftPR(ctx context.Context, repo, token string, a Task
 	if err := g.call(ctx, http.MethodPost, repo+"/pulls", token, http.StatusCreated, body, &pr); err != nil {
 		return 0, publicationError{execution.DraftWriteFailed, err}
 	}
-	if !pr.matchesDraft(a, commit, 0) {
+	if !pr.matchesDraft(a, intent.CommitSHA, 0) {
 		return 0, publicationError{execution.PublishConflict, errors.New("GitHub POST /pulls acknowledged an unexpected draft pull request")}
 	}
 	return pr.Number, nil

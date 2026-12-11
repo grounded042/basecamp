@@ -175,15 +175,19 @@ func run(ctx context.Context, args []string) error {
 		}
 		defer terminal.Close()
 	}
-	generate := func(w io.Writer) error {
+	generate := func(ctx context.Context, w io.Writer) error {
+		prompt := *task
+		if draft != nil && *agentName != "mock" {
+			prompt += publish.DraftSummaryInstructions
+		}
 		_, err := job.RunWithOptions(ctx, tart.Provisioner{Tart: tartBin, Image: disk, SHA256: *digest}, agent,
-			job.Request{Source: source, Task: *task}, job.Options{TaskTimeout: *timeout, Output: w})
+			job.Request{Source: source, Task: prompt}, job.Options{TaskTimeout: *timeout, Output: w})
 		return err
 	}
 	if draft != nil {
 		return draft.reviewAndPublish(ctx, terminal, generate)
 	}
-	if err := generatePatch(out, io.Discard, generate); err != nil {
+	if err := generatePatch(out, io.Discard, func(w io.Writer) error { return generate(ctx, w) }); err != nil {
 		return err
 	}
 	fmt.Printf("Worker destroyed. Unapplied patch written to %q.\n", out)

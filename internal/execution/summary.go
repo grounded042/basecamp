@@ -7,9 +7,15 @@ import (
 
 type agentSummaryKey struct{}
 
-// WithAgentSummary installs a sink for the agent's final response, separate
+// WithAgentSummary adds a sink for the agent's final response, separate
 // from the observers of trusted execution evidence and live progress.
 func WithAgentSummary(ctx context.Context, report func(string)) context.Context {
+	if previous, ok := ctx.Value(agentSummaryKey{}).(func(string)); ok && previous != nil && report != nil {
+		return context.WithValue(ctx, agentSummaryKey{}, func(text string) {
+			previous(text)
+			report(text)
+		})
+	}
 	return context.WithValue(ctx, agentSummaryKey{}, report)
 }
 

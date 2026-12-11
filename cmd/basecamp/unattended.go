@@ -364,9 +364,9 @@ func (p standingPolicy) executeJob(ctx context.Context, dir, task string,
 	if provisioner == nil {
 		provisioner = tart.Provisioner{Tart: p.Tart, Image: p.Image, SHA256: p.ImageSHA256, DeploymentImage: p.deployedTools}
 	}
-	return d.publishPatch(ctx, func(out io.Writer) error {
+	return d.publishPatch(ctx, func(ctx context.Context, out io.Writer) error {
 		runOpts.Output = out
-		_, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task}, runOpts)
+		_, err := job.RunWithOptions(ctx, provisioner, agent, job.Request{Source: source, Task: task + publish.DraftSummaryInstructions}, runOpts)
 		return err
 	}, func(r publish.Request) error {
 		patch, err := publish.OpenPatch(r.PatchFile)

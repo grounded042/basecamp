@@ -41,6 +41,7 @@ func TestDraftPatchApproval(t *testing.T) {
 			t.Setenv("GH_TOKEN", "synthetic-github-token")
 			log := filepath.Join(tmp, "publisher-args")
 			received := filepath.Join(tmp, "publisher-patch")
+			metadata := filepath.Join(tmp, "publisher-metadata")
 			bin := filepath.Join(tmp, "publisher")
 			script := fmt.Sprintf(`#!/bin/sh
 set -eu
@@ -49,11 +50,12 @@ printf '%%s\n' "$@" > %q
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -patch ]; then
     /bin/cat "$2" > %q
+    /bin/cat "$2.pr.json" > %q
     exit 0
   fi
   shift
 done
-exit 1`, log, received)
+exit 1`, log, received, metadata)
 			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -79,12 +81,22 @@ exit 1`, log, received)
 				io.Reader
 				io.Writer
 			}{strings.NewReader(tc.reply), &prompt}
-			err = draft.reviewAndPublish(context.Background(), terminal, func(w io.Writer) error { _, err := w.Write(patch); return err })
+			summary := "PR title: Clarify release notes\nChanges: Explain the new defaults.\n\n" + strings.Repeat("Full engineering details.\n", 100)
+			var retained string
+			ctx := execution.WithAgentSummary(t.Context(), func(text string) { retained = text })
+			err = draft.reviewAndPublish(ctx, terminal, func(ctx context.Context, w io.Writer) error {
+				execution.ReportAgentSummary(ctx, summary)
+				_, err := w.Write(patch)
+				return err
+			})
 			if (err == nil) != tc.approved {
 				t.Fatalf("review and publish: %v", err)
 			}
 			if got := prompt.String(); !strings.Contains(got, base) || !strings.Contains(got, digest) {
 				t.Fatalf("prompt omitted the pinned base or patch digest: %q", got)
+			}
+			if retained != summary {
+				t.Fatal("draft collection changed the full retained summary")
 			}
 			paths, err := filepath.Glob(filepath.Join(tmp, "basecamp-draft-*"))
 			if err != nil || len(paths) != 0 {
@@ -102,6 +114,12 @@ exit 1`, log, received)
 			}
 			if got, err := os.ReadFile(received); err != nil || !bytes.Equal(got, patch) {
 				t.Fatalf("publisher did not receive the exact worker bytes: %v", err)
+			}
+			if got, err := os.ReadFile(metadata); err != nil || string(got) != `{"title":"Clarify release notes","changes":"Explain the new defaults."}` {
+				t.Fatalf("publisher did not receive the separate metadata: %q, %v", got, err)
+			}
+			if bytes.Contains(args, []byte("Clarify release notes")) {
+				t.Fatal("agent text was exposed in publisher arguments")
 			}
 			pairs := []string{
 				"publish\n-confirm-publish\n",
@@ -146,7 +164,7 @@ func TestStandingPatchRejectionRecordsCleanupBeforePublisher(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	draft := draftOptions{structured: true}
 	patch := []byte("synthetic invalid patch")
-	err := draft.publishPatch(ctx, func(w io.Writer) error { _, err := w.Write(patch); return err }, func(r publish.Request) error {
+	err := draft.publishPatch(ctx, func(_ context.Context, w io.Writer) error { _, err := w.Write(patch); return err }, func(r publish.Request) error {
 		return publish.ValidateStandingPatch(ctx, r, bytes.NewReader(patch), []string{"docs/control.md"})
 	})
 	if err == nil || len(events) != 3 || events[1].Stage != execution.Patch ||
