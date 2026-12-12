@@ -55,6 +55,8 @@ For ChatGPT subscription inference, use the [supervised sign-in procedure](codex
 
 For a new standing draft, the same Codex turn proposes a title and writes the description in Markdown. Basecamp redacts credentials, neutralizes active mentions and issue closing keywords, and converts Markdown images to links. Trusted patch evidence precedes the separately labeled agent report. The selected title and report are saved with the publishing intent so reconciliation can reuse them; missing text or text that does not fit GitHub or the existing intent record falls back to Basecamp's title or patch evidence. The full redacted response remains available in `job inspect`. PR text never selects the repository, branches, commit, or draft status. When Basecamp adds commits to an existing draft, it keeps the current PR text.
 
+Each new commit uses the first-line `PR title:` from the current engineering turn as its subject, including revisions to an existing draft. The report body stays out of the commit message. If the title is missing, exceeds the PR title limit, or contains a GitHub Actions skip directive, the subject remains `chore(basecamp): publish approved job <task-id>`. GitHub attributes the commit to the authenticated App bot, and Basecamp writes the `Basecamp-Repository` and `Basecamp-Job` trailers from the trusted task assignment. Reconciliation still verifies and uses the recorded commit SHA.
+
 ## Repository owner guidance
 
 Repository governance belongs to the repository owner. Basecamp operates cleanly on repositories with or without branch protections or rulesets, and repository owners should configure GitHub-side protections appropriate to each repository's risk profile:
