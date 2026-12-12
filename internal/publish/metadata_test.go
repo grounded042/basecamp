@@ -18,7 +18,8 @@ func TestDraftMetadataPreservesMarkdown(t *testing.T) {
 	// A long report still fits both the serialized record and GitHub's body.
 	body := realisticPRBody + strings.Repeat("Additional test output from the replay.\n", 1200)
 	rec := TaskRecord{PendingIntent: &PublishIntent{}}
-	setDraftMetadata(&rec, "PR title: "+title+"\n\n"+body)
+	parsedTitle, report := splitAgentSummary("PR title: " + title + "\n\n" + body)
+	setDraftMetadata(&rec, parsedTitle, report)
 	if got := rec.PendingIntent.Metadata; got.Title != title || got.Body != body {
 		t.Fatalf("generated title or Markdown changed; title = %q, body bytes = %d, want %d", got.Title, len(got.Body), len(body))
 	}
@@ -40,7 +41,8 @@ func TestDraftMetadataNeutralizesActionsInPlace(t *testing.T) {
 		`&lt;PICTURE>&lt;source srcset="https://example.test/light.png">&lt;img src='https://example.test/dark.png'></PICTURE>` +
 		"\n\n" + realisticPRBody
 	rec := TaskRecord{PendingIntent: &PublishIntent{}}
-	setDraftMetadata(&rec, "PR title: Explain @maintainer's report\n\n"+body)
+	title, report := splitAgentSummary("PR title: Explain @maintainer's report\n\n" + body)
+	setDraftMetadata(&rec, title, report)
 	got := rec.PendingIntent.Metadata
 	if got.Title != "Explain @\u200bmaintainer's report" || got.Body != want {
 		t.Fatalf("unexpected title or Markdown: %q\n%s", got.Title, got.Body)
@@ -62,9 +64,39 @@ func TestDraftMetadataFallsBackAtRealLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := TaskRecord{Assignment: a, PendingIntent: &PublishIntent{}}
-			setDraftMetadata(&rec, tc.summary)
+			title, body := splitAgentSummary(tc.summary)
+			setDraftMetadata(&rec, title, body)
 			if got := rec.PendingIntent.Metadata; got.title(a) != tc.title || got.body(a) != tc.body {
 				t.Fatalf("unexpected fallback: title = %q, body bytes = %d", got.title(a), len(got.body(a)))
+			}
+		})
+	}
+}
+
+func TestCommitSubjectUsesSafeEngineeringTitleOrFallback(t *testing.T) {
+	a := TaskAssignment{TaskID: "test"}
+	const fallback = "chore(basecamp): publish approved job test"
+	const title = "Fix `refs/heads` updates: réessayer on HTTP 409 (CI skip handling)"
+	for _, tc := range []struct {
+		name, summary, want string
+	}{
+		{"engineering language", "PR title: " + title + "\n\n[skip ci]", title},
+		{"missing report", "", fallback},
+		{"missing title", "Describe the fix\nPR title: Later in the report", fallback},
+		{"empty title", "PR title: \t\n\nDescribe the fix", fallback},
+		{"overlong title", "PR title: " + strings.Repeat("é", githubTitleChars+1), fallback},
+		{"skip ci", "PR title: Fix 409 [skip ci]", fallback},
+		{"ci skip", "PR title: Fix 409 [CI Skip]", fallback},
+		{"no ci", "PR title: Fix 409 [no ci]", fallback},
+		{"skip actions", "PR title: Fix 409 [skip actions]", fallback},
+		{"actions skip", "PR title: Fix 409 [actions skip]", fallback},
+		{"skip checks trailer", "PR title: Fix 409; skip-checks:true", fallback},
+		{"skip checks trailer with whitespace", "PR title: Skip-Checks:\tTRUE", fallback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			title, _ := splitAgentSummary(tc.summary)
+			if got := commitSubject(a, title); got != tc.want {
+				t.Fatalf("commit subject = %q, want %q", got, tc.want)
 			}
 		})
 	}

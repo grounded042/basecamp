@@ -266,10 +266,11 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		}
 	}
 
+	title, report := splitAgentSummary(execution.RedactAgentText(ctx, r.AgentSummary, token))
 	var commit string
 	if err := githubCheck(ctx, execution.Commit, execution.CommitFailed, func() error {
 		var err error
-		commit, err = g.createCommit(ctx, repo, token, a, parentCommit, prepared)
+		commit, err = g.createCommit(ctx, repo, token, a, parentCommit, prepared, title)
 		if err != nil {
 			return err
 		}
@@ -291,7 +292,7 @@ func (g githubAPI) publish(ctx context.Context, git string, r Request) (_ Result
 		UpdateRef:    isUpdate,
 	}
 	if !isUpdate && r.AgentSummary != "" {
-		setDraftMetadata(&rec, execution.RedactAgentText(ctx, r.AgentSummary, token))
+		setDraftMetadata(&rec, title, report)
 	}
 	if _, err := marshalTaskRecord(rec.withConfirmedRef()); err != nil {
 		return Result{}, githubFinish(ctx, execution.Branch, execution.BranchFailed, err)
@@ -937,7 +938,7 @@ func (g githubAPI) checkRemoteBranchPrecondition(ctx context.Context, repo, toke
 	return nil
 }
 
-func (g githubAPI) createCommit(ctx context.Context, repo, token string, a TaskAssignment, parent string, p preparedPatch) (string, error) {
+func (g githubAPI) createCommit(ctx context.Context, repo, token string, a TaskAssignment, parent string, p preparedPatch, title string) (string, error) {
 	var tree treeAck
 	if err := g.call(ctx, http.MethodPost, repo+"/git/trees", token, http.StatusCreated,
 		p.tree, &tree); err != nil {
@@ -946,7 +947,7 @@ func (g githubAPI) createCommit(ctx context.Context, repo, token string, a TaskA
 	if tree.SHA != p.resultTree {
 		return "", publicationError{execution.PublishConflict, errors.New("GitHub POST /git/trees acknowledged a tree that differs from the verified patch")}
 	}
-	message := "chore(basecamp): publish approved job " + a.TaskID + "\n\n" +
+	message := commitSubject(a, title) + "\n\n" +
 		"Basecamp-Repository: https://github.com/" + a.Repository + "\n" +
 		"Basecamp-Job: " + a.TaskID + "\n"
 	// Let GitHub attribute the author and committer to the authenticated App bot.

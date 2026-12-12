@@ -33,18 +33,37 @@ func (m draftMetadata) body(a TaskAssignment) string {
 // submitted body within GitHub's 65,536 character limit.
 const githubTitleChars = 256
 
-func setDraftMetadata(rec *TaskRecord, summary string) {
+// splitAgentSummary consumes only the first line as a title. The rest of the
+// report is draft prose and can never become part of a commit message.
+func splitAgentSummary(summary string) (title, body string) {
 	first, rest, _ := strings.Cut(summary, "\n")
-	intent := rec.PendingIntent
 	if title, hasTitle := strings.CutPrefix(first, "PR title: "); hasTitle {
-		summary = strings.TrimPrefix(rest, "\n")
+		body := strings.TrimPrefix(rest, "\n")
 		title = neutralizeMentions(strings.TrimSpace(title))
 		if utf8.RuneCountInString(title) <= githubTitleChars {
-			intent.Metadata.Title = title
+			return title, body
 		}
+		return "", body
 	}
-	if strings.TrimSpace(summary) != "" {
-		intent.Metadata.Body = neutralizeDraftActions(summary)
+	return "", summary
+}
+
+// GitHub Actions accepts bracketed skip directives in commit messages as well
+// as a skip-checks trailer. Reject these forms even when written inline.
+var ciSkipDirective = regexp.MustCompile(`(?i)\[(?:skip[ \t]+ci|ci[ \t]+skip|no[ \t]+ci|skip[ \t]+actions|actions[ \t]+skip)\]|\bskip-checks[ \t]*:[ \t]*true\b`)
+
+func commitSubject(a TaskAssignment, title string) string {
+	if title == "" || ciSkipDirective.MatchString(title) {
+		return "chore(basecamp): publish approved job " + a.TaskID
+	}
+	return title
+}
+
+func setDraftMetadata(rec *TaskRecord, title, body string) {
+	intent := rec.PendingIntent
+	intent.Metadata.Title = title
+	if strings.TrimSpace(body) != "" {
+		intent.Metadata.Body = neutralizeDraftActions(body)
 	}
 	// Size the same confirmed record as the publishing path. Descriptive
 	// text must never crowd out required publishing evidence.

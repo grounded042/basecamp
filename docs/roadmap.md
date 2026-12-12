@@ -180,6 +180,11 @@ These results describe the earlier terminal pilot, not the later failed standing
 
 ## Completed milestones and slices
 
+### Descriptive GitHub commit subjects · 2026-12-12
+
+- Initial commits and revisions use the current engineering turn's existing PR title. Missing, overlong, or CI skip directive titles retain the deterministic fallback. Basecamp keeps the report body out of commits, preserves App bot attribution and trusted traceability trailers, and reconciles against the recorded commit SHA. [Publishing behavior](github-publishing.md#review-publish-and-reconcile)
+- Synthetic GitHub tests checked exact initial and revision commit requests, attempted trailer injection, and recovery of the same commit without creating a replacement. Linux ARM64 `CGO_ENABLED=0 go build ./...`, `go test -race -count=1 ./...`, and default and `publishsynthetic` vet passed. The Darwin ARM64 cross-build was blocked by the offline worker's uncached `purego` dependency. Live verification of the new commit subjects remains open.
+
 ### Unix shell task submission · 2026-12-11
 
 - `job submit` accepts a positional task or reads literal task text from redirected stdin, with the existing 16 KiB validation limit. `basecamp-ctl` preserves the input stream through the dedicated account boundary and uses noninteractive `sudo` when there is no controlling terminal. Submission retains text on terminal stdout and JSON when redirected. [Shell examples](control.md#submit-tasks-from-the-shell)
@@ -198,7 +203,7 @@ The synthetic GitHub API and local HTTPS Git tests cover private enrollment and 
 
 ### GitHub commit traceability · 2026-12-10
 
-- New commits retain the existing subject and GitHub App attribution defaults and add `Basecamp-Repository` and `Basecamp-Job` trailers from the immutable task assignment. Reconciliation continues to use the recorded commit SHA. Meaningful subjects remain deferred until engineering summaries are retained.
+- This slice retained the existing subject and GitHub App attribution defaults and added `Basecamp-Repository` and `Basecamp-Job` trailers from the immutable task assignment. Reconciliation continued to use the recorded commit SHA. Descriptive subjects followed once engineering summaries were retained.
 - Regression tests covered the exact commit request for two repositories and recovery of the recorded commit without creating a replacement. `go test -race -count=1 ./...`, `go vet ./...`, and `CGO_ENABLED=0 go build ./...` passed in the offline Linux worker. GitHub's rendering of attribution and trailers on a live commit remains unverified.
 
 ### Guest local development in the offline Codex worker · 2026-12-10
